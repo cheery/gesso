@@ -1,0 +1,11 @@
+[package]
+name = "gesso-core"
+version.workspace = true
+edition.workspace = true
+description = "Headless-first 2D/vector infinite-canvas renderer core (wgpu/WGSL, zero windowing deps)"
+
+[dependencies]
+bytemuck.workspace = true
+png.workspace = true
+pollster.workspace = true
+wgpu.workspace = true

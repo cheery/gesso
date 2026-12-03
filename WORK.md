@@ -1,0 +1,43 @@
+# Work Queue
+
+> Rules enforced by `tools/gate.py`: `## Now` holds at most **1** card. Every card in `Now` or `Next` has a unique `WRK-NNN` ID plus non-empty `Because:`, `Postcondition:`, and `Spec:` fields.
+
+## Now
+
+*(Empty — Phase 0 `WRK-002` verified! Ready to draft spec 002 and pull `WRK-003` for the unified 2D SDF vector, Bezier edge, glyph text, and custom WGSL shader pipeline.)*
+
+## Next
+
+### WRK-003 — Phase 1 unified 2D vector, text, Bezier edge, and WGSL shader pipeline
+- **Because:** Gesso's core thesis is that SDF vector UI, diagrams/curves, crisp zoomable text, and live custom shaders live inside one scene graph and one GPU pipeline.
+- **Postcondition:** Single render pass draws rounded SDF cards, anti-aliased cubic Bezier edges, glyph-atlas text, scissor-clipped regions, and a custom WGSL fragment shader card; headless golden tests verify visual correctness at `0.25x`, `1.0x`, and `4.0x` zoom.
+- **Spec:** Pending (author spec 002 before pulling)
+
+### WRK-004 — Phase 2 semantic zoom with hysteresis, drape card reflow, and interactive window shell
+- **Because:** Infinite-canvas cards should adaptively reflow their inner layout via `drape-core` when resized or crossing semantic zoom tiers, and we need a thin Wayland/X11 shell (outside `gesso-core`) to validate 60+ FPS pan/zoom/resize feel.
+- **Postcondition:** Semantic zoom tier switching (`Macro` / `Meso` / `Micro`) obeys hysteresis with zero flicker across continuous zoom sweeps, `drape-core` reflows cards with `0.0%` hard violations, and the interactive shell runs smoothly on Wayland.
+- **Spec:** Pending (author spec 003 before pulling)
+
+### WRK-005 — Phase 3 Python API and headless parity tests
+- **Because:** `docs/charter.md` requires using Gesso from Python as well as Rust for scripting, prototyping, and visual tests.
+- **Postcondition:** Python package builds and renders multi-card Gesso scenes headlessly to RGBA/PNG with automated pixel-parity tests against native Rust output.
+- **Spec:** Pending (author spec 004 before pulling)
+
+### WRK-006 — Phase 4 flagship spatial UI for Taut Canvas Supervisor
+- **Because:** Building a real spatial UI for Taut (`GRAPH`, `STATUS`, `INSPECT`, `LOGS`, `WATCH`, `REVIEWS`, `ANDON`) stress-tests Gesso's unified pipeline, `drape` semantic zoom, live code/log views, and custom status shaders on a genuine multi-process system.
+- **Postcondition:** Taut spatial UI renders live `AF_UNIX` `SOCK_SEQPACKET` daemons and deterministic offline replay fixtures, with headless golden tests covering Macro/Meso/Micro zoom, active pull pulses, review cards, and Andon halt mode.
+- **Spec:** Pending (author spec 005 before pulling)
+
+## Done
+
+### WRK-002 — Phase 0 headless wgpu, infinite camera, and drape-core spike
+- **Because:** Before building the full renderer, we must prove on this host that headless `wgpu` renders deterministic RGBA/PNG frames (Intel Arc + Lavapipe fallback without a display), `f64 -> f32` camera math stays jitter-free at `10^6` world units, and `drape-core` links cleanly for `< 0.5 ms` card layout.
+- **Postcondition:** Rust workspace compiles cleanly with `headless_boundary` passing; all worked examples from `specs/001-architecture-and-headless-spike.md` pass as automated tests (`cargo test --workspace`), including an offscreen RGBA render test and a `drape-core` card layout test.
+- **Spec:** `specs/001-architecture-and-headless-spike.md`
+- **Result:** Verified on 2026-12-03 with `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release` (5/5 passed, 0 warnings) and `python3 tools/gate.py` (8/8 gates, `headless_boundary` actively scanning `crates/gesso-core`). Both `Intel(R) Graphics (LNL)` (Vulkan IntegratedGpu) and `llvmpipe` (Vulkan Cpu) passed exact offscreen RGBA + PNG readback at `(1_000_000, -500_000)` world offset; `gesso-layout` verified hysteresis and solved the 6-node Taut card in `0.0566–0.0723 ms` avg (`TrainedGnn` via `assets/drape_phase3b.drap`, `0` hard violations) plus `TunedHeuristicFallback`.
+
+### WRK-001 — Bootstrap Gesso operating system, mechanical gates, and Phase 0 spec
+- **Because:** Gesso is a multi-session graphics and spatial-UI project; without sub-second file-based gates, explicit blind spots, and an architectural boundary guard, structural discipline and headless guarantees decay between sessions.
+- **Postcondition:** `AGENTS.md`, `WORK.md`, `FIXME.md`, `JOURNAL.md`, `docs/charter.md`, `docs/gates.md`, `docs/origin.fi.md`, `specs/001-architecture-and-headless-spike.md`, `tools/gate.py`, and `.githooks/pre-commit` exist and pass `python3 tools/gate.py` in `< 1s`.
+- **Spec:** `specs/001-architecture-and-headless-spike.md`
+- **Result:** Completed on 2026-12-03. All 8 mechanical gates (including the `headless_boundary` architecture guard and `gate_self_honesty` check) pass in `< 50 ms` and are wired to `.githooks/pre-commit`.

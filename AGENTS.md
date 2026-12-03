@@ -1,0 +1,51 @@
+# Gesso — Agent Entry Map
+
+> Cold-start rule: read `AGENTS.md`, `WORK.md`, `FIXME.md`, and the latest entry in `JOURNAL.md` before changing anything. Keep this file `<= 80` lines (enforced by `tools/gate.py`). All repo docs and code are in English.
+
+## Map
+
+- `docs/charter.md` — Purpose, unified pipeline thesis, `drape` + `taut` integration, roadmap, and metric blind spots.
+- `docs/gates.md` — Every mechanical gate, its enforced rule, and what it cannot see.
+- `docs/origin.fi.md` — Original Finnish seed note (archived verbatim; do not edit).
+- `WORK.md` — WIP-1 work queue (`Now` <= 1 `WRK-NNN` card; every active card has `Because:`, `Postcondition:`, and `Spec:`).
+- `FIXME.md` — Numbered defect ledger (`BUG-NNN` assigned before any fix; `fixed` requires `Root cause:` and `Verification:`).
+- `JOURNAL.md` — Decision log (`DEC-NNN` with `Why:` + `Rejected:`) and 3-question Kaizen per session.
+- `specs/` — Spec-before-code contracts (`specs/001-architecture-and-headless-spike.md` verified Phase 0).
+- `crates/` — Rust workspace (`crates/gesso-core/` headless `wgpu` renderer + `f64` camera; `crates/gesso-layout/` semantic zoom + `drape-core` bridge).
+- `assets/drape_phase3b.drap` — Optional 311 KB trained `TreeGNN` weights (engine falls back to `drape-core`'s `tuned_heuristic_params`).
+- `tools/gate.py` — Sub-second, stdlib-only, repo-file-only structural & boundary gate (`.githooks/pre-commit`).
+
+## Commands
+
+```bash
+# 1. Run all structural & architecture gates (< 1s) and print blind spots
+python3 tools/gate.py && python3 tools/gate.py --explain
+
+# 2. Run headless Rust workspace tests (works with WAYLAND_DISPLAY="" DISPLAY="")
+cargo test --workspace --offline
+
+# 3. Verify pre-commit hook wiring
+git config --get core.hooksPath
+```
+
+## Architectural Invariants
+
+1. **One unified graphics pipeline**: vector shapes, text, graphs/diagrams, live code, and custom shaders execute in a single scene representation and GPU pipeline (no separate ad-hoc CPU/HTML rendering paths).
+2. **Headless-first**: the core renderer crate never imports windowing or OS event loops (`winit`, `glutin`, `glfw`, `sdl2`); every visual feature is testable without a display via offscreen RGBA/PNG readback.
+3. **Layout belongs to Drape**: Gesso primes and draws the infinite canvas; `drape-core` computes inner card layout (`< 0.5 ms` CPU) as cards resize or cross semantic zoom tiers.
+4. **Precision on an infinite canvas**: world coordinates live in `f64` and are converted camera-relative to `f32` before GPU upload to prevent float jitter at large pan offsets or deep zoom.
+
+## Working Contract
+
+1. **WIP = 1**: keep at most one `WRK-NNN` card in `## Now` in `WORK.md`.
+2. **Spec before code**: non-trivial math, shader/pipeline designs, or protocol bridges get a `specs/NNN-*.md` contract with exact worked examples before implementation.
+3. **Number bugs first**: open a `BUG-NNN` entry in `FIXME.md` before fixing any defect.
+4. **Close every session in `JOURNAL.md`**: log settled `DEC-NNN` decisions and answer `Learned:`, `Mistakes & mechanism:`, and `Next:`.
+
+## Traps
+
+- **Host environment (verified 2026-12-03)**: Linux x86_64, `rustc 1.97.1`, `Python 3.14.4`, `uv 0.13.7`, Wayland (`wayland-0`), Intel Arc GPU (`/dev/dri/renderD128`, `libvulkan_intel.so`), and Mesa Lavapipe software Vulkan (`libvulkan_lvp.so`) for headless testing.
+- **Python 3.14 ABI caution**: the host runs Python `3.14.4`; verify `PyO3` / `abi3` compatibility vs. a panic-safe `cdylib` C ABI (`ctypes`) before committing to a Python binding mechanism.
+- **Global git SSH signing**: host git config enables `commit.gpgsign=true` (`~/.ssh/id_ed25519.pub`); keep `.githooks/pre-commit` active via `core.hooksPath = .githooks`.
+- **Green gates != visual truth**: `tools/gate.py` only inspects repository files, never rendered pixels or GPU driver behavior. Always check declared blind spots in `docs/gates.md` and `docs/charter.md`.
+- **Headless Vulkan stderr noise when `XDG_RUNTIME_DIR` is unset**: Mesa Vulkan WSI prints `XDG_RUNTIME_DIR is invalid or not set` during adapter enumeration even when `compatible_surface: None`; harmless and offscreen rendering succeeds on both Intel Arc and `llvmpipe`.

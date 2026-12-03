@@ -1,0 +1,45 @@
+# Engineering Journal & Decision Log
+
+> Rules enforced by `tools/gate.py`: every session adds a `## YYYY-MM-DD — <title>` entry with unique `DEC-NNN` decisions (each carrying `- **Why:**` and `- **Rejected:**`) and non-empty 3-question Kaizen fields (`Learned:`, `Mistakes & mechanism:`, `Next:`).
+
+## 2026-12-03 — Bootstrap Gesso Operating System & Phase 0 Formulation
+
+### Decisions
+
+- **DEC-001 — Flat cross-session state + code-aware architectural boundary gate**
+  - **Why:** Following the lean flat-root pattern (`AGENTS.md` <= 80 lines, `WORK.md`, `FIXME.md`, `JOURNAL.md`) keeps cold-start context loading fast while extending `tools/gate.py` beyond prose hygiene with a static `headless_boundary` gate that prevents `gesso-core` from ever importing windowing crates (`winit`, etc.). Every `WORK.md` card also requires an explicit `Spec:` link, and every `DEC-NNN` records `Rejected:` alternatives so future sessions do not re-litigate settled forks.
+  - **Rejected:** Heavy multi-directory ADR/issue hierarchies (high friction to read on cold start) and pure memory-based guidelines without mechanical enforcement.
+- **DEC-002 — Propose a unified `wgpu` (WGSL) SDF + glyph-atlas + custom-shader pipeline over `vello` or CPU-only rendering**
+  - **Why:** A focused `wgpu` pipeline runs natively on this host's Intel Arc GPU AND headlessly on Mesa Lavapipe software Vulkan (`libvulkan_lvp.so`), lets analytic SDF vectors, anti-aliased Bezier edges, zoomable text, and live user WGSL shaders coexist in a single draw stream and camera transform, and keeps compile times and dependency depth small.
+  - **Rejected:** `vello` (heavy compute pipeline and harder to interleave arbitrary user fragment shaders in draw order) and HTML/DOM or pure-CPU 2D rasterizers (cannot host live GPU shaders in the same pipeline).
+- **DEC-003 — Adopt the Taut Canvas Supervisor UI as Gesso's flagship demo application**
+  - **Why:** Taut already exposes a clean `AF_UNIX` `SOCK_SEQPACKET` control plane (`GRAPH`, `STATUS`, `INSPECT`, `LOGS`, `WATCH`, `REVIEWS`, `ANDON`) for a live process graph. Building Taut's spatial UI exercises every Gesso requirement simultaneously: infinite zoomable graph edges, `drape-core` semantic-zoom card reflow, live log/code panes, telemetry sparklines, and status shaders, plus deterministic offline replay for headless tests.
+  - **Rejected:** Synthetic toy rectangles/demos disconnected from real systems workflows.
+
+### Kaizen
+
+- **Learned:** Probing the host and sibling repositories (`drape` and `taut`) before writing code paid off immediately: `drape-core` is a zero-dependency Rust edition-2024 crate with trained Phase 3B weights ready to link directly; the host runs Wayland + Intel Arc Vulkan + Mesa Lavapipe for headless rendering + Python `3.14.4`; and Taut's `SOCK_SEQPACKET` card protocol maps one-to-one onto Gesso's spatial canvas primitives.
+- **Mistakes & mechanism:** While drafting `docs/gates.md`, backticking planned future paths (like a not-yet-created crate directory) would immediately trigger our own `path_references` gate. Mechanism: keep uncreated paths out of prose backticks (use crate names or fenced diagrams) so `path_references` stays 100% strict with zero escape hatches.
+- **Next:** Present the repository organization and `specs/001-architecture-and-headless-spike.md` open forks (graphics stack, Python binding mechanism on Python 3.14, and `drape-core` integration path) to Henri; once confirmed, pull `WRK-002` into `## Now` and execute the Phase 0 headless spike.
+
+## 2026-12-03 — Phase 0 Headless wgpu, f64 Camera & Drape Spike Verified (WRK-002)
+
+### Decisions
+
+- **DEC-004 — Settle Phase 0 stack: custom `wgpu` 24 WGSL pipeline, C ABI (`cdylib`) + Python `ctypes`, and sibling `drape-core` path with bundled optional DRAP weights**
+  - **Why:** Confirmed with Henri. `wgpu` 24 compiles cleanly offline after initial fetch and renders deterministically on both Intel Arc Vulkan and Mesa `llvmpipe` software Vulkan without a display (`WAYLAND_DISPLAY="" DISPLAY=""`). Sibling `path = "../drape/rust/drape-core"` in root `[workspace.dependencies]` allows frictionless co-evolution (e.g., future font-shaping callbacks) and is a 1-line flip to a pinned git rev once stable. Because sibling `drape` ignores its outputs directory in git, copying the 311 KB `assets/drape_phase3b.drap` locally while defaulting to `tuned_heuristic_params` fallback guarantees zero broken cross-repo weight paths.
+  - **Rejected:** `vello` (heavy compute dependency / harder inline custom shader interleaving), `PyO3` on Python `3.14.4` (unnecessary ABI churn), and hardcoding `../drape/outputs/...` to a gitignored file.
+
+### Phase 0 Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release`: **5/5 tests passed, 0 warnings** (`0.18s` `gesso-core`, `0.01s` `gesso-layout`).
+- Headless GPU adapters verified on exact `128x128` RGBA + PNG readback at `(1_000_000, -500_000)` world offset:
+  - `Auto`: `Intel(R) Graphics (LNL)` (`Vulkan`, `IntegratedGpu`)
+  - `SoftwareFallback`: `llvmpipe (LLVM 21.1.8, 256 bits)` (`Vulkan`, `Cpu`)
+- `gesso-layout`: semantic zoom hysteresis verified (`160/420 px` with `16 px` half-band, zero flicker); 6-node Taut card solved with `0` hard violations in **`0.0566–0.0723 ms`** avg (`TrainedGnn` release) plus `TunedHeuristicFallback`.
+
+### Kaizen
+
+- **Learned:** Probing `wgpu` Vulkan-first (before GL) and avoiding eager `.or(async_call().await)` prevents unnecessary EGL initialization when Vulkan is already present; Mesa Vulkan WSI still logs two harmless `XDG_RUNTIME_DIR` lines when unset, while both Intel Arc and `llvmpipe` render cleanly without any display server.
+- **Mistakes & mechanism:** Caught an eager `Option::or(fut.await)` evaluation while refining the Vulkan-to-GL fallback in `crates/gesso-core/src/headless.rs` and replaced it with a lazy `match` before closing the task; documented the `XDG_RUNTIME_DIR` headless Vulkan note in `AGENTS.md` (`## Traps`).
+- **Next:** Author spec 002 (unified render pipeline) and pull `WRK-003` (Phase 1: unified single-pass SDF rounded rects/borders, anti-aliased cubic Bezier edges, glyph-atlas zoomable text, scissor clipping, and first-class custom WGSL shader cards with headless golden tests at `0.25x`, `1.0x`, and `4.0x` zoom).

@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+outputs/
+*.png
+!tests/golden/*.png

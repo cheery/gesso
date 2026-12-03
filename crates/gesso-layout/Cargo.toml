@@ -1,0 +1,8 @@
+[package]
+name = "gesso-layout"
+version.workspace = true
+edition.workspace = true
+description = "Semantic zoom tier hysteresis and drape-core card layout bridge for Gesso"
+
+[dependencies]
+drape-core.workspace = true

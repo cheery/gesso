@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/gesso-core",
+    "crates/gesso-layout",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+bytemuck = { version = "1.21", features = ["derive"] }
+drape-core = { path = "../drape/rust/drape-core" }
+png = "0.17"
+pollster = "0.4"
+wgpu = "24.0"

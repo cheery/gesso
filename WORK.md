@@ -8,7 +8,25 @@
 
 ## Next
 
-*(Queue empty — candidate next steps: live multi-user/clickable HUD widgets, real font-shaping measurement callback into `drape-core`, or live WGSL shader editor card.)*
+### WRK-008 — Deep Taut spatial workbench (clickable controls, INSPECT, SNAPSHOTS/TX, DIFF/RELOAD)
+- **Because:** Live usage against `taut-custom` showed how natural spatial pinning/unpinning feels; surfacing Taut's full governance and state primitives directly on the canvas turns `gesso-taut` into a complete daily-driver workbench.
+- **Postcondition:** Cards and overlays support mouse-clickable actions (`Pin`/`Unpin`, `Approve`/`Reject`, `Andon`), `INSPECT` permission/Landlock/port details in `Micro` cards, `SNAPSHOTS`/`RESTORE` and `TX` controls, and live `DIFF`/`RELOAD` preview cards, verified by headless tests and fixtures.
+- **Spec:** Pending (author spec 006 before pulling)
+
+### WRK-009 — Live WGSL shader editor cards & real text-measurement callback into `drape-core`
+- **Because:** Gesso's founding thesis puts live code and custom shaders inside the same pipeline, and coupling Gesso's real `fontdue` text metrics back into `drape-core` eliminates analytical wrap-height approximations.
+- **Postcondition:** Editing WGSL inside a canvas card hot-recompiles live (surfacing validation errors inline inside the card without crashing), and `gesso-layout` passes real `TextEngine::measure_text` bounds into `drape-core` layout with zero hard-constraint violations.
+- **Spec:** Pending (author spec 007 before pulling)
+
+### WRK-010 — Unified GPU telemetry sparklines and time-series charts inside canvas cards
+- **Because:** Diagrams and charts are first-class primitives in Gesso's unified pipeline, and live `cpu_usage_usec` / `memory_current` sparklines make Taut node cards immediately informative at `Meso` and `Micro` zoom.
+- **Postcondition:** Single-pass `GessoPipeline` renders anti-aliased multi-series sparklines/area charts inside `drape`-solved card slots with zero display dependency, verified by headless golden tests and wired to live Taut telemetry history.
+- **Spec:** Pending (author spec 008 before pulling)
+
+### WRK-011 — Python spatial scripting & diagram/UI generation examples
+- **Because:** Exposing runnable, well-documented Python workflows (`python/gesso/`) demonstrates Gesso as a scriptable visual engine for diagrams, dashboards, and automated visual regression pipelines.
+- **Postcondition:** Curated zero-dep Python examples generate multi-card `drape` dashboards, Bezier architecture graphs, and custom WGSL shader visualizations headlessly to PNG, all executed and verified in the automated test suite.
+- **Spec:** Pending (author spec 009 before pulling)
 
 ## Done
 

@@ -4,14 +4,9 @@
 
 ## Now
 
-*(Empty — Phase 2 `WRK-004` verified! Ready to author spec 004 and pull `WRK-005` for the C ABI `cdylib` + Python `ctypes` API and Rust/Python headless parity suite.)*
+*(Empty — Phase 3 `WRK-005` verified! Ready to author spec 005 and pull `WRK-006` for the flagship spatial UI for Taut Canvas Supervisor.)*
 
 ## Next
-
-### WRK-005 — Phase 3 Python API and headless parity tests
-- **Because:** `docs/charter.md` requires using Gesso from Python as well as Rust for scripting, prototyping, and visual tests.
-- **Postcondition:** Python package builds and renders multi-card Gesso scenes headlessly to RGBA/PNG with automated pixel-parity tests against native Rust output.
-- **Spec:** Pending (author spec 004 before pulling)
 
 ### WRK-006 — Phase 4 flagship spatial UI for Taut Canvas Supervisor
 - **Because:** Building a real spatial UI for Taut (`GRAPH`, `STATUS`, `INSPECT`, `LOGS`, `WATCH`, `REVIEWS`, `ANDON`) stress-tests Gesso's unified pipeline, `drape` semantic zoom, live code/log views, and custom status shaders on a genuine multi-process system.
@@ -19,6 +14,12 @@
 - **Spec:** Pending (author spec 005 before pulling)
 
 ## Done
+
+### WRK-005 — Phase 3 Python API and headless parity tests
+- **Because:** `docs/charter.md` requires using Gesso from Python as well as Rust for scripting, prototyping, and visual tests.
+- **Postcondition:** Python package builds and renders multi-card Gesso scenes headlessly to RGBA/PNG with automated pixel-parity tests against native Rust output.
+- **Spec:** `specs/004-python-c-abi-bindings.md`
+- **Result:** Verified on 2026-12-03 with `cargo build --release -p gesso-ffi`, `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release` (16/16 passed, 0 warnings, byte-exact 0-diff parity across all 196,608 RGBA bytes between direct Rust and C ABI), and `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v` (3/3 passed in `0.316s` on Python `3.14.4` with zero third-party Python dependencies). Implemented `crates/gesso-ffi/` (`crates/gesso-ffi/include/gesso.h`, panic-safe `cdylib`) and `python/gesso/` (`Renderer`, `Scene`, `Workspace`, `Camera`, `Color`) and visually inspected the Python-rendered micro PNG.
 
 ### WRK-004 — Phase 2 semantic zoom with hysteresis, drape card reflow, and interactive window shell
 - **Because:** Infinite-canvas cards should adaptively reflow their inner layout via `drape-core` when resized or crossing semantic zoom tiers, and we need a thin Wayland/X11 shell (outside `gesso-core`) to validate 60+ FPS pan/zoom/resize feel.

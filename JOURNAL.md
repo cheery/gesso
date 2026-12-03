@@ -84,3 +84,23 @@
 - **Learned:** Even with `0.0%` hard-constraint violations from `drape-core`, real visual PNG inspection immediately exposed three aesthetic defects: a 4th header badge wrapping below `Header`'s `max_h` cap in `Micro`, vertical KPI stacking clipping the 3rd KPI in narrower `Meso` cards, and a manual top accent bar overlapping `Header` in `Macro`. Putting the `Macro` status shader inside the `UiTree` as a `Media` sibling and limiting `Header` to 3 children eliminated all three cleanly.
 - **Mistakes & mechanism:** First-pass `CanvasCard` mixed one manual non-Drape rect (the `Macro` top stripe) with Drape-solved nodes, causing an overlap Drape could not see. Mechanism: keep every child surface inside the card's `UiTree` so `drape-core`'s `verify_hard_invariants` governs 100% of inner card geometry, and keep visual inspection of rendered PNGs mandatory per phase.
 - **Next:** Author spec 004 and pull `WRK-005` (Phase 3: panic-safe `cdylib` C ABI `gesso-ffi` + pure-Python `ctypes` package with Rust/Python headless pixel-parity tests), then move into `WRK-006` (Phase 4 flagship Taut spatial Canvas UI!).
+
+## 2026-12-03 — Wayland Teardown Fix (`BUG-001`) & Phase 3 C ABI / Python API (`WRK-005`)
+
+### Decisions
+
+- **DEC-007 — Expose a panic-safe opaque-handle C ABI (`crates/gesso-ffi/`) wrapped by zero-dep Python `ctypes` (`python/gesso/`)**
+  - **Why:** Runs cleanly on host Python `3.14.4` with zero `PyO3` / wheel / `abi3` build friction and zero third-party Python dependencies (`python3 -m unittest` runs in `0.316s` headlessly), yields byte-exact `0`-diff RGBA parity against direct Rust `HeadlessRenderer`, and simultaneously provides a clean C header (`crates/gesso-ffi/include/gesso.h`) for C/C++/Zig callers. Every `extern "C"` entrypoint catches Rust panics via `catch_unwind` and reports thread-local diagnostics via `gesso_last_error()`.
+  - **Rejected:** `PyO3` + `maturin` (unnecessary Python 3.14 ABI risk and extra Rust build dependencies) and requiring `numpy`/`Pillow` for core headless PNG/RGBA output.
+
+### Phase 3 Verification Summary
+
+- `BUG-001` (Wayland shutdown segfault in `gesso_demo`): logged in `FIXME.md` before fixing; fixed `GpuSurfaceState` field drop order (`pipeline`/`surface`/`queue`/`device` before `window`), flushed GPU work in `Drop`, and cleared `self.gpu = None` on exit and in `ApplicationHandler::exiting()`, guarded by `bug_001_surface_drops_before_window`.
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release`: **16/16 Rust tests passed, 0 warnings** (including 0-byte diff across all 196,608 RGBA bytes between direct Rust and C ABI).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **3/3 Python tests passed in `0.316s`** (multi-primitive parity on Auto + `llvmpipe`, panic-safe WGSL/null error propagation, and 2-card `assets/drape_phase3b.drap` semantic-zoom `macro -> meso -> micro` canvas rendered to PNG).
+
+### Kaizen
+
+- **Learned:** In `winit 0.30` + `wgpu` on Wayland, two independent teardown ordering rules both matter: struct field drop order (`wgpu::Surface` must drop before `Arc<Window>`) AND lifecycle timing (`self.gpu = None` must happen inside `ApplicationHandler::exiting()` before `EventLoop::run_app` closes `wl_display`). On the FFI side, Rust edition 2024 requires `#[unsafe(no_mangle)]` and packed `u32` `0xRRGGBBAA` colors keep the C header tiny and unambiguous.
+- **Mistakes & mechanism:** Declared `window: Arc<Window>` first in `GpuSurfaceState`, causing `BUG-001` (`SIGSEGV` on Wayland exit) which headless tests could not catch. Mechanism: recorded as an explicit trap in `AGENTS.md` (`## Traps`), added `bug_001_surface_drops_before_window` regression guard in `crates/gesso-window/src/lib.rs`, and documented the fix in `FIXME.md`.
+- **Next:** Commit `WRK-005`, then author spec 005 and pull `WRK-006` (Phase 4 flagship spatial UI for `/home/henri/taut` Canvas Supervisor: live `AF_UNIX` `SOCK_SEQPACKET` client + deterministic offline replay fixtures, `GRAPH`/`STATUS`/`INSPECT`/`LOGS`/`WATCH`/`REVIEWS`/`ANDON` surfaces, interactive actions, and headless multi-zoom + Andon golden tests).

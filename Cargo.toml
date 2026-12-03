@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/gesso-core",
+    "crates/gesso-ffi",
     "crates/gesso-layout",
     "crates/gesso-window",
 ]

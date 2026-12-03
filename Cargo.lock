@@ -504,6 +504,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gesso-ffi"
+version = "0.1.0"
+dependencies = [
+ "gesso-core",
+ "gesso-layout",
+]
+
+[[package]]
 name = "gesso-layout"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,666 @@
+"""Zero-dependency ctypes bindings to Gesso's panic-safe C ABI (`libgesso_ffi.so`)."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import ctypes
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import sys
+from typing import Iterator
+
+GESSO_OK = 0
+GESSO_ERR_NULL = 1
+GESSO_ERR_INVALID_ARG = 2
+GESSO_ERR_RUNTIME = 3
+GESSO_ERR_BUFFER_TOO_SMALL = 4
+GESSO_ERR_PANIC = 5
+
+ADAPTER_AUTO = 0
+ADAPTER_SOFTWARE_FALLBACK = 1
+
+FONT_SANS = 0
+FONT_MONO = 1
+
+_STATUS_MAP = {
+    "running": 0,
+    "frozen": 1,
+    "stopped": 2,
+    "fault": 3,
+    "andon": 3,
+}
+
+_TIER_NAMES = {
+    0: "macro",
+    1: "meso",
+    2: "micro",
+}
+
+STATUS_SHADER_WGSL = """
+fn gesso_fragment(uv: vec2<f32>, _local_px: vec2<f32>, u: GessoUniforms) -> vec4<f32> {
+    let speed = u.params.w;
+    let wave = 0.5 + 0.5 * sin(uv.x * 6.28318 * 1.5 - u.time * 2.2 * speed);
+    let base = vec3<f32>(0.07, 0.11, 0.19);
+    let accent = u.params.xyz;
+    let glow = (0.28 + 0.34 * wave) * (1.0 - 0.35 * uv.y);
+    return vec4<f32>(mix(base, accent, glow), 1.0);
+}
+""".strip()
+
+
+class GessoError(RuntimeError):
+    """Raised when a Gesso C ABI call returns a non-zero status code."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(f"[Gesso error {code}] {message}")
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class Color:
+    r: int
+    g: int
+    b: int
+    a: int = 255
+
+    @classmethod
+    def from_hex(cls, hex_rgb: int, alpha: int = 255) -> "Color":
+        return cls(
+            r=(hex_rgb >> 16) & 0xFF,
+            g=(hex_rgb >> 8) & 0xFF,
+            b=hex_rgb & 0xFF,
+            a=alpha & 0xFF,
+        )
+
+    def pack_u32(self) -> int:
+        return (
+            ((self.r & 0xFF) << 24)
+            | ((self.g & 0xFF) << 16)
+            | ((self.b & 0xFF) << 8)
+            | (self.a & 0xFF)
+        )
+
+
+TRANSPARENT = Color(0, 0, 0, 0)
+
+
+@dataclass(frozen=True)
+class Camera:
+    center: tuple[float, float] = (0.0, 0.0)
+    zoom: float = 1.0
+
+
+def _default_lib_name() -> str:
+    if sys.platform == "darwin":
+        return "libgesso_ffi.dylib"
+    if os.name == "nt":
+        return "gesso_ffi.dll"
+    return "libgesso_ffi.so"
+
+
+def find_library_path() -> Path:
+    env = os.environ.get("GESSO_FFI_LIB")
+    if env:
+        p = Path(env)
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"GESSO_FFI_LIB does not exist: {p}")
+
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    lib_name = _default_lib_name()
+    candidates = [
+        repo_root / "target" / "release" / lib_name,
+        repo_root / "target" / "debug" / lib_name,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        f"Could not locate {lib_name}; build with `cargo build --release -p gesso-ffi` "
+        f"(checked: {', '.join(str(c) for c in candidates)})"
+    )
+
+
+_CACHED_LIB: ctypes.CDLL | None = None
+
+
+def load_library(path: str | Path | None = None) -> ctypes.CDLL:
+    global _CACHED_LIB
+    if path is None and _CACHED_LIB is not None:
+        return _CACHED_LIB
+
+    lib_path = Path(path) if path is not None else find_library_path()
+    lib = ctypes.CDLL(str(lib_path))
+    _configure_signatures(lib)
+    if path is None:
+        _CACHED_LIB = lib
+    return lib
+
+
+def _configure_signatures(lib: ctypes.CDLL) -> None:
+    c_vp = ctypes.c_void_p
+    c_cp = ctypes.c_char_p
+    c_u8p = ctypes.POINTER(ctypes.c_uint8)
+    c_u32 = ctypes.c_uint32
+    c_i32 = ctypes.c_int32
+    c_f32 = ctypes.c_float
+    c_f64 = ctypes.c_double
+    c_sz = ctypes.c_size_t
+
+    lib.gesso_last_error.argtypes = []
+    lib.gesso_last_error.restype = c_cp
+
+    lib.gesso_bytes_free.argtypes = [c_u8p, c_sz]
+    lib.gesso_bytes_free.restype = None
+
+    lib.gesso_renderer_create.argtypes = [c_u32, ctypes.POINTER(c_vp)]
+    lib.gesso_renderer_create.restype = c_i32
+    lib.gesso_renderer_destroy.argtypes = [c_vp]
+    lib.gesso_renderer_destroy.restype = None
+
+    lib.gesso_renderer_register_shader.argtypes = [c_vp, c_cp, ctypes.POINTER(c_u32)]
+    lib.gesso_renderer_register_shader.restype = c_i32
+
+    lib.gesso_renderer_measure_text.argtypes = [
+        c_vp, c_cp, c_u32, c_f64, c_f64, ctypes.POINTER(c_f64), ctypes.POINTER(c_f64)
+    ]
+    lib.gesso_renderer_measure_text.restype = c_i32
+
+    lib.gesso_renderer_render_rgba.argtypes = [
+        c_vp, c_vp, c_f64, c_f64, c_f64, c_u32, c_u32, c_f32, c_u8p, c_sz
+    ]
+    lib.gesso_renderer_render_rgba.restype = c_i32
+
+    lib.gesso_renderer_render_png.argtypes = [
+        c_vp, c_vp, c_f64, c_f64, c_f64, c_u32, c_u32, c_f32,
+        ctypes.POINTER(c_u8p), ctypes.POINTER(c_sz),
+    ]
+    lib.gesso_renderer_render_png.restype = c_i32
+
+    lib.gesso_scene_create.argtypes = [c_u32]
+    lib.gesso_scene_create.restype = c_vp
+    lib.gesso_scene_destroy.argtypes = [c_vp]
+    lib.gesso_scene_destroy.restype = None
+    lib.gesso_scene_clear.argtypes = [c_vp]
+    lib.gesso_scene_clear.restype = c_i32
+
+    lib.gesso_scene_push_rounded_rect.argtypes = [
+        c_vp, c_f64, c_f64, c_f64, c_f64, c_f64, c_u32, c_f64, c_u32
+    ]
+    lib.gesso_scene_push_rounded_rect.restype = c_i32
+
+    lib.gesso_scene_push_circle.argtypes = [c_vp, c_f64, c_f64, c_f64, c_u32, c_f64, c_u32]
+    lib.gesso_scene_push_circle.restype = c_i32
+
+    lib.gesso_scene_push_cubic_bezier.argtypes = [
+        c_vp, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_u32
+    ]
+    lib.gesso_scene_push_cubic_bezier.restype = c_i32
+
+    lib.gesso_scene_push_text.argtypes = [c_vp, c_f64, c_f64, c_cp, c_u32, c_f64, c_u32, c_f64]
+    lib.gesso_scene_push_text.restype = c_i32
+
+    lib.gesso_scene_push_shader_rect.argtypes = [
+        c_vp, c_f64, c_f64, c_f64, c_f64, c_f64, c_u32, c_f32, c_f32, c_f32, c_f32
+    ]
+    lib.gesso_scene_push_shader_rect.restype = c_i32
+
+    lib.gesso_scene_push_clip.argtypes = [c_vp, c_f64, c_f64, c_f64, c_f64]
+    lib.gesso_scene_push_clip.restype = c_i32
+    lib.gesso_scene_pop_clip.argtypes = [c_vp]
+    lib.gesso_scene_pop_clip.restype = c_i32
+
+    lib.gesso_workspace_create.argtypes = [c_cp]
+    lib.gesso_workspace_create.restype = c_vp
+    lib.gesso_workspace_destroy.argtypes = [c_vp]
+    lib.gesso_workspace_destroy.restype = None
+
+    lib.gesso_workspace_add_card.argtypes = [
+        c_vp, c_cp, c_cp, c_cp, c_f64, c_f64, c_f64, c_f64, c_u32, c_i32, ctypes.POINTER(c_u32)
+    ]
+    lib.gesso_workspace_add_card.restype = c_i32
+
+    lib.gesso_workspace_card_add_badge.argtypes = [c_vp, c_u32, c_cp]
+    lib.gesso_workspace_card_add_badge.restype = c_i32
+
+    lib.gesso_workspace_card_add_metric.argtypes = [c_vp, c_u32, c_cp, c_cp, c_u32]
+    lib.gesso_workspace_card_add_metric.restype = c_i32
+
+    lib.gesso_workspace_card_set_code.argtypes = [c_vp, c_u32, c_cp]
+    lib.gesso_workspace_card_set_code.restype = c_i32
+
+    lib.gesso_workspace_add_edge.argtypes = [c_vp, c_u32, c_u32, c_u32, c_f64]
+    lib.gesso_workspace_add_edge.restype = c_i32
+
+    lib.gesso_workspace_solve_and_emit.argtypes = [
+        c_vp, c_vp, c_f64, c_f64, c_f64, ctypes.POINTER(c_f64)
+    ]
+    lib.gesso_workspace_solve_and_emit.restype = c_i32
+
+    lib.gesso_workspace_card_tier.argtypes = [c_vp, c_u32, ctypes.POINTER(c_u32)]
+    lib.gesso_workspace_card_tier.restype = c_i32
+
+
+def _check(lib: ctypes.CDLL, rc: int) -> None:
+    if rc != GESSO_OK:
+        raw = lib.gesso_last_error()
+        msg = raw.decode("utf-8", errors="replace") if raw else "unknown error"
+        raise GessoError(rc, msg)
+
+
+class Scene:
+    """Ordered Gesso scene graph executed in one GPU render pass."""
+
+    def __init__(self, background: Color = Color.from_hex(0x12161E)) -> None:
+        self._lib = load_library()
+        ptr = self._lib.gesso_scene_create(background.pack_u32())
+        if not ptr:
+            raise GessoError(GESSO_ERR_RUNTIME, "gesso_scene_create returned null")
+        self._ptr: ctypes.c_void_p | None = ctypes.c_void_p(ptr)
+
+    def close(self) -> None:
+        if getattr(self, "_ptr", None):
+            self._lib.gesso_scene_destroy(self._ptr)
+            self._ptr = None
+
+    def __enter__(self) -> "Scene":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _handle(self) -> ctypes.c_void_p:
+        if not self._ptr:
+            raise GessoError(GESSO_ERR_NULL, "Scene has been closed")
+        return self._ptr
+
+    def clear(self) -> None:
+        _check(self._lib, self._lib.gesso_scene_clear(self._handle()))
+
+    def rounded_rect(
+        self,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        *,
+        corner_radius: float = 0.0,
+        fill: Color = Color.from_hex(0x1E293B),
+        border_width: float = 0.0,
+        border_color: Color = TRANSPARENT,
+    ) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_rounded_rect(
+                self._handle(),
+                x, y, w, h, corner_radius,
+                fill.pack_u32(), border_width, border_color.pack_u32(),
+            ),
+        )
+
+    def circle(
+        self,
+        cx: float,
+        cy: float,
+        radius: float,
+        *,
+        fill: Color,
+        border_width: float = 0.0,
+        border_color: Color = TRANSPARENT,
+    ) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_circle(
+                self._handle(),
+                cx, cy, radius,
+                fill.pack_u32(), border_width, border_color.pack_u32(),
+            ),
+        )
+
+    def cubic_bezier(
+        self,
+        p0: tuple[float, float],
+        p1: tuple[float, float],
+        p2: tuple[float, float],
+        p3: tuple[float, float],
+        *,
+        thickness: float,
+        color: Color,
+    ) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_cubic_bezier(
+                self._handle(),
+                p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1],
+                thickness, color.pack_u32(),
+            ),
+        )
+
+    def text(
+        self,
+        x: float,
+        y: float,
+        text: str,
+        *,
+        font_size: float = 14.0,
+        color: Color = Color.from_hex(0xF8FAFC),
+        mono: bool = False,
+        max_width: float | None = None,
+    ) -> None:
+        fam = FONT_MONO if mono else FONT_SANS
+        mw = float(max_width) if max_width is not None else 0.0
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_text(
+                self._handle(),
+                x, y, text.encode("utf-8"), fam, font_size, color.pack_u32(), mw,
+            ),
+        )
+
+    def shader_rect(
+        self,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        shader_id: int,
+        *,
+        corner_radius: float = 0.0,
+        params: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
+    ) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_shader_rect(
+                self._handle(),
+                x, y, w, h, corner_radius, shader_id,
+                params[0], params[1], params[2], params[3],
+            ),
+        )
+
+    @contextmanager
+    def clip(self, x: float, y: float, w: float, h: float) -> Iterator[None]:
+        _check(self._lib, self._lib.gesso_scene_push_clip(self._handle(), x, y, w, h))
+        try:
+            yield
+        finally:
+            _check(self._lib, self._lib.gesso_scene_pop_clip(self._handle()))
+
+
+class Renderer:
+    """Headless wgpu renderer accessible from Python with zero display dependency."""
+
+    def __init__(self, *, software: bool = False) -> None:
+        self._lib = load_library()
+        out = ctypes.c_void_p()
+        pref = ADAPTER_SOFTWARE_FALLBACK if software else ADAPTER_AUTO
+        _check(self._lib, self._lib.gesso_renderer_create(pref, ctypes.byref(out)))
+        self._ptr: ctypes.c_void_p | None = out
+
+    def close(self) -> None:
+        if getattr(self, "_ptr", None):
+            self._lib.gesso_renderer_destroy(self._ptr)
+            self._ptr = None
+
+    def __enter__(self) -> "Renderer":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _handle(self) -> ctypes.c_void_p:
+        if not self._ptr:
+            raise GessoError(GESSO_ERR_NULL, "Renderer has been closed")
+        return self._ptr
+
+    def register_shader(self, wgsl_fragment: str) -> int:
+        out_id = ctypes.c_uint32()
+        _check(
+            self._lib,
+            self._lib.gesso_renderer_register_shader(
+                self._handle(), wgsl_fragment.encode("utf-8"), ctypes.byref(out_id)
+            ),
+        )
+        return int(out_id.value)
+
+    def measure_text(
+        self,
+        text: str,
+        *,
+        font_size: float = 14.0,
+        mono: bool = False,
+        max_width: float | None = None,
+    ) -> tuple[float, float]:
+        fam = FONT_MONO if mono else FONT_SANS
+        mw = float(max_width) if max_width is not None else 0.0
+        w = ctypes.c_double()
+        h = ctypes.c_double()
+        _check(
+            self._lib,
+            self._lib.gesso_renderer_measure_text(
+                self._handle(),
+                text.encode("utf-8"),
+                fam,
+                font_size,
+                mw,
+                ctypes.byref(w),
+                ctypes.byref(h),
+            ),
+        )
+        return (float(w.value), float(h.value))
+
+    def render_rgba(
+        self,
+        scene: Scene,
+        camera: Camera,
+        width: int,
+        height: int,
+        *,
+        time: float = 0.0,
+    ) -> bytes:
+        nbytes = width * height * 4
+        buf = (ctypes.c_uint8 * nbytes)()
+        _check(
+            self._lib,
+            self._lib.gesso_renderer_render_rgba(
+                self._handle(),
+                scene._handle(),
+                camera.center[0],
+                camera.center[1],
+                camera.zoom,
+                width,
+                height,
+                time,
+                buf,
+                nbytes,
+            ),
+        )
+        return bytes(buf)
+
+    def render_png(
+        self,
+        scene: Scene,
+        camera: Camera,
+        width: int,
+        height: int,
+        *,
+        time: float = 0.0,
+    ) -> bytes:
+        out_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        out_len = ctypes.c_size_t()
+        _check(
+            self._lib,
+            self._lib.gesso_renderer_render_png(
+                self._handle(),
+                scene._handle(),
+                camera.center[0],
+                camera.center[1],
+                camera.zoom,
+                width,
+                height,
+                time,
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+            ),
+        )
+        try:
+            return ctypes.string_at(out_ptr, out_len.value)
+        finally:
+            self._lib.gesso_bytes_free(out_ptr, out_len.value)
+
+    def save_png(
+        self,
+        path: str | Path,
+        scene: Scene,
+        camera: Camera,
+        width: int,
+        height: int,
+        *,
+        time: float = 0.0,
+    ) -> None:
+        png_bytes = self.render_png(scene, camera, width, height, time=time)
+        Path(path).write_bytes(png_bytes)
+
+
+class Workspace:
+    """Drape-backed semantic-zoom multi-card spatial canvas."""
+
+    def __init__(self, weights_path: str | Path | None = None) -> None:
+        self._lib = load_library()
+        raw_path = str(weights_path).encode("utf-8") if weights_path is not None else None
+        ptr = self._lib.gesso_workspace_create(raw_path)
+        if not ptr:
+            raise GessoError(GESSO_ERR_RUNTIME, "gesso_workspace_create returned null")
+        self._ptr: ctypes.c_void_p | None = ctypes.c_void_p(ptr)
+
+    def close(self) -> None:
+        if getattr(self, "_ptr", None):
+            self._lib.gesso_workspace_destroy(self._ptr)
+            self._ptr = None
+
+    def __enter__(self) -> "Workspace":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _handle(self) -> ctypes.c_void_p:
+        if not self._ptr:
+            raise GessoError(GESSO_ERR_NULL, "Workspace has been closed")
+        return self._ptr
+
+    def add_card(
+        self,
+        card_id: str,
+        title: str,
+        subtitle: str,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        *,
+        status: str = "running",
+        shader_id: int | None = None,
+    ) -> int:
+        st_code = _STATUS_MAP.get(status.lower())
+        if st_code is None:
+            raise ValueError(f"Unknown card status {status!r}")
+        out_idx = ctypes.c_uint32()
+        _check(
+            self._lib,
+            self._lib.gesso_workspace_add_card(
+                self._handle(),
+                card_id.encode("utf-8"),
+                title.encode("utf-8"),
+                subtitle.encode("utf-8"),
+                x, y, w, h,
+                st_code,
+                -1 if shader_id is None else int(shader_id),
+                ctypes.byref(out_idx),
+            ),
+        )
+        return int(out_idx.value)
+
+    def add_badge(self, card_index: int, label: str) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_workspace_card_add_badge(
+                self._handle(), card_index, label.encode("utf-8")
+            ),
+        )
+
+    def add_metric(
+        self,
+        card_index: int,
+        label: str,
+        value: str,
+        accent: Color = Color.from_hex(0x38BDF8),
+    ) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_workspace_card_add_metric(
+                self._handle(),
+                card_index,
+                label.encode("utf-8"),
+                value.encode("utf-8"),
+                accent.pack_u32(),
+            ),
+        )
+
+    def set_code(self, card_index: int, code: str) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_workspace_card_set_code(
+                self._handle(), card_index, code.encode("utf-8")
+            ),
+        )
+
+    def add_edge(
+        self,
+        from_card: int,
+        to_card: int,
+        *,
+        color: Color = Color.from_hex(0xF59E0B),
+        thickness: float = 3.5,
+    ) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_workspace_add_edge(
+                self._handle(), from_card, to_card, color.pack_u32(), thickness
+            ),
+        )
+
+    def solve_and_emit(self, scene: Scene, camera: Camera) -> float:
+        out_us = ctypes.c_double()
+        _check(
+            self._lib,
+            self._lib.gesso_workspace_solve_and_emit(
+                self._handle(),
+                scene._handle(),
+                camera.center[0],
+                camera.center[1],
+                camera.zoom,
+                ctypes.byref(out_us),
+            ),
+        )
+        return float(out_us.value)
+
+    def card_tier(self, card_index: int) -> str:
+        out_tier = ctypes.c_uint32()
+        _check(
+            self._lib,
+            self._lib.gesso_workspace_card_tier(
+                self._handle(), card_index, ctypes.byref(out_tier)
+            ),
+        )
+        return _TIER_NAMES[int(out_tier.value)]

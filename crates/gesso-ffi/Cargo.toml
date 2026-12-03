@@ -1,0 +1,12 @@
+[package]
+name = "gesso-ffi"
+version.workspace = true
+edition.workspace = true
+description = "Panic-safe C ABI cdylib exposing Gesso headless rendering and Drape cards to Python and C"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+gesso-core = { path = "../gesso-core" }
+gesso-layout = { path = "../gesso-layout" }

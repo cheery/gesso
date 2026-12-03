@@ -7,7 +7,7 @@ pub mod overlay;
 pub mod protocol;
 
 pub use app::{TautBackend, TautCanvasHook};
-pub use client::{TautSocketClient, default_socket_path};
+pub use client::{TautSocketClient, default_socket_path, named_socket_path};
 pub use mapper::{EdgeMeta, sync_snapshot_to_workspace};
 pub use overlay::{OverlayScreenLayout, compute_overlay_layout, emit_taut_overlays};
 pub use protocol::{
@@ -421,5 +421,23 @@ summary: Confirm deployment"
             counts[1],
             counts[0]
         );
+    }
+
+    #[test]
+    fn taut_named_socket_path_matches_taut_contract() {
+        let p = named_socket_path("taut-custom").expect("valid instance name");
+        let fname = p.file_name().unwrap().to_str().unwrap();
+        assert!(
+            fname == "taut-custom.sock" || fname.starts_with("taut-custom-"),
+            "unexpected resolved socket path: {}",
+            p.display()
+        );
+        assert!(named_socket_path("my_unit_2").is_ok());
+        for bad in ["", "../escape", "a/b", "has space", "bad.dot"] {
+            assert!(
+                named_socket_path(bad).is_err(),
+                "expected invalid instance name error for {bad:?}"
+            );
+        }
     }
 }

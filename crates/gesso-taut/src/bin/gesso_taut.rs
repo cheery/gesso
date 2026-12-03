@@ -2,16 +2,18 @@
 //!
 //! Usage:
 //!   cargo run --release -p gesso-taut --bin gesso_taut -- --demo
+//!   cargo run --release -p gesso-taut --bin gesso_taut -- --name taut-custom
 //!   cargo run --release -p gesso-taut --bin gesso_taut -- --sock /tmp/taut-diamond.sock
 
 use std::path::PathBuf;
 
 use gesso_core::Camera2D;
-use gesso_taut::{TautCanvasHook, TautSocketClient, default_socket_path};
+use gesso_taut::{TautCanvasHook, TautSocketClient, default_socket_path, named_socket_path};
 use gesso_window::run_interactive_with_hook;
 
 fn main() {
     let mut sock_override: Option<PathBuf> = None;
+    let mut name_override: Option<String> = None;
     let mut force_demo = false;
     let mut weights_path = std::env::var("GESSO_DRAPE_WEIGHTS")
         .ok()
@@ -19,17 +21,45 @@ fn main() {
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if let Some(val) = arg.strip_prefix("--sock=") {
+            sock_override = Some(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--name=") {
+            name_override = Some(val.to_string());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--weights=") {
+            weights_path = Some(val.to_string());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--ui-scale=") {
+            unsafe {
+                std::env::set_var("GESSO_UI_SCALE", val);
+            }
+            continue;
+        }
         match arg.as_str() {
             "--demo" | "--replay" => force_demo = true,
             "--sock" => {
-                sock_override = args.next().map(PathBuf::from);
+                let Some(val) = args.next() else {
+                    eprintln!("--sock requires a path argument");
+                    std::process::exit(2);
+                };
+                sock_override = Some(PathBuf::from(val));
+            }
+            "--name" => {
+                let Some(val) = args.next() else {
+                    eprintln!("--name requires an instance name");
+                    std::process::exit(2);
+                };
+                name_override = Some(val);
             }
             "--weights" => {
                 weights_path = args.next();
             }
             "--ui-scale" => {
                 if let Some(val) = args.next() {
-                    // Propagate explicit CLI UI scale override into gesso-window
                     unsafe {
                         std::env::set_var("GESSO_UI_SCALE", val);
                     }
@@ -39,7 +69,8 @@ fn main() {
                 println!(
                     "gesso_taut — Spatial infinite-canvas UI for Taut Canvas Supervisor\n\n\
                      OPTIONS:\n  \
-                     --sock <path>     Connect to live Taut AF_UNIX SOCK_SEQPACKET socket\n  \
+                     --name <unit>     Connect by Taut instance name ($XDG_RUNTIME_DIR/<unit>.sock or /tmp/<unit>-<uid>.sock)\n  \
+                     --sock <path>     Connect to explicit Taut AF_UNIX SOCK_SEQPACKET socket path\n  \
                      --demo            Launch offline 4-node Diamond Reactor interactive demo\n  \
                      --weights <path>  Optional DRAP weights path (default: assets/drape_phase3b.drap)\n  \
                      --ui-scale <num>  Override auxiliary overlay scale (e.g. 1.0, 1.5, 2.0)\n\n\
@@ -58,20 +89,52 @@ fn main() {
         }
     }
 
+    if sock_override.is_some() && name_override.is_some() {
+        eprintln!("cannot combine --sock and --name; specify only one");
+        std::process::exit(2);
+    }
+
+    let explicit_target = sock_override.is_some() || name_override.is_some();
     let (title, hook, workspace) = if force_demo {
         let (h, ws) = TautCanvasHook::offline_demo();
-        ("Gesso × Taut — Offline Diamond Reactor Demo", h, ws)
+        ("Gesso × Taut — Offline Diamond Reactor Demo".to_string(), h, ws)
     } else {
-        let sock = sock_override.unwrap_or_else(default_socket_path);
+        let sock = if let Some(p) = sock_override {
+            p
+        } else if let Some(ref name) = name_override {
+            match named_socket_path(name) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            default_socket_path()
+        };
+
         match TautCanvasHook::live(TautSocketClient::new(&sock)) {
-            Ok((h, ws)) => ("Gesso × Taut — Live Canvas Supervisor", h, ws),
+            Ok((h, ws)) => {
+                let label = name_override
+                    .as_deref()
+                    .map(|n| format!("Gesso × Taut — {n}"))
+                    .unwrap_or_else(|| "Gesso × Taut — Live Canvas Supervisor".to_string());
+                (label, h, ws)
+            }
+            Err(err) if explicit_target => {
+                eprintln!(
+                    "Failed to connect to Taut daemon at {}: {err}",
+                    sock.display()
+                );
+                std::process::exit(1);
+            }
             Err(err) => {
                 eprintln!(
                     "No live Taut daemon at {} ({err}); falling back to --demo mode.",
                     sock.display()
                 );
                 let (h, ws) = TautCanvasHook::offline_demo();
-                ("Gesso × Taut — Offline Demo (no live daemon)", h, ws)
+                ("Gesso × Taut — Offline Demo (no live daemon)".to_string(), h, ws)
             }
         }
     };

@@ -16,6 +16,29 @@ use crate::protocol::{
 
 const MAX_PACKET_BYTES: usize = 256 * 1024;
 
+/// Resolve the rootless control socket path for a named Taut instance
+/// (`$XDG_RUNTIME_DIR/<name>.sock` or `/tmp/<name>-<uid>.sock`), matching `taut`'s
+/// `named_socket_path` and `systemd --user` `%t/<name>.sock`.
+pub fn named_socket_path(name: &str) -> Result<PathBuf, String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "invalid instance name '{name}' (expected ASCII alphanumeric, '-', or '_')"
+        ));
+    }
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return Ok(p.join(format!("{name}.sock")));
+        }
+    }
+    let uid = unsafe { libc::geteuid() };
+    Ok(std::env::temp_dir().join(format!("{name}-{uid}.sock")))
+}
+
 /// Resolve Taut's default rootless control socket path (`$TAUT_SOCK`, `$XDG_RUNTIME_DIR/taut.sock`,
 /// or `/tmp/taut-<uid>.sock`).
 pub fn default_socket_path() -> PathBuf {
@@ -24,14 +47,7 @@ pub fn default_socket_path() -> PathBuf {
             return PathBuf::from(explicit);
         }
     }
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        let p = PathBuf::from(dir);
-        if p.is_dir() {
-            return p.join("taut.sock");
-        }
-    }
-    let uid = unsafe { libc::geteuid() };
-    std::env::temp_dir().join(format!("taut-{uid}.sock"))
+    named_socket_path("taut").expect("valid default instance name")
 }
 
 fn connect_seqpacket(path: &Path) -> io::Result<OwnedFd> {

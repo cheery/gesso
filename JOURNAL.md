@@ -139,3 +139,17 @@
 - **Learned:** Screen-pinned HUD/auxiliary overlays must always multiply by `winit::window::Window::scale_factor()` (and update on `ScaleFactorChanged`) because `wgpu::SurfaceConfiguration` dimensions are in physical pixels, not logical points.
 - **Mistakes & mechanism:** Original `emit_hud` and `emit_taut_overlays` used unscaled physical pixels and did not guard against bottom-row panel collision when scaled up. Mechanism: centralized `hud_bar_screen_rect` + `compute_overlay_layout` with responsive width clamping and added `spec005_example_5_hidpi_overlay_ui_scale_non_overlap_and_growth` to verify non-overlap across `ui_scale in [1.0, 1.5, 2.0, 2.5]`.
 - **Next:** Commit `WRK-007` once Henri verifies the new overlay readability and `,`/`.` live scaling in `gesso_taut --demo`.
+
+## 2026-12-03 — Live Taut `--name` Socket Resolution Verified & Session Handoff
+
+### Decisions
+
+- **DEC-010 — Match `taut`'s `--name <unit>` socket resolution (`$XDG_RUNTIME_DIR/<unit>.sock` / `/tmp/<unit>-<uid>.sock`) and fail loudly on explicit targets**
+  - **Why:** Users running named `systemd --user` Taut daemons (`taut-custom`) expect `gesso_taut --name <unit>` to mirror `taut`'s exact `named_socket_path` rules and mutual exclusion with `--sock`, and to report a clear connection error rather than silently falling back to offline demo mode when an explicit `--name` or `--sock` target is given.
+  - **Rejected:** Requiring raw `--sock` paths for named Taut instances or silently hiding connection errors behind offline demo fallback when an explicit target was requested.
+
+### Kaizen
+
+- **Learned:** Live end-to-end validation against Henri's running `taut-custom` daemon worked immediately — pinning a live web server node onto the spatial canvas and stopping it by unpinning (`P`) already feels natural and responsive, while exposing how much deeper Taut's full feature surface (`INSPECT` permissions, `SNAPSHOTS`/`RESTORE`, `TX_BEGIN`/`TX_COMMIT`/`TX_ROLLBACK`, `DIFF`/`RELOAD`, `REACT`, `FAULTS`) can enrich the canvas next session.
+- **Mistakes & mechanism:** Initially only supported `--sock` and omitted Taut's `--name <unit>` convention. Mechanism: added `named_socket_path` + `taut_named_socket_path_matches_taut_contract` unit test in `crates/gesso-taut/`.
+- **Next:** Next session can deepen `gesso-taut` into a richer spatial workbench for Taut's full protocol (`INSPECT` security/Landlock view, interactive clickable cards/buttons, `SNAPSHOTS`/`TX` controls, live `DIFF`/`RELOAD` preview, and `FAULTS` drawer) as prioritized with Henri.

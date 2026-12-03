@@ -13,6 +13,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 bytemuck = { version = "1.21", features = ["derive"] }
 drape-core = { path = "../drape/rust/drape-core" }
+fontdue = "0.9"
 png = "0.17"
 pollster = "0.4"
 wgpu = "24.0"

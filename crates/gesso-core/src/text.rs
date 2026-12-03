@@ -1,0 +1,324 @@
+//! Zoom-aware pure-Rust glyph rasterization (`fontdue`) and `R8Unorm` shelf atlas.
+
+use std::collections::HashMap;
+
+use fontdue::{Font, FontSettings, Metrics};
+
+use crate::scene::FontFamily;
+
+pub const ATLAS_SIZE: u32 = 1024;
+pub const MIN_RASTER_PX: f32 = 6.0;
+pub const MAX_RASTER_PX: f32 = 128.0;
+
+static LIBERATION_SANS: &[u8] = include_bytes!("../../../assets/fonts/LiberationSans-Regular.ttf");
+static LIBERATION_MONO: &[u8] = include_bytes!("../../../assets/fonts/LiberationMono-Regular.ttf");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    family: FontFamily,
+    ch: char,
+    px: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CachedGlyph {
+    pub metrics: Metrics,
+    /// Normalized `[u0, v0, u1, v1]` in the atlas texture.
+    pub uv: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PositionedGlyph {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub uv: [f32; 4],
+}
+
+pub struct TextEngine {
+    sans: Font,
+    mono: Font,
+    atlas_pixels: Vec<u8>,
+    cache: HashMap<GlyphKey, CachedGlyph>,
+    cursor_x: u32,
+    cursor_y: u32,
+    shelf_h: u32,
+    dirty: bool,
+}
+
+impl Default for TextEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextEngine {
+    pub fn new() -> Self {
+        let settings = FontSettings {
+            scale: 64.0,
+            ..Default::default()
+        };
+        let sans = Font::from_bytes(LIBERATION_SANS, settings)
+            .expect("bundled LiberationSans-Regular.ttf must parse");
+        let mono = Font::from_bytes(LIBERATION_MONO, settings)
+            .expect("bundled LiberationMono-Regular.ttf must parse");
+
+        Self {
+            sans,
+            mono,
+            atlas_pixels: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE) as usize],
+            cache: HashMap::with_capacity(512),
+            cursor_x: 1,
+            cursor_y: 1,
+            shelf_h: 0,
+            dirty: true,
+        }
+    }
+
+    #[inline]
+    fn font(&self, family: FontFamily) -> &Font {
+        match family {
+            FontFamily::Sans => &self.sans,
+            FontFamily::Mono => &self.mono,
+        }
+    }
+
+    #[inline]
+    pub fn atlas_pixels(&self) -> &[u8] {
+        &self.atlas_pixels
+    }
+
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    #[inline]
+    pub fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+
+    pub fn cached_glyph_count(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn has_cached_px(&self, family: FontFamily, ch: char, px: u16) -> bool {
+        self.cache.contains_key(&GlyphKey { family, ch, px })
+    }
+
+    /// Measure world-space bounding box `[width, height]` of `text` at `world_font_size`.
+    pub fn measure_text(
+        &self,
+        text: &str,
+        family: FontFamily,
+        world_font_size: f64,
+        max_width: Option<f64>,
+    ) -> [f64; 2] {
+        let font = self.font(family);
+        let px = world_font_size.max(0.1) as f32;
+        let line_metrics = font.horizontal_line_metrics(px);
+        let line_h = line_metrics
+            .map(|m| m.new_line_size as f64)
+            .unwrap_or(world_font_size * 1.25);
+
+        let lines = wrap_lines(font, text, px, max_width);
+        let mut max_line_w = 0.0f64;
+        for line in &lines {
+            let w = measure_single_line(font, line, px);
+            if w > max_line_w {
+                max_line_w = w;
+            }
+        }
+        [max_line_w, (lines.len().max(1) as f64) * line_h]
+    }
+
+    /// Layout and rasterize `text` at native screen resolution `(world_font_size * zoom)`,
+    /// returning positioned screen-pixel glyph quads ready for GPU upload.
+    pub fn layout_screen_glyphs(
+        &mut self,
+        text: &str,
+        family: FontFamily,
+        screen_origin: [f64; 2],
+        world_font_size: f64,
+        zoom: f64,
+        max_world_width: Option<f64>,
+    ) -> Vec<PositionedGlyph> {
+        let raw_screen_px = (world_font_size * zoom) as f32;
+        if raw_screen_px < 1.5 || text.is_empty() {
+            return Vec::new();
+        }
+
+        // Rasterize at native screen pixel size in [6..=128], scaling only beyond bounds.
+        let clamped_px = raw_screen_px.clamp(MIN_RASTER_PX, MAX_RASTER_PX);
+        let px_key = clamped_px.round().clamp(MIN_RASTER_PX, MAX_RASTER_PX) as u16;
+        let raster_px = px_key as f32;
+        let scale = raw_screen_px / raster_px;
+
+        let max_raster_width = max_world_width.map(|mw| (mw * zoom) / scale as f64);
+
+        let (ascent, line_h, lines) = {
+            let font = self.font(family);
+            let lm = font.horizontal_line_metrics(raster_px);
+            let ascent = lm.map(|m| m.ascent).unwrap_or(raster_px * 0.8);
+            let line_h = lm.map(|m| m.new_line_size).unwrap_or(raster_px * 1.25);
+            let lines = wrap_lines(font, text, raster_px, max_raster_width);
+            (ascent, line_h, lines)
+        };
+
+        let mut quads = Vec::with_capacity(text.len());
+        let mut pen_y = screen_origin[1] as f32 + ascent * scale;
+
+        for line in lines {
+            let mut pen_x = screen_origin[0] as f32;
+            let mut prev_ch: Option<char> = None;
+
+            for ch in line.chars() {
+                if let Some(prev) = prev_ch {
+                    if let Some(kern) = self.font(family).horizontal_kern(prev, ch, raster_px) {
+                        pen_x += kern * scale;
+                    }
+                }
+
+                let cached = self.get_or_rasterize(family, ch, px_key);
+                let m = cached.metrics;
+
+                if m.width > 0 && m.height > 0 {
+                    let gx = (pen_x + m.xmin as f32 * scale).round();
+                    let gy = (pen_y - (m.ymin as f32 + m.height as f32) * scale).round();
+                    quads.push(PositionedGlyph {
+                        x: gx,
+                        y: gy,
+                        w: m.width as f32 * scale,
+                        h: m.height as f32 * scale,
+                        uv: cached.uv,
+                    });
+                }
+
+                pen_x += m.advance_width * scale;
+                prev_ch = Some(ch);
+            }
+
+            pen_y += line_h * scale;
+        }
+
+        quads
+    }
+
+    fn get_or_rasterize(&mut self, family: FontFamily, ch: char, px_key: u16) -> CachedGlyph {
+        let key = GlyphKey {
+            family,
+            ch,
+            px: px_key,
+        };
+        if let Some(&entry) = self.cache.get(&key) {
+            return entry;
+        }
+
+        let (metrics, bitmap) = self.font(family).rasterize(ch, px_key as f32);
+        if metrics.width == 0 || metrics.height == 0 {
+            let entry = CachedGlyph {
+                metrics,
+                uv: [0.0; 4],
+            };
+            self.cache.insert(key, entry);
+            return entry;
+        }
+
+        let gw = metrics.width as u32;
+        let gh = metrics.height as u32;
+        let pad = 1u32;
+
+        // Shelf pack with 1 px gutter; reset atlas cleanly if full.
+        if self.cursor_x + gw + pad >= ATLAS_SIZE {
+            self.cursor_x = 1;
+            self.cursor_y += self.shelf_h + pad;
+            self.shelf_h = 0;
+        }
+        if self.cursor_y + gh + pad >= ATLAS_SIZE {
+            self.atlas_pixels.fill(0);
+            self.cache.clear();
+            self.cursor_x = 1;
+            self.cursor_y = 1;
+            self.shelf_h = 0;
+        }
+
+        let ax = self.cursor_x;
+        let ay = self.cursor_y;
+        for row in 0..gh {
+            let dst_start = ((ay + row) * ATLAS_SIZE + ax) as usize;
+            let src_start = (row * gw) as usize;
+            self.atlas_pixels[dst_start..dst_start + gw as usize]
+                .copy_from_slice(&bitmap[src_start..src_start + gw as usize]);
+        }
+
+        self.cursor_x += gw + pad;
+        self.shelf_h = self.shelf_h.max(gh);
+        self.dirty = true;
+
+        let inv = 1.0 / ATLAS_SIZE as f32;
+        let entry = CachedGlyph {
+            metrics,
+            uv: [
+                ax as f32 * inv,
+                ay as f32 * inv,
+                (ax + gw) as f32 * inv,
+                (ay + gh) as f32 * inv,
+            ],
+        };
+        self.cache.insert(key, entry);
+        entry
+    }
+}
+
+fn measure_single_line(font: &Font, line: &str, px: f32) -> f64 {
+    let mut w = 0.0f64;
+    let mut prev: Option<char> = None;
+    for ch in line.chars() {
+        if let Some(p) = prev {
+            if let Some(k) = font.horizontal_kern(p, ch, px) {
+                w += k as f64;
+            }
+        }
+        w += font.metrics(ch, px).advance_width as f64;
+        prev = Some(ch);
+    }
+    w
+}
+
+fn wrap_lines(font: &Font, text: &str, px: f32, max_width: Option<f64>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw_line in text.split('\n') {
+        match max_width {
+            None => lines.push(raw_line.to_string()),
+            Some(limit) if limit <= 0.0 => lines.push(raw_line.to_string()),
+            Some(limit) => {
+                if raw_line.is_empty() || measure_single_line(font, raw_line, px) <= limit {
+                    lines.push(raw_line.to_string());
+                    continue;
+                }
+                let mut current = String::new();
+                for word in raw_line.split_whitespace() {
+                    let candidate = if current.is_empty() {
+                        word.to_string()
+                    } else {
+                        format!("{current} {word}")
+                    };
+                    if !current.is_empty() && measure_single_line(font, &candidate, px) > limit {
+                        lines.push(current);
+                        current = word.to_string();
+                    } else {
+                        current = candidate;
+                    }
+                }
+                if !current.is_empty() {
+                    lines.push(current);
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}

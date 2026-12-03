@@ -4,14 +4,9 @@
 
 ## Now
 
-*(Empty — Phase 0 `WRK-002` verified! Ready to draft spec 002 and pull `WRK-003` for the unified 2D SDF vector, Bezier edge, glyph text, and custom WGSL shader pipeline.)*
+*(Empty — Phase 1 `WRK-003` verified! Ready to author spec 003 and pull `WRK-004` for semantic zoom + `drape-core` live card reflow + thin Wayland/X11 interactive shell.)*
 
 ## Next
-
-### WRK-003 — Phase 1 unified 2D vector, text, Bezier edge, and WGSL shader pipeline
-- **Because:** Gesso's core thesis is that SDF vector UI, diagrams/curves, crisp zoomable text, and live custom shaders live inside one scene graph and one GPU pipeline.
-- **Postcondition:** Single render pass draws rounded SDF cards, anti-aliased cubic Bezier edges, glyph-atlas text, scissor-clipped regions, and a custom WGSL fragment shader card; headless golden tests verify visual correctness at `0.25x`, `1.0x`, and `4.0x` zoom.
-- **Spec:** Pending (author spec 002 before pulling)
 
 ### WRK-004 — Phase 2 semantic zoom with hysteresis, drape card reflow, and interactive window shell
 - **Because:** Infinite-canvas cards should adaptively reflow their inner layout via `drape-core` when resized or crossing semantic zoom tiers, and we need a thin Wayland/X11 shell (outside `gesso-core`) to validate 60+ FPS pan/zoom/resize feel.
@@ -29,6 +24,12 @@
 - **Spec:** Pending (author spec 005 before pulling)
 
 ## Done
+
+### WRK-003 — Phase 1 unified 2D vector, text, Bezier edge, and WGSL shader pipeline
+- **Because:** Gesso's core thesis is that SDF vector UI, diagrams/curves, crisp zoomable text, and live custom shaders live inside one scene graph and one GPU pipeline.
+- **Postcondition:** Single render pass draws rounded SDF cards, anti-aliased cubic Bezier edges, glyph-atlas text, scissor-clipped regions, and a custom WGSL fragment shader card; headless golden tests verify visual correctness at `0.25x`, `1.0x`, and `4.0x` zoom.
+- **Spec:** `specs/002-unified-render-pipeline.md`
+- **Result:** Verified on 2026-12-03 with `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release` (10/10 passed, 0 warnings, `0.54s` `gesso-core`, `0.01s` `gesso-layout`) and visual inspection of rendered `0.25x`/`1.0x`/`4.0x` showcase PNGs. Implemented target-agnostic single-pass `GessoPipeline` (`crates/gesso-core/src/pipeline.rs`) combining analytic SDF rounded shapes/borders, adaptive `f64` de Casteljau AA cubic Bezier curves, zoom-aware `fontdue` shelf glyph atlas (`assets/fonts/`), nested scissor clipping, and validated inline custom WGSL shader cards on both Intel Arc Vulkan and Mesa `llvmpipe`.
 
 ### WRK-002 — Phase 0 headless wgpu, infinite camera, and drape-core spike
 - **Because:** Before building the full renderer, we must prove on this host that headless `wgpu` renders deterministic RGBA/PNG frames (Intel Arc + Lavapipe fallback without a display), `f64 -> f32` camera math stays jitter-free at `10^6` world units, and `drape-core` links cleanly for `< 0.5 ms` card layout.

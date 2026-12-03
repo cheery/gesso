@@ -1,16 +1,49 @@
-//! Gesso Core: Headless-first 2D/vector infinite-canvas renderer.
+//! Gesso Core: Headless-first unified 2D/vector, text, curve, and WGSL shader renderer.
 
+pub mod bezier;
 pub mod camera;
 pub mod headless;
+pub mod pipeline;
 pub mod scene;
+pub mod text;
 
+pub use bezier::{eval_cubic, flatten_cubic_bezier};
 pub use camera::{Camera2D, Viewport, WorldRect};
 pub use headless::{AdapterPreference, AdapterSummary, HeadlessRenderer, RenderedFrame};
-pub use scene::{Color, RectPrimitive, Scene};
+pub use pipeline::GessoPipeline;
+pub use scene::{
+    Color, CubicBezierCmd, DrawCmd, FontFamily, RoundedRectCmd, Scene, ShaderId, ShaderRectCmd,
+    TextCmd,
+};
+pub use text::TextEngine;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_pixel_near(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) {
+        for ch in 0..4 {
+            let diff = actual[ch].abs_diff(expected[ch]);
+            assert!(
+                diff <= tol,
+                "{label}: channel {ch} got {actual:?}, expected {expected:?} (tol {tol})"
+            );
+        }
+    }
+
+    fn count_non_bg_pixels(frame: &RenderedFrame, bg: [u8; 4], threshold: u8) -> usize {
+        let mut count = 0usize;
+        for px in frame.rgba.chunks_exact(4) {
+            let max_diff = px[0]
+                .abs_diff(bg[0])
+                .max(px[1].abs_diff(bg[1]))
+                .max(px[2].abs_diff(bg[2]));
+            if max_diff > threshold {
+                count += 1;
+            }
+        }
+        count
+    }
 
     /// SPEC-001 Example 1: f64 camera-relative transform stability at large pan offsets.
     #[test]
@@ -27,14 +60,11 @@ mod tests {
         assert!((round_trip[0] - p[0]).abs() <= 1e-9, "rt={round_trip:?}");
         assert!((round_trip[1] - p[1]).abs() <= 1e-9, "rt={round_trip:?}");
 
-        // Verify f32 NDC vertex accuracy derived from camera-relative f64 subtraction.
         let ndc = cam.world_to_ndc_f32(p, vp);
         let expected_ndc_x = (21.0 / 400.0) as f32;
         let expected_ndc_y = (-29.5 / 300.0) as f32;
-        let px_err_x = ((ndc[0] - expected_ndc_x) * 400.0).abs();
-        let px_err_y = ((ndc[1] - expected_ndc_y) * 300.0).abs();
-        assert!(px_err_x < 1e-5, "px_err_x={px_err_x}");
-        assert!(px_err_y < 1e-5, "px_err_y={px_err_y}");
+        assert!(((ndc[0] - expected_ndc_x) * 400.0).abs() < 1e-5);
+        assert!(((ndc[1] - expected_ndc_y) * 300.0).abs() < 1e-5);
     }
 
     /// SPEC-001 Example 2: Zoom-to-cursor fixed point invariant.
@@ -58,25 +88,12 @@ mod tests {
         assert!((screen_after[1] - cursor[1]).abs() <= 1e-9);
     }
 
-    fn assert_pixel_near(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) {
-        for ch in 0..4 {
-            let diff = actual[ch].abs_diff(expected[ch]);
-            assert!(
-                diff <= tol,
-                "{label}: channel {ch} got {actual:?}, expected {expected:?} (tol {tol})"
-            );
-        }
-    }
-
-    /// SPEC-001 Example 4a: Headless offscreen RGBA & PNG readback (plus large-offset camera test).
+    /// SPEC-001 Example 4a: Headless offscreen RGBA & PNG readback at 10^6 pan offset.
     #[test]
     fn spec001_example_4a_headless_offscreen_rgba_and_png() {
-        let renderer = HeadlessRenderer::new(AdapterPreference::Auto)
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::Auto)
             .expect("headless wgpu renderer must initialize");
-        eprintln!("gesso-core headless adapter (Auto): {:?}", renderer.adapter_summary());
-
         let vp = Viewport::new(128, 128);
-        // Place camera at 1,000,000 world offset to exercise f64 camera-relative rendering live on GPU!
         let cam = Camera2D::new([1_000_000.0, -500_000.0], 1.0);
         let mut scene = Scene::new(Color::from_hex(0x12161E));
         scene.push_rect(
@@ -87,17 +104,322 @@ mod tests {
         let frame = renderer.render(&scene, &cam, vp).expect("render must succeed");
         assert_pixel_near(frame.pixel(4, 4), [0x12, 0x16, 0x1E, 0xFF], 1, "background");
         assert_pixel_near(frame.pixel(64, 64), [0xE8, 0x5D, 0x4A, 0xFF], 1, "center rect");
-        assert_pixel_near(frame.pixel(124, 124), [0x12, 0x16, 0x1E, 0xFF], 1, "bottom-right bg");
+        assert_pixel_near(frame.pixel(124, 124), [0x12, 0x16, 0x1E, 0xFF], 1, "br bg");
 
         let png_bytes = frame.encode_png().expect("PNG encoding must succeed");
         assert!(png_bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
 
-        // Also explicitly exercise SoftwareFallback (Lavapipe) when available on Linux.
-        if let Ok(sw) = HeadlessRenderer::new(AdapterPreference::SoftwareFallback) {
-            eprintln!("gesso-core headless adapter (SoftwareFallback): {:?}", sw.adapter_summary());
+        if let Ok(mut sw) = HeadlessRenderer::new(AdapterPreference::SoftwareFallback) {
             let sw_frame = sw.render(&scene, &cam, vp).expect("software render must succeed");
             assert_pixel_near(sw_frame.pixel(4, 4), [0x12, 0x16, 0x1E, 0xFF], 1, "sw bg");
             assert_pixel_near(sw_frame.pixel(64, 64), [0xE8, 0x5D, 0x4A, 0xFF], 1, "sw rect");
+        }
+    }
+
+    /// SPEC-002 Example 1: Analytic SDF rounded rectangle + crisp border.
+    #[test]
+    fn spec002_example_1_sdf_rounded_rect_and_border() {
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::Auto).unwrap();
+        let vp = Viewport::new(140, 100);
+        let cam = Camera2D::new([70.0, 50.0], 1.0);
+        let mut scene = Scene::new(Color::from_hex(0x12161E));
+        scene.push_rounded_rect(
+            WorldRect::new(20.0, 20.0, 100.0, 60.0),
+            12.0,
+            Color::from_hex(0x223042),
+            4.0,
+            Color::from_hex(0x38BDF8),
+        );
+
+        let frame = renderer.render(&scene, &cam, vp).unwrap();
+        // Outside rounded corner at (20, 20) -> pure background
+        assert_pixel_near(frame.pixel(20, 20), [0x12, 0x16, 0x1E, 0xFF], 1, "rounded corner bg");
+        // Top border midpoint (70, 22) -> pure border color
+        assert_pixel_near(frame.pixel(70, 22), [0x38, 0xBD, 0xF8, 0xFF], 2, "top border");
+        // Interior center (70, 50) -> pure fill color
+        assert_pixel_near(frame.pixel(70, 50), [0x22, 0x30, 0x42, 0xFF], 2, "interior fill");
+    }
+
+    /// SPEC-002 Example 2: Adaptive screen-space anti-aliased cubic Bezier curve.
+    #[test]
+    fn spec002_example_2_adaptive_cubic_bezier_curve() {
+        let p0 = [20.0, 64.0];
+        let p1 = [70.0, 14.0];
+        let p2 = [130.0, 114.0];
+        let p3 = [180.0, 64.0];
+
+        // Verify analytical midpoint B(0.5) == (100, 64)
+        let mid = eval_cubic(p0, p1, p2, p3, 0.5);
+        assert!((mid[0] - 100.0).abs() < 1e-9 && (mid[1] - 64.0).abs() < 1e-9);
+
+        // Verify adaptive flattening grows strictly with zoom (0.25x < 4.0x)
+        let scale = |p: [f64; 2], s: f64| [p[0] * s, p[1] * s];
+        let segs_025 = flatten_cubic_bezier(
+            scale(p0, 0.25),
+            scale(p1, 0.25),
+            scale(p2, 0.25),
+            scale(p3, 0.25),
+            0.25,
+        );
+        let segs_400 = flatten_cubic_bezier(
+            scale(p0, 4.0),
+            scale(p1, 4.0),
+            scale(p2, 4.0),
+            scale(p3, 4.0),
+            0.25,
+        );
+        assert!(
+            segs_400.len() > segs_025.len(),
+            "4x segs ({}) must exceed 0.25x segs ({})",
+            segs_400.len(),
+            segs_025.len()
+        );
+
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::Auto).unwrap();
+        let vp = Viewport::new(200, 128);
+        let cam = Camera2D::new([100.0, 64.0], 1.0);
+        let mut scene = Scene::new(Color::from_hex(0x12161E));
+        scene.push_cubic_bezier(p0, p1, p2, p3, 6.0, Color::from_hex(0xF59E0B));
+
+        let frame = renderer.render(&scene, &cam, vp).unwrap();
+        assert_pixel_near(frame.pixel(100, 64), [0xF5, 0x9E, 0x0B, 0xFF], 2, "curve midpoint");
+        assert_pixel_near(frame.pixel(100, 10), [0x12, 0x16, 0x1E, 0xFF], 1, "far bg");
+    }
+
+    /// SPEC-002 Example 3: Zoom-aware native-resolution glyph atlas text across 0.25x, 1x, 4x.
+    #[test]
+    fn spec002_example_3_zoom_aware_glyph_atlas_text() {
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::Auto).unwrap();
+        let [mw, mh] = renderer.measure_text("GESSO", FontFamily::Mono, 24.0, None);
+        assert!(mw > 40.0 && mh >= 20.0, "measured=({mw}, {mh})");
+
+        let vp = Viewport::new(512, 192);
+        let bg = [0x12, 0x16, 0x1E, 0xFF];
+        let mut scene = Scene::new(Color::from_hex(0x12161E));
+        scene.push_text(
+            [-40.0, -12.0],
+            "GESSO",
+            FontFamily::Mono,
+            24.0,
+            Color::from_hex(0xE2E8F0),
+            None,
+        );
+
+        let mut ink_counts = Vec::new();
+        for zoom in [0.25, 1.0, 4.0] {
+            let cam = Camera2D::new([0.0, 0.0], zoom);
+            let frame = renderer.render(&scene, &cam, vp).unwrap();
+            ink_counts.push(count_non_bg_pixels(&frame, bg, 8));
+        }
+
+        assert!(
+            ink_counts[0] > 0 && ink_counts[0] < ink_counts[1] && ink_counts[1] < ink_counts[2],
+            "ink counts must grow strictly with zoom: {ink_counts:?}"
+        );
+        // Verify atlas rasterized native pixel sizes 6 px (0.25x), 24 px (1x), and 96 px (4x).
+        for px in [6u16, 24u16, 96u16] {
+            assert!(
+                renderer.text_engine().has_cached_px(FontFamily::Mono, 'G', px),
+                "expected native atlas entry for 'G' at {px} px"
+            );
+        }
+    }
+
+    /// SPEC-002 Example 4: Nested scissor clipping including empty clip intersection.
+    #[test]
+    fn spec002_example_4_nested_scissor_clipping() {
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::Auto).unwrap();
+        let vp = Viewport::new(200, 120);
+        let cam = Camera2D::new([100.0, 60.0], 1.0);
+        let mut scene = Scene::new(Color::from_hex(0x12161E));
+
+        scene.push_clip(WorldRect::new(50.0, 30.0, 60.0, 60.0));
+        scene.push_rect(
+            WorldRect::new(10.0, 40.0, 180.0, 40.0),
+            Color::from_hex(0xEF4444),
+        );
+        // Nested disjoint clip must produce zero draws and zero wgpu validation errors.
+        scene.push_clip(WorldRect::new(140.0, 30.0, 40.0, 60.0));
+        scene.push_rect(
+            WorldRect::new(0.0, 0.0, 200.0, 120.0),
+            Color::from_hex(0x22C55E),
+        );
+        scene.pop_clip();
+        scene.pop_clip();
+
+        let frame = renderer.render(&scene, &cam, vp).unwrap();
+        assert_pixel_near(frame.pixel(80, 60), [0xEF, 0x44, 0x44, 0xFF], 2, "inside clip");
+        assert_pixel_near(frame.pixel(25, 60), [0x12, 0x16, 0x1E, 0xFF], 1, "left of clip");
+        assert_pixel_near(frame.pixel(150, 60), [0x12, 0x16, 0x1E, 0xFF], 1, "right of clip");
+    }
+
+    /// SPEC-002 Example 5: Inline custom WGSL shader card + invalid WGSL handling +
+    /// multi-zoom (0.25x, 1.0x, 4.0x) single-pass composite showcase on Auto & Lavapipe.
+    #[test]
+    fn spec002_example_5_custom_wgsl_shader_and_multi_zoom_showcase() {
+        let gradient_wgsl = r#"
+fn gesso_fragment(uv: vec2<f32>, _local_px: vec2<f32>, u: GessoUniforms) -> vec4<f32> {
+    return vec4<f32>(uv.x, uv.y, u.params.x, 1.0);
+}
+"#;
+        let pulse_wgsl = r#"
+fn gesso_fragment(uv: vec2<f32>, _local_px: vec2<f32>, u: GessoUniforms) -> vec4<f32> {
+    let wave = 0.5 + 0.5 * sin((uv.x * 6.28318) + u.time * 2.0);
+    let r = mix(0.05, 0.14, wave);
+    let g = mix(0.32, 0.72, wave * (1.0 - 0.35 * uv.y));
+    let b = mix(0.45, 0.85, 1.0 - uv.y * 0.4);
+    return vec4<f32>(r, g, b, 1.0);
+}
+"#;
+
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::Auto).unwrap();
+
+        // Invalid WGSL must return Err without panicking.
+        let bad_missing_fn = renderer.register_shader("fn wrong() -> f32 { return 1.0; }");
+        assert!(bad_missing_fn.is_err());
+        let bad_syntax = renderer.register_shader(
+            "fn gesso_fragment(uv: vec2<f32>, _p: vec2<f32>, u: GessoUniforms) -> vec4<f32> { return NOT_A_VALID_EXPR; }",
+        );
+        assert!(bad_syntax.is_err(), "expected WGSL validation error");
+
+        // Verify exact custom shader UV gradient + SDF rounded-rect corner masking.
+        let grad_id = renderer.register_shader(gradient_wgsl).unwrap();
+        let vp_unit = Viewport::new(160, 160);
+        let cam_unit = Camera2D::new([80.0, 80.0], 1.0);
+        let mut unit_scene = Scene::new(Color::from_hex(0x12161E));
+        unit_scene.push_shader_rect(
+            WorldRect::new(20.0, 20.0, 120.0, 120.0),
+            16.0,
+            grad_id,
+            [0.5, 0.0, 0.0, 0.0],
+        );
+        let unit_frame = renderer.render(&unit_scene, &cam_unit, vp_unit).unwrap();
+        // Corner outside radius -> background
+        assert_pixel_near(unit_frame.pixel(20, 20), [0x12, 0x16, 0x1E, 0xFF], 1, "shader corner");
+        // uv = (0.25, 0.25) -> screen (50, 50)
+        assert_pixel_near(unit_frame.pixel(50, 50), [64, 64, 128, 255], 4, "shader uv 0.25");
+        // uv = (0.75, 0.75) -> screen (110, 110)
+        assert_pixel_near(unit_frame.pixel(110, 110), [191, 191, 128, 255], 4, "shader uv 0.75");
+
+        // Build full composite showcase combining ALL primitives in ONE render pass.
+        let build_showcase = |pulse_id: ShaderId| -> Scene {
+            let mut s = Scene::new(Color::from_hex(0x0F172A));
+            // Card 1: Taut supervisor node with custom WGSL status shader header
+            s.push_rounded_rect(
+                WorldRect::new(-280.0, -110.0, 220.0, 220.0),
+                14.0,
+                Color::from_hex(0x1E293B),
+                2.0,
+                Color::from_hex(0x38BDF8),
+            );
+            s.push_shader_rect(
+                WorldRect::new(-268.0, -98.0, 196.0, 64.0),
+                8.0,
+                pulse_id,
+                [1.0, 0.0, 0.0, 0.0],
+            );
+            s.push_text(
+                [-256.0, -78.0],
+                "taut::source",
+                FontFamily::Sans,
+                18.0,
+                Color::from_hex(0xF8FAFC),
+                Some(180.0),
+            );
+            s.push_circle(
+                [-252.0, -12.0],
+                6.0,
+                Color::from_hex(0x22C55E),
+                1.5,
+                Color::from_hex(0xDCFCE7),
+            );
+            s.push_text(
+                [-238.0, -21.0],
+                "RUNNING  pid 4821",
+                FontFamily::Mono,
+                13.0,
+                Color::from_hex(0xCBD5E1),
+                None,
+            );
+
+            // Bezier capability pull edge from Card 1 -> Card 2
+            s.push_cubic_bezier(
+                [-60.0, 0.0],
+                [0.0, -70.0],
+                [0.0, 70.0],
+                [60.0, 0.0],
+                4.0,
+                Color::from_hex(0xF59E0B),
+            );
+
+            // Card 2: Consumer node with clipped monospace stderr log pane
+            s.push_rounded_rect(
+                WorldRect::new(60.0, -110.0, 240.0, 220.0),
+                14.0,
+                Color::from_hex(0x1E293B),
+                2.0,
+                Color::from_hex(0x94A3B8),
+            );
+            s.push_text(
+                [76.0, -94.0],
+                "taut::worker",
+                FontFamily::Sans,
+                18.0,
+                Color::from_hex(0xF8FAFC),
+                Some(200.0),
+            );
+            let log_box = WorldRect::new(74.0, -56.0, 212.0, 150.0);
+            s.push_rounded_rect(
+                log_box,
+                8.0,
+                Color::from_hex(0x0B1120),
+                1.0,
+                Color::from_hex(0x334155),
+            );
+            s.push_clip(log_box);
+            s.push_text(
+                [84.0, -46.0],
+                "[00:01] pull granted\n[00:02] tx_begin #42\n[00:03] clip test line that extends far past right edge >>>",
+                FontFamily::Mono,
+                12.0,
+                Color::from_hex(0x93C5FD),
+                None,
+            );
+            s.pop_clip();
+            s
+        };
+
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+        let vp_show = Viewport::new(720, 420);
+        let bg = [0x0F, 0x17, 0x2A, 0xFF];
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut r) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto, "Auto adapter must exist");
+                continue;
+            };
+            let pulse_id = r.register_shader(pulse_wgsl).unwrap();
+            let showcase = build_showcase(pulse_id);
+
+            let mut counts = Vec::new();
+            for (label, zoom) in [("025x", 0.25), ("100x", 1.0), ("400x", 4.0)] {
+                let cam = Camera2D::new([0.0, 0.0], zoom);
+                let frame = r.render_at_time(&showcase, &cam, vp_show, 0.75).unwrap();
+                let non_bg = count_non_bg_pixels(&frame, bg, 6);
+                counts.push(non_bg);
+                let png = frame.encode_png().unwrap();
+                assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+                if dump && pref == AdapterPreference::Auto {
+                    let _ = std::fs::create_dir_all("outputs/phase1");
+                    let _ = frame.write_png(format!("outputs/phase1/showcase_{label}.png"));
+                }
+            }
+            assert!(
+                counts[0] > 500 && counts[1] > counts[0] && counts[2] > counts[1],
+                "Adapter {:?} showcase coverage should grow with zoom: {counts:?}",
+                r.adapter_summary()
+            );
         }
     }
 }

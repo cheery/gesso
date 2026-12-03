@@ -10,9 +10,9 @@
 - `WORK.md` — WIP-1 work queue (`Now` <= 1 `WRK-NNN` card; every active card has `Because:`, `Postcondition:`, and `Spec:`).
 - `FIXME.md` — Numbered defect ledger (`BUG-NNN` assigned before any fix; `fixed` requires `Root cause:` and `Verification:`).
 - `JOURNAL.md` — Decision log (`DEC-NNN` with `Why:` + `Rejected:`) and 3-question Kaizen per session.
-- `specs/` — Spec-before-code contracts (`specs/001-architecture-and-headless-spike.md` verified Phase 0).
-- `crates/` — Rust workspace (`crates/gesso-core/` headless `wgpu` renderer + `f64` camera; `crates/gesso-layout/` semantic zoom + `drape-core` bridge).
-- `assets/drape_phase3b.drap` — Optional 311 KB trained `TreeGNN` weights (engine falls back to `drape-core`'s `tuned_heuristic_params`).
+- `specs/` — Spec-before-code contracts (`specs/001-architecture-and-headless-spike.md`, `specs/002-unified-render-pipeline.md`).
+- `crates/` — Rust workspace (`crates/gesso-core/` unified single-pass headless `wgpu` pipeline; `crates/gesso-layout/` semantic zoom + `drape-core` bridge).
+- `assets/` — Bundled `assets/drape_phase3b.drap` weights (optional; falls back to heuristic) and deterministic `assets/fonts/` (Liberation Sans/Mono).
 - `tools/gate.py` — Sub-second, stdlib-only, repo-file-only structural & boundary gate (`.githooks/pre-commit`).
 
 ## Commands

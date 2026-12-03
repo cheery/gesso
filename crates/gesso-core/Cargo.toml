@@ -6,6 +6,7 @@ description = "Headless-first 2D/vector infinite-canvas renderer core (wgpu/WGSL
 
 [dependencies]
 bytemuck.workspace = true
+fontdue.workspace = true
 png.workspace = true
 pollster.workspace = true
 wgpu.workspace = true

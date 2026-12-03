@@ -43,3 +43,23 @@
 - **Learned:** Probing `wgpu` Vulkan-first (before GL) and avoiding eager `.or(async_call().await)` prevents unnecessary EGL initialization when Vulkan is already present; Mesa Vulkan WSI still logs two harmless `XDG_RUNTIME_DIR` lines when unset, while both Intel Arc and `llvmpipe` render cleanly without any display server.
 - **Mistakes & mechanism:** Caught an eager `Option::or(fut.await)` evaluation while refining the Vulkan-to-GL fallback in `crates/gesso-core/src/headless.rs` and replaced it with a lazy `match` before closing the task; documented the `XDG_RUNTIME_DIR` headless Vulkan note in `AGENTS.md` (`## Traps`).
 - **Next:** Author spec 002 (unified render pipeline) and pull `WRK-003` (Phase 1: unified single-pass SDF rounded rects/borders, anti-aliased cubic Bezier edges, glyph-atlas zoomable text, scissor clipping, and first-class custom WGSL shader cards with headless golden tests at `0.25x`, `1.0x`, and `4.0x` zoom).
+
+## 2026-12-03 — Phase 1 Unified Single-Pass SDF, Bezier, Text & Custom WGSL Pipeline (WRK-003)
+
+### Decisions
+
+- **DEC-005 — Target-agnostic single-pass `GessoPipeline`, embedded Liberation fonts, and dynamic-offset inline WGSL shader cards**
+  - **Why:** Splitting `GessoPipeline` (`crates/gesso-core/src/pipeline.rs`) from `HeadlessRenderer` lets Phase 2's Wayland window shell render through the exact same single `wgpu::RenderPass` batch encoder with zero duplicated code. Embedding `assets/fonts/LiberationSans-Regular.ttf` and `assets/fonts/LiberationMono-Regular.ttf` via `include_bytes!` with `fontdue` (`0.9`) guarantees deterministic metrics and crisp native-resolution glyph rasterization across `0.25x`–`4.0x` zoom regardless of host font configuration. Compiling user `gesso_fragment` WGSL snippets inside a `wgpu::ErrorFilter::Validation` scope with dynamic uniform offsets and automatic SDF rounded-rect masking turns live custom shaders into safe first-class canvas cards.
+  - **Rejected:** Loading OS fonts by path at runtime (non-deterministic across distros and sensitive to CWD), multi-pass per-card offscreen compositing for custom shaders (unnecessary overhead for Phase 1), and CPU-side rasterization of vector/text primitives.
+
+### Phase 1 Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release`: **10/10 tests passed, 0 warnings** (`0.54s` `gesso-core`, `0.01s` `gesso-layout`).
+- Verified all 5 worked examples from `specs/002-unified-render-pipeline.md` (SDF rounded rect + border, adaptive `f64` cubic Bezier flatness & pixel hit, native-resolution glyph caching at `6/24/96 px`, nested & empty scissor clips, custom WGSL UV shader + invalid WGSL error handling, and full composite Taut-like showcase at `0.25x`, `1.0x`, `4.0x` on both Intel Arc Vulkan and `llvmpipe`).
+- Visually inspected rendered showcase PNGs at `0.25x`, `1.0x`, and `4.0x`: confirmed crisp SDF corners/borders, smooth anti-aliased Bezier curves with zero faceting at `4x`, sharp native-resolution typography, clean scissor clipping, and exact painter's order across cards, edges, text, and custom WGSL shaders.
+
+### Kaizen
+
+- **Learned:** Evaluating all four primitive classes (SDF shapes, capsule Bezier segments, glyph quads, and vertex-index-generated custom shader quads) in `f64` camera-relative screen space before opening one `wgpu::RenderPass` keeps draw order exact, eliminates `f32` world-space jitter, and runs in `< 1 ms` per frame.
+- **Mistakes & mechanism:** Noted a subtle blending limitation in capsule-segmented Bezier strokes: opaque curves (`alpha = 1.0`) join seamlessly, whereas translucent curves (`alpha < 1.0`) would slightly double-blend at shared round segment caps. Mechanism: documented explicitly in `specs/002-unified-render-pipeline.md` (`## Blind Spots`) so future translucent-edge work knows to switch to stencil or curve-local coverage.
+- **Next:** Author spec 003 and pull `WRK-004` (Phase 2: wire `gesso-layout` semantic zoom + `drape-core` live card reflow into rendered canvas cards, and build a thin `gesso-window` Wayland/X11 `winit` shell reusing `GessoPipeline` for 60+ FPS interactive pan/zoom/resize).

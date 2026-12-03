@@ -4,11 +4,10 @@
 
 use std::path::Path;
 
-use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
-
 use crate::camera::{Camera2D, Viewport};
-use crate::scene::Scene;
+use crate::pipeline::GessoPipeline;
+use crate::scene::{FontFamily, Scene, ShaderId};
+use crate::text::TextEngine;
 
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -37,7 +36,10 @@ pub struct RenderedFrame {
 impl RenderedFrame {
     #[inline]
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        assert!(x < self.width && y < self.height, "pixel ({x}, {y}) out of bounds");
+        assert!(
+            x < self.width && y < self.height,
+            "pixel ({x}, {y}) out of bounds"
+        );
         let idx = ((y * self.width + x) * 4) as usize;
         [
             self.rgba[idx],
@@ -70,36 +72,10 @@ impl RenderedFrame {
     }
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct Vertex {
-    pos_ndc: [f32; 2],
-    color: [f32; 4],
-}
-
-impl Vertex {
-    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &[
-            wgpu::VertexAttribute {
-                offset: 0,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::size_of::<[f32; 2]>() as wgpu::BufferAddress,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-        ],
-    };
-}
-
 pub struct HeadlessRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    pipeline: GessoPipeline,
     adapter_summary: AdapterSummary,
 }
 
@@ -110,8 +86,6 @@ impl HeadlessRenderer {
     }
 
     async fn new_async(preference: AdapterPreference) -> Result<Self, String> {
-        // Probe Vulkan first to avoid noisy headless EGL Wayland WSI stderr when
-        // XDG_RUNTIME_DIR is unset; fall back to GL only if no Vulkan adapter exists.
         let adapter = match Self::request_adapter_on_backends(wgpu::Backends::VULKAN, preference).await
         {
             Some(a) => a,
@@ -141,45 +115,7 @@ impl HeadlessRenderer {
             .await
             .map_err(|e| format!("wgpu request_device failed: {e}"))?;
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gesso-solid-rect-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/solid_rect.wgsl").into()),
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("gesso-solid-rect-layout"),
-            bind_group_layouts: &[],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("gesso-solid-rect-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Vertex::LAYOUT],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: TARGET_FORMAT,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let pipeline = GessoPipeline::new(&device, TARGET_FORMAT);
 
         Ok(Self {
             device,
@@ -234,47 +170,47 @@ impl HeadlessRenderer {
         &self.adapter_summary
     }
 
-    /// Render `scene` through `camera` into an offscreen RGBA8 frame.
-    pub fn render(
+    pub fn text_engine(&self) -> &TextEngine {
+        self.pipeline.text_engine()
+    }
+
+    pub fn measure_text(
         &self,
+        text: &str,
+        family: FontFamily,
+        world_font_size: f64,
+        max_width: Option<f64>,
+    ) -> [f64; 2] {
+        self.pipeline
+            .measure_text(text, family, world_font_size, max_width)
+    }
+
+    pub fn register_shader(&mut self, wgsl_fragment_snippet: &str) -> Result<ShaderId, String> {
+        self.pipeline
+            .register_shader(&self.device, wgsl_fragment_snippet)
+    }
+
+    /// Render `scene` through `camera` at `time_secs = 0.0` into an offscreen RGBA8 frame.
+    pub fn render(
+        &mut self,
         scene: &Scene,
         camera: &Camera2D,
         viewport: Viewport,
     ) -> Result<RenderedFrame, String> {
+        self.render_at_time(scene, camera, viewport, 0.0)
+    }
+
+    /// Render `scene` through `camera` at an explicit animation timestamp `time_secs`.
+    pub fn render_at_time(
+        &mut self,
+        scene: &Scene,
+        camera: &Camera2D,
+        viewport: Viewport,
+        time_secs: f32,
+    ) -> Result<RenderedFrame, String> {
         if viewport.width == 0 || viewport.height == 0 {
             return Err("Viewport dimensions must be > 0".to_string());
         }
-
-        let mut vertices = Vec::with_capacity(scene.rects.len() * 6);
-        for item in &scene.rects {
-            let r = item.rect;
-            let c = item.color.to_rgba_f32();
-            let tl = camera.world_to_ndc_f32([r.x, r.y], viewport);
-            let tr = camera.world_to_ndc_f32([r.x + r.w, r.y], viewport);
-            let br = camera.world_to_ndc_f32([r.x + r.w, r.y + r.h], viewport);
-            let bl = camera.world_to_ndc_f32([r.x, r.y + r.h], viewport);
-            vertices.extend_from_slice(&[
-                Vertex { pos_ndc: tl, color: c },
-                Vertex { pos_ndc: bl, color: c },
-                Vertex { pos_ndc: br, color: c },
-                Vertex { pos_ndc: tl, color: c },
-                Vertex { pos_ndc: br, color: c },
-                Vertex { pos_ndc: tr, color: c },
-            ]);
-        }
-
-        let vertex_buffer = if !vertices.is_empty() {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("gesso-rect-vertices"),
-                        contents: bytemuck::cast_slice(&vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        } else {
-            None
-        };
 
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gesso-offscreen-target"),
@@ -310,27 +246,16 @@ impl HeadlessRenderer {
                 label: Some("gesso-headless-encoder"),
             });
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("gesso-main-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(scene.background.to_wgpu_color()),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
-            if let Some(vb) = &vertex_buffer {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_vertex_buffer(0, vb.slice(..));
-                pass.draw(0..vertices.len() as u32, 0..1);
-            }
-        }
+        self.pipeline.encode_scene(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &view,
+            scene,
+            camera,
+            viewport,
+            time_secs,
+        )?;
 
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {

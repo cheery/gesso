@@ -1,6 +1,15 @@
-//! Unified scene primitives rendered by Gesso.
+//! Unified ordered scene representation for Gesso's single-pass pipeline.
 
 use crate::camera::WorldRect;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShaderId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FontFamily {
+    Sans,
+    Mono,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color {
@@ -11,6 +20,8 @@ pub struct Color {
 }
 
 impl Color {
+    pub const TRANSPARENT: Self = Self::rgba(0, 0, 0, 0);
+
     pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
@@ -27,6 +38,11 @@ impl Color {
             b: (hex & 0xFF) as u8,
             a: 0xFF,
         }
+    }
+
+    pub const fn with_alpha(mut self, a: u8) -> Self {
+        self.a = a;
+        self
     }
 
     #[inline]
@@ -51,22 +67,64 @@ impl Color {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RectPrimitive {
+pub struct RoundedRectCmd {
     pub rect: WorldRect,
+    pub corner_radius: f64,
+    pub fill: Color,
+    pub border_width: f64,
+    pub border_color: Color,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CubicBezierCmd {
+    pub p0: [f64; 2],
+    pub p1: [f64; 2],
+    pub p2: [f64; 2],
+    pub p3: [f64; 2],
+    pub thickness: f64,
     pub color: Color,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextCmd {
+    pub origin: [f64; 2],
+    pub text: String,
+    pub family: FontFamily,
+    pub font_size: f64,
+    pub color: Color,
+    pub max_width: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShaderRectCmd {
+    pub rect: WorldRect,
+    pub corner_radius: f64,
+    pub shader_id: ShaderId,
+    pub params: [f32; 4],
+}
+
+/// Ordered draw commands executed in painter's order inside a single `wgpu::RenderPass`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawCmd {
+    RoundedRect(RoundedRectCmd),
+    CubicBezier(CubicBezierCmd),
+    Text(TextCmd),
+    ShaderRect(ShaderRectCmd),
+    PushClip(WorldRect),
+    PopClip,
 }
 
 #[derive(Debug, Clone)]
 pub struct Scene {
     pub background: Color,
-    pub rects: Vec<RectPrimitive>,
+    pub commands: Vec<DrawCmd>,
 }
 
 impl Default for Scene {
     fn default() -> Self {
         Self {
             background: Color::from_hex(0x12161E),
-            rects: Vec::new(),
+            commands: Vec::new(),
         }
     }
 }
@@ -75,11 +133,118 @@ impl Scene {
     pub fn new(background: Color) -> Self {
         Self {
             background,
-            rects: Vec::new(),
+            commands: Vec::new(),
         }
     }
 
-    pub fn push_rect(&mut self, rect: WorldRect, color: Color) {
-        self.rects.push(RectPrimitive { rect, color });
+    pub fn clear(&mut self) {
+        self.commands.clear();
+    }
+
+    /// Push a sharp-cornered solid rectangle (convenience wrapper over `RoundedRect`).
+    pub fn push_rect(&mut self, rect: WorldRect, fill: Color) {
+        self.commands.push(DrawCmd::RoundedRect(RoundedRectCmd {
+            rect,
+            corner_radius: 0.0,
+            fill,
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        }));
+    }
+
+    pub fn push_rounded_rect(
+        &mut self,
+        rect: WorldRect,
+        corner_radius: f64,
+        fill: Color,
+        border_width: f64,
+        border_color: Color,
+    ) {
+        self.commands.push(DrawCmd::RoundedRect(RoundedRectCmd {
+            rect,
+            corner_radius: corner_radius.max(0.0),
+            fill,
+            border_width: border_width.max(0.0),
+            border_color,
+        }));
+    }
+
+    pub fn push_circle(
+        &mut self,
+        center: [f64; 2],
+        radius: f64,
+        fill: Color,
+        border_width: f64,
+        border_color: Color,
+    ) {
+        let r = radius.max(0.0);
+        self.push_rounded_rect(
+            WorldRect::centered(center[0], center[1], r * 2.0, r * 2.0),
+            r,
+            fill,
+            border_width,
+            border_color,
+        );
+    }
+
+    pub fn push_cubic_bezier(
+        &mut self,
+        p0: [f64; 2],
+        p1: [f64; 2],
+        p2: [f64; 2],
+        p3: [f64; 2],
+        thickness: f64,
+        color: Color,
+    ) {
+        self.commands.push(DrawCmd::CubicBezier(CubicBezierCmd {
+            p0,
+            p1,
+            p2,
+            p3,
+            thickness: thickness.max(0.0),
+            color,
+        }));
+    }
+
+    pub fn push_text(
+        &mut self,
+        origin: [f64; 2],
+        text: impl Into<String>,
+        family: FontFamily,
+        font_size: f64,
+        color: Color,
+        max_width: Option<f64>,
+    ) {
+        self.commands.push(DrawCmd::Text(TextCmd {
+            origin,
+            text: text.into(),
+            family,
+            font_size: font_size.max(0.1),
+            color,
+            max_width,
+        }));
+    }
+
+    pub fn push_shader_rect(
+        &mut self,
+        rect: WorldRect,
+        corner_radius: f64,
+        shader_id: ShaderId,
+        params: [f32; 4],
+    ) {
+        self.commands.push(DrawCmd::ShaderRect(ShaderRectCmd {
+            rect,
+            corner_radius: corner_radius.max(0.0),
+            shader_id,
+            params,
+        }));
+    }
+
+    pub fn push_clip(&mut self, rect: WorldRect) {
+        self.commands.push(DrawCmd::PushClip(rect));
+    }
+
+    pub fn pop_clip(&mut self) {
+        self.commands.push(DrawCmd::PopClip);
     }
 }

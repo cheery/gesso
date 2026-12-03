@@ -9,7 +9,7 @@ pub mod protocol;
 pub use app::{TautBackend, TautCanvasHook};
 pub use client::{TautSocketClient, default_socket_path};
 pub use mapper::{EdgeMeta, sync_snapshot_to_workspace};
-pub use overlay::emit_taut_overlays;
+pub use overlay::{OverlayScreenLayout, compute_overlay_layout, emit_taut_overlays};
 pub use protocol::{
     TautAndonState, TautEvent, TautGraphNode, TautNodeStatus, TautReviewItem, TautSnapshot,
     TautStatusSnapshot, demo_diamond_snapshot, parse_andon, parse_cards, parse_event, parse_graph,
@@ -318,7 +318,7 @@ summary: Confirm deployment"
                 let cam = Camera2D::new(center, zoom);
                 let mut scene = Scene::new(Color::from_hex(0x0B1020));
                 ws.solve_and_emit(&mut engine, &cam, &mut scene);
-                emit_taut_overlays(&mut scene, &ws, &snap_normal, &edges, &cam, vp, 0.85);
+                emit_taut_overlays(&mut scene, &ws, &snap_normal, &edges, &cam, vp, 0.85, 1.25);
                 assert_eq!(ws.cards[0].last_solved().unwrap().tier, expected_tier);
 
                 let frame = renderer.render_at_time(&scene, &cam, vp, 0.85).unwrap();
@@ -346,11 +346,15 @@ summary: Confirm deployment"
                 &cam_andon,
                 vp,
                 1.4,
+                1.25,
             );
             let frame_andon = renderer.render_at_time(&scene_andon, &cam_andon, vp, 1.4).unwrap();
+            let layout_andon = compute_overlay_layout(vp, 1.25);
+            let ay0 = (layout_andon.andon[1] as u32 + 4).min(vp.height - 1);
+            let ay1 = ((layout_andon.andon[1] + layout_andon.andon[3]) as u32).min(vp.height);
             let mut red_banner_pixels = 0usize;
-            for y in 52..92 {
-                for x in 20..940 {
+            for y in ay0..ay1 {
+                for x in 20..(vp.width - 20) {
                     let [r, g, b, _] = frame_andon.pixel(x, y);
                     if r > 120 && r > g.saturating_add(50) && r > b.saturating_add(50) {
                         red_banner_pixels += 1;
@@ -365,5 +369,57 @@ summary: Confirm deployment"
                 let _ = frame_andon.write_png("outputs/phase4/taut_andon.png");
             }
         }
+    }
+
+    /// SPEC-005 Example 5: HiDPI & live-adjustable overlay ui_scale non-overlap & scaling check.
+    #[test]
+    fn spec005_example_5_hidpi_overlay_ui_scale_non_overlap_and_growth() {
+        let vp = Viewport::new(1280, 720);
+        for scale in [1.0, 1.5, 2.0, 2.5] {
+            let l = compute_overlay_layout(vp, scale);
+            assert!(
+                l.watch[0] + l.watch[2] < l.review[0],
+                "ui_scale={scale}: WATCH ({:?}) collided horizontally with REVIEW ({:?})",
+                l.watch,
+                l.review
+            );
+            assert!(
+                l.andon[1] > l.hud[1] + l.hud[3],
+                "ui_scale={scale}: ANDON ({:?}) collided vertically with HUD ({:?})",
+                l.andon,
+                l.hud
+            );
+        }
+
+        // Verify larger ui_scale renders strictly more auxiliary overlay foreground pixels
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::SoftwareFallback).unwrap();
+        let snap = demo_diamond_snapshot(true);
+        let ws = SpatialWorkspace::new();
+        let cam = Camera2D::new([0.0, 0.0], 1.0);
+        let bg = [0x0B, 0x10, 0x20, 0xFF];
+
+        let mut counts = Vec::new();
+        for scale in [1.0, 2.0] {
+            let mut scene = Scene::new(Color::from_hex(0x0B1020));
+            emit_taut_overlays(&mut scene, &ws, &snap, &[], &cam, vp, 0.0, scale);
+            let frame = renderer.render(&scene, &cam, vp).unwrap();
+            let non_bg = frame
+                .rgba
+                .chunks_exact(4)
+                .filter(|p| {
+                    p[0].abs_diff(bg[0])
+                        .max(p[1].abs_diff(bg[1]))
+                        .max(p[2].abs_diff(bg[2]))
+                        > 8
+                })
+                .count();
+            counts.push(non_bg);
+        }
+        assert!(
+            counts[1] > counts[0],
+            "ui_scale=2.0 coverage ({}) must exceed ui_scale=1.0 ({})",
+            counts[1],
+            counts[0]
+        );
     }
 }

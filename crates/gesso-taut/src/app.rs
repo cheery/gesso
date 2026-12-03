@@ -344,6 +344,7 @@ impl CanvasHook for TautCanvasHook {
         camera: &Camera2D,
         viewport: Viewport,
         time_secs: f32,
+        ui_scale: f64,
     ) {
         let mut temp_ws = SpatialWorkspace::new();
         temp_ws.cards = self.workspace_ref_for_overlay.clone();
@@ -355,6 +356,7 @@ impl CanvasHook for TautCanvasHook {
             camera,
             viewport,
             time_secs,
+            ui_scale,
         );
     }
 

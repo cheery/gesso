@@ -50,6 +50,15 @@ Render the 4-node Taut Diamond Reactor headlessly via `HeadlessRenderer` (`960 x
    - Top banner region contains unmistakable red Andon pixels (`R > 160, R > G + 60, R > B + 60`).
    - All rendered frames produce valid PNGs on both `Auto` (Intel Arc Vulkan) and `SoftwareFallback` (`llvmpipe`).
 
+### Example 5 — HiDPI & Live-Adjustable Auxiliary Overlay Scale (`ui_scale`)
+
+Auxiliary screen-pinned overlays (top HUD bar, red `ANDON HALTED` banner, bottom-left `WATCH STREAM` ticker, bottom-right `REVIEW` card) compute screen-space pixel geometry from `ui_scale = display_scale_factor * user_ui_scale` (clamped to `[0.75, 3.5]`, default ~2x larger than Phase 4's original `10.5–12 px` physical fonts, adjustable live via `,`/`.` or `F1`/`F2` or `[`/`]`, `0` to reset, and `--ui-scale` / `GESSO_UI_SCALE`):
+
+- For `viewport = 1280 x 720` across `ui_scale in [1.0, 1.5, 2.0, 2.5]`:
+  - `WATCH STREAM` right edge stays strictly left of `REVIEW` left edge (`watch.x + watch.w < review.x`) — zero horizontal collision.
+  - `ANDON HALTED` top edge stays strictly below the HUD bar (`andon.y > hud.y + hud.h`) — zero vertical collision.
+  - Auxiliary text foreground pixel count at `ui_scale = 2.0` is strictly greater than at `ui_scale = 1.0`.
+
 ## Blind Spots
 
 - **Protocol drift if Taut changes field names**: `gesso-taut` parses Taut's documented plain-text card keys (from Taut's control protocol specification); if Taut adds or renames card keys upstream, unknown keys are ignored gracefully rather than failing, so newly added telemetry fields won't appear until mapped.

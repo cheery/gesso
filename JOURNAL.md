@@ -125,3 +125,17 @@
 - **Learned:** Uncapped `PresentMode::Mailbox` + `ControlFlow::Poll` passes every headless test while making a real laptop spin at 110% CPU; pacing idle shader ticks to 30 Hz via `ControlFlow::WaitUntil` + VSync `Fifo` + layout caching (`emit_cached`) keeps interactive drags snappy while keeping the laptop cool and quiet.
 - **Mistakes & mechanism:** First-pass Kanban review overlay header clipped `"1 pending"` by 4 characters at `370 px` width; caught immediately during visual PNG inspection and widened to `416 px` with concise header copy. Both `BUG-001` and `BUG-002` now have automated source-guard regression tests in `crates/gesso-window/src/lib.rs` and entries in `AGENTS.md` (`## Traps`).
 - **Next:** Commit `BUG-002` + `WRK-006`, let Henri test `gesso_taut --demo` (and live `--sock` against a running `taut daemon`) and confirm laptop CPU stays quiet, then decide the next milestone with Henri.
+
+## 2026-12-03 — HiDPI & Live-Adjustable Auxiliary Overlay Scaling (`WRK-007`)
+
+### Decisions
+
+- **DEC-009 — Scale screen-pinned auxiliary overlays by `display_scale_factor * user_ui_scale` with Nordic-friendly live hotkeys (`,`/`.` + `F1`/`F2` + `[`/`]` + `0`)**
+  - **Why:** On HiDPI Wayland laptops (`scale_factor = 1.5x–2.0x`), drawing screen-pinned overlays at fixed `10.5–12` physical pixels rendered `5–6 pt` text. Passing `ui_scale = window.scale_factor() * user_ui_scale` into both `emit_hud` and `CanvasHook::emit_overlay` makes auxiliary windows ~2x larger and crisp out of the box across both 1x and HiDPI screens, while binding unshifted `,`/`.` and `F1`/`F2` (in addition to `[`/`]`, `0` reset, `--ui-scale`, and `GESSO_UI_SCALE`) works smoothly on Finnish/Nordic keyboards without `AltGr`.
+  - **Rejected:** Hardcoding a single larger pixel constant (would still look half-sized on 2x vs 1x monitors) or only binding `[`/`]` (awkward on Nordic layouts).
+
+### Kaizen
+
+- **Learned:** Screen-pinned HUD/auxiliary overlays must always multiply by `winit::window::Window::scale_factor()` (and update on `ScaleFactorChanged`) because `wgpu::SurfaceConfiguration` dimensions are in physical pixels, not logical points.
+- **Mistakes & mechanism:** Original `emit_hud` and `emit_taut_overlays` used unscaled physical pixels and did not guard against bottom-row panel collision when scaled up. Mechanism: centralized `hud_bar_screen_rect` + `compute_overlay_layout` with responsive width clamping and added `spec005_example_5_hidpi_overlay_ui_scale_non_overlap_and_growth` to verify non-overlap across `ui_scale in [1.0, 1.5, 2.0, 2.5]`.
+- **Next:** Commit `WRK-007` once Henri verifies the new overlay readability and `,`/`.` live scaling in `gesso_taut --demo`.

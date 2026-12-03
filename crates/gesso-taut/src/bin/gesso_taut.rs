@@ -27,16 +27,26 @@ fn main() {
             "--weights" => {
                 weights_path = args.next();
             }
+            "--ui-scale" => {
+                if let Some(val) = args.next() {
+                    // Propagate explicit CLI UI scale override into gesso-window
+                    unsafe {
+                        std::env::set_var("GESSO_UI_SCALE", val);
+                    }
+                }
+            }
             "-h" | "--help" => {
                 println!(
                     "gesso_taut — Spatial infinite-canvas UI for Taut Canvas Supervisor\n\n\
                      OPTIONS:\n  \
                      --sock <path>     Connect to live Taut AF_UNIX SOCK_SEQPACKET socket\n  \
                      --demo            Launch offline 4-node Diamond Reactor interactive demo\n  \
-                     --weights <path>  Optional DRAP weights path (default: assets/drape_phase3b.drap)\n\n\
+                     --weights <path>  Optional DRAP weights path (default: assets/drape_phase3b.drap)\n  \
+                     --ui-scale <num>  Override auxiliary overlay scale (e.g. 1.0, 1.5, 2.0)\n\n\
                      CONTROLS:\n  \
                      Drag bg: pan | Wheel: zoom to cursor | Drag card: move | Bottom-right grip: Drape resize\n  \
-                     1/2/3: Macro/Meso/Micro | H: GNN/Heuristic | Space: pause shaders (0% idle CPU) | R: reset\n  \
+                     1/2/3: Macro/Meso/Micro | ,/. or F1/F2 or [/]: UI scale | 0: reset UI scale\n  \
+                     H: GNN/Heuristic | Space: pause shaders (0% idle CPU) | R: reset camera | Esc: quit\n  \
                      P: pin/unpin selected | A/X: approve/reject pending review | !: ANDON pull/clear | W: watch/pulse"
                 );
                 return;

@@ -4,13 +4,19 @@
 
 ## Now
 
-*(Empty — Phases 0–4 roadmap complete (`WRK-001` through `WRK-006` verified)! Ready for Henri's review and next milestone.)*
+*(Empty — Phases 0–4 + HiDPI overlay scaling (`WRK-001` through `WRK-007`) verified! Ready for Henri's review and next milestone.)*
 
 ## Next
 
 *(Queue empty — candidate next steps: live multi-user/clickable HUD widgets, real font-shaping measurement callback into `drape-core`, or live WGSL shader editor card.)*
 
 ## Done
+
+### WRK-007 — HiDPI-aware and live-adjustable overlay UI scale for auxiliary panels
+- **Because:** Auxiliary screen-pinned overlays (top HUD bar, `WATCH STREAM`, `REVIEW`, `ANDON HALTED`) previously used unscaled `10.5–12 px` physical font sizes, making them unreadable on HiDPI laptop displays; Henri requested ~2x larger auxiliary text with live adjustability.
+- **Postcondition:** All auxiliary overlays scale cleanly by `effective_ui_scale = display_scale * user_ui_scale` (~2x larger out of the box), never overlap horizontally across `ui_scale in [0.75, 3.0]`, and adjust live via `,`/`.` (or `F1`/`F2`, `[`/`]`, `0` reset, `--ui-scale`, `GESSO_UI_SCALE`), verified by unit tests and visual PNG inspection.
+- **Spec:** `specs/005-taut-spatial-ui.md`
+- **Result:** Verified on 2026-12-03 with 22/22 Rust tests (`spec005_example_5_hidpi_overlay_ui_scale_non_overlap_and_growth`), 3/3 Python tests, and visual PNG inspection. Added `window.scale_factor()` + `ScaleFactorChanged` tracking in `crates/gesso-window/src/lib.rs`, ~2x larger default auxiliary overlay fonts across HUD, `WATCH STREAM`, `REVIEW`, and `ANDON HALTED`, non-overlapping responsive bottom-row partitioning in `crates/gesso-taut/src/overlay.rs`, and live scaling via `,`/`.` (`F1`/`F2`, `[`/`]`), `0` reset, `--ui-scale`, and `GESSO_UI_SCALE`.
 
 ### WRK-006 — Phase 4 flagship spatial UI for Taut Canvas Supervisor
 - **Because:** Building a real spatial UI for Taut (`GRAPH`, `STATUS`, `INSPECT`, `LOGS`, `WATCH`, `REVIEWS`, `ANDON`) stress-tests Gesso's unified pipeline, `drape` semantic zoom, live code/log views, and custom status shaders on a genuine multi-process system.

@@ -43,12 +43,14 @@ pub trait CanvasHook {
     }
 
     /// Emit optional extra world- or screen-space overlays (e.g. Andon banner, review panel, pulses).
+    /// `ui_scale` combines the display HiDPI `scale_factor` and the user's live UI scale adjustment.
     fn emit_overlay(
         &self,
         _scene: &mut Scene,
         _camera: &Camera2D,
         _viewport: Viewport,
         _time_secs: f32,
+        _ui_scale: f64,
     ) {
     }
 
@@ -202,6 +204,9 @@ pub struct InteractiveCanvasApp<H: CanvasHook = NoopHook> {
     hook: H,
     use_gnn: bool,
     animate_shaders: bool,
+    display_scale: f64,
+    user_ui_scale: f64,
+    user_ui_scale_override: Option<f64>,
     layout_dirty: bool,
     needs_redraw: bool,
     next_anim_frame: Instant,
@@ -226,6 +231,11 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             _ => DrapeLayoutEngine::heuristic_only(),
         };
         let use_gnn = engine.mode() == LayoutMode::TrainedGnn;
+        let env_ui_scale = std::env::var("GESSO_UI_SCALE")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.5, 3.0));
         let now = Instant::now();
         Self {
             title: title.into(),
@@ -238,6 +248,9 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             hook,
             use_gnn,
             animate_shaders: true,
+            display_scale: 1.0,
+            user_ui_scale: env_ui_scale.unwrap_or(1.25),
+            user_ui_scale_override: env_ui_scale,
             layout_dirty: true,
             needs_redraw: true,
             next_anim_frame: now + IDLE_ANIM_INTERVAL,
@@ -248,6 +261,20 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             fps_ema: 30.0,
             last_drape_us: 0.0,
         }
+    }
+
+    fn effective_ui_scale(&self) -> f64 {
+        (self.display_scale * self.user_ui_scale).clamp(0.75, 3.5)
+    }
+
+    fn default_user_scale_for_dpi(display_scale: f64) -> f64 {
+        // Keep auxiliary overlay text ~2x larger than unscaled 10-12 px across both 1x and HiDPI.
+        if display_scale <= 1.25 { 1.35 } else { 1.05 }
+    }
+
+    fn adjust_ui_scale(&mut self, delta: f64) {
+        self.user_ui_scale = (self.user_ui_scale + delta).clamp(0.5, 2.5);
+        self.needs_redraw = true;
     }
 
     fn toggle_layout_mode(&mut self) {
@@ -277,6 +304,7 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
         let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
         self.fps_ema = self.fps_ema * 0.85 + inst_fps * 0.15;
 
+        let ui_scale = self.effective_ui_scale();
         let Some(gpu) = &mut self.gpu else {
             return;
         };
@@ -294,7 +322,8 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             self.layout_dirty = false;
         }
         self.workspace.emit_cached(&mut scene);
-        self.hook.emit_overlay(&mut scene, &self.camera, vp, time_secs);
+        self.hook
+            .emit_overlay(&mut scene, &self.camera, vp, time_secs, ui_scale);
 
         let extra_hud = self.hook.hud_suffix();
         emit_hud(
@@ -305,6 +334,7 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             self.last_drape_us,
             self.engine.mode(),
             self.animate_shaders,
+            ui_scale,
             &self.workspace,
             extra_hud.as_deref(),
         );
@@ -366,6 +396,12 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                 .create_window(attrs)
                 .expect("failed to create winit window"),
         );
+        self.display_scale = window.scale_factor().clamp(1.0, 4.0);
+        if let Some(ov) = self.user_ui_scale_override {
+            self.user_ui_scale = ov;
+        } else {
+            self.user_ui_scale = Self::default_user_scale_for_dpi(self.display_scale);
+        }
         let gpu = GpuSurfaceState::new(window.clone()).expect("failed to init wgpu surface");
         let shader_id = gpu.status_shader;
         for card in &mut self.workspace.cards {
@@ -395,6 +431,10 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
+                self.needs_redraw = true;
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.display_scale = scale_factor.clamp(1.0, 4.0);
                 self.needs_redraw = true;
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -578,6 +618,28 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     }
                 }
 
+                // Built-in UI scale hotkeys (Nordic/US-friendly: ,/. or F1/F2 or [/], 0 reset)
+                match logical_key.as_ref() {
+                    Key::Named(NamedKey::F1)
+                    | Key::Character(",")
+                    | Key::Character("[") => {
+                        self.adjust_ui_scale(-0.15);
+                        return;
+                    }
+                    Key::Named(NamedKey::F2)
+                    | Key::Character(".")
+                    | Key::Character("]") => {
+                        self.adjust_ui_scale(0.15);
+                        return;
+                    }
+                    Key::Character("0") => {
+                        self.user_ui_scale = Self::default_user_scale_for_dpi(self.display_scale);
+                        self.needs_redraw = true;
+                        return;
+                    }
+                    _ => {}
+                }
+
                 // Built-in canvas shortcuts
                 match logical_key.as_ref() {
                     Key::Character("r") | Key::Character("R") => {
@@ -679,6 +741,15 @@ pub fn run_interactive_with_hook<H: CanvasHook>(
         .map_err(|e| format!("winit run_app error: {e}"))
 }
 
+/// Compute the top HUD bar screen-space rectangle `[x, y, w, h]` for a given `ui_scale`.
+pub fn hud_bar_screen_rect(vp: Viewport, ui_scale: f64) -> [f64; 4] {
+    let s = ui_scale.clamp(0.75, 3.5);
+    let pad = 10.0 * s;
+    let bar_w = (vp.width as f64 - pad * 2.0).max(200.0);
+    let bar_h = 36.0 * s;
+    [pad, pad, bar_w, bar_h]
+}
+
 /// Draw a crisp screen-pinned HUD overlay in the same single render pass.
 #[allow(clippy::too_many_arguments)]
 fn emit_hud(
@@ -689,6 +760,7 @@ fn emit_hud(
     drape_us: f64,
     mode: LayoutMode,
     animating: bool,
+    ui_scale: f64,
     workspace: &SpatialWorkspace,
     extra_suffix: Option<&str>,
 ) {
@@ -704,12 +776,12 @@ fn emit_hud(
         }
     }
     let mode_str = match mode {
-        LayoutMode::TrainedGnn => "Drape GNN",
-        LayoutMode::TunedHeuristicFallback => "Drape Heur",
+        LayoutMode::TrainedGnn => "GNN",
+        LayoutMode::TunedHeuristicFallback => "Heur",
     };
     let anim_str = if animating { "live" } else { "paused" };
     let mut hud_text = format!(
-        "GESSO | {:.0}% | {:.0} FPS ({}) | {} {:.0} us | M:{}/m:{}/u:{} | 1/2/3 H Space R Esc",
+        "GESSO | {:.0}% | {:.0}fps ({}) | {} {:.0}us | M:{}/m:{}/u:{} | UI {:.0}% (,/. 0)",
         camera.zoom * 100.0,
         fps,
         anim_str,
@@ -718,32 +790,38 @@ fn emit_hud(
         n_macro,
         n_meso,
         n_micro,
+        ui_scale * 100.0,
     );
     if let Some(extra) = extra_suffix {
         hud_text.push_str(" | ");
         hud_text.push_str(extra);
     }
 
+    let s = ui_scale.clamp(0.75, 3.5);
     let inv_z = 1.0 / camera.zoom;
-    let bar_w_px = (vp.width as f64 - 24.0).max(200.0);
-    let bar_h_px = 30.0;
-    let tl = camera.screen_to_world([12.0, 12.0], vp);
+    let [bx, by, bw, bh] = hud_bar_screen_rect(vp, s);
+    let tl = camera.screen_to_world([bx, by], vp);
+    let bar_world = WorldRect::new(tl[0], tl[1], bw * inv_z, bh * inv_z);
     scene.push_rounded_rect(
-        WorldRect::new(tl[0], tl[1], bar_w_px * inv_z, bar_h_px * inv_z),
-        8.0 * inv_z,
-        Color::rgba(15, 23, 42, 225),
-        1.0 * inv_z,
+        bar_world,
+        8.0 * s * inv_z,
+        Color::rgba(15, 23, 42, 230),
+        (1.2 * s).max(1.0) * inv_z,
         Color::from_hex(0x334155),
     );
-    let text_origin = camera.screen_to_world([24.0, 20.0], vp);
+    let font_px = 16.0 * s;
+    let text_y = by + ((bh - font_px) * 0.5).max(3.0 * s);
+    let text_origin = camera.screen_to_world([bx + 12.0 * s, text_y], vp);
+    scene.push_clip(bar_world);
     scene.push_text(
         text_origin,
         hud_text,
         FontFamily::Mono,
-        12.0 * inv_z,
+        font_px * inv_z,
         Color::from_hex(0xE2E8F0),
         None,
     );
+    scene.pop_clip();
 }
 
 #[cfg(test)]

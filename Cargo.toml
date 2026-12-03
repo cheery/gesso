@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/gesso-core",
     "crates/gesso-layout",
+    "crates/gesso-window",
 ]
 
 [workspace.package]
@@ -17,3 +18,4 @@ fontdue = "0.9"
 png = "0.17"
 pollster = "0.4"
 wgpu = "24.0"
+winit = "0.30"

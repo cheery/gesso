@@ -1,0 +1,12 @@
+[package]
+name = "gesso-window"
+version.workspace = true
+edition.workspace = true
+description = "Thin Wayland/X11 winit interactive shell reusing gesso-core GessoPipeline"
+
+[dependencies]
+gesso-core = { path = "../gesso-core" }
+gesso-layout = { path = "../gesso-layout" }
+pollster.workspace = true
+wgpu.workspace = true
+winit.workspace = true

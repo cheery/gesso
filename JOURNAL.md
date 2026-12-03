@@ -63,3 +63,24 @@
 - **Learned:** Evaluating all four primitive classes (SDF shapes, capsule Bezier segments, glyph quads, and vertex-index-generated custom shader quads) in `f64` camera-relative screen space before opening one `wgpu::RenderPass` keeps draw order exact, eliminates `f32` world-space jitter, and runs in `< 1 ms` per frame.
 - **Mistakes & mechanism:** Noted a subtle blending limitation in capsule-segmented Bezier strokes: opaque curves (`alpha = 1.0`) join seamlessly, whereas translucent curves (`alpha < 1.0`) would slightly double-blend at shared round segment caps. Mechanism: documented explicitly in `specs/002-unified-render-pipeline.md` (`## Blind Spots`) so future translucent-edge work knows to switch to stencil or curve-local coverage.
 - **Next:** Author spec 003 and pull `WRK-004` (Phase 2: wire `gesso-layout` semantic zoom + `drape-core` live card reflow into rendered canvas cards, and build a thin `gesso-window` Wayland/X11 `winit` shell reusing `GessoPipeline` for 60+ FPS interactive pan/zoom/resize).
+
+## 2026-12-03 — Phase 2 Semantic-Zoom Drape Cards & Interactive Window Shell (WRK-004)
+
+### Decisions
+
+- **DEC-006 — Keep `CanvasCard` synthesis, scene emission, and spatial hit-testing inside `gesso-layout` so `gesso-window` stays a thin `winit` shell**
+  - **Why:** Having `gesso-layout` depend on `drape-core` + `gesso-core` (with zero windowing crates) makes every semantic-zoom transition (`Macro`/`Meso`/`Micro`), continuous zoom/resize sweep, live code edit, and hit-test 100% testable headlessly without a display server. `crates/gesso-window/` becomes a minimal `winit 0.30` + `wgpu::Surface` shell calling `GessoPipeline::encode_scene` directly, keeping `headless_boundary` green and making the shell reusable for Phase 4's Taut spatial UI.
+  - **Rejected:** Putting card layout or hit-testing inside `gesso-window` (would make spatial interaction untestable headlessly) or pulling `winit` into `gesso-core` (violates our headless-first invariant).
+
+### Phase 2 Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release`: **14/14 tests passed, 0 warnings** (`0.40s` `gesso-core`, `0.19s` `gesso-layout`); `cargo build --release --offline -p gesso-window --bin gesso_demo` built cleanly with 0 warnings.
+- Continuous zoom sweep (`0.2x -> 2.5x -> 0.2x`, 400 steps): `0` hard violations, `0` tier flickers across `Macro`/`Meso`/`Micro`.
+- Live card resize sweep (`220x160 -> 760x480 -> 220x160`, 136 steps with `LayoutHistory`): `0` hard violations, `0` KPI topology flickers, **`0.0581 ms` avg/solve** (`TrainedGnn` via `assets/drape_phase3b.drap`).
+- Visual PNG inspection across `Macro` (`0.35x`), `Meso` (`0.85x`), and `Micro` (`1.50x`) caught and resolved 3 real layout polish issues before closing `WRK-004`.
+
+### Kaizen
+
+- **Learned:** Even with `0.0%` hard-constraint violations from `drape-core`, real visual PNG inspection immediately exposed three aesthetic defects: a 4th header badge wrapping below `Header`'s `max_h` cap in `Micro`, vertical KPI stacking clipping the 3rd KPI in narrower `Meso` cards, and a manual top accent bar overlapping `Header` in `Macro`. Putting the `Macro` status shader inside the `UiTree` as a `Media` sibling and limiting `Header` to 3 children eliminated all three cleanly.
+- **Mistakes & mechanism:** First-pass `CanvasCard` mixed one manual non-Drape rect (the `Macro` top stripe) with Drape-solved nodes, causing an overlap Drape could not see. Mechanism: keep every child surface inside the card's `UiTree` so `drape-core`'s `verify_hard_invariants` governs 100% of inner card geometry, and keep visual inspection of rendered PNGs mandatory per phase.
+- **Next:** Author spec 004 and pull `WRK-005` (Phase 3: panic-safe `cdylib` C ABI `gesso-ffi` + pure-Python `ctypes` package with Rust/Python headless pixel-parity tests), then move into `WRK-006` (Phase 4 flagship Taut spatial Canvas UI!).

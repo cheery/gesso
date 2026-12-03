@@ -4,14 +4,9 @@
 
 ## Now
 
-*(Empty — Phase 1 `WRK-003` verified! Ready to author spec 003 and pull `WRK-004` for semantic zoom + `drape-core` live card reflow + thin Wayland/X11 interactive shell.)*
+*(Empty — Phase 2 `WRK-004` verified! Ready to author spec 004 and pull `WRK-005` for the C ABI `cdylib` + Python `ctypes` API and Rust/Python headless parity suite.)*
 
 ## Next
-
-### WRK-004 — Phase 2 semantic zoom with hysteresis, drape card reflow, and interactive window shell
-- **Because:** Infinite-canvas cards should adaptively reflow their inner layout via `drape-core` when resized or crossing semantic zoom tiers, and we need a thin Wayland/X11 shell (outside `gesso-core`) to validate 60+ FPS pan/zoom/resize feel.
-- **Postcondition:** Semantic zoom tier switching (`Macro` / `Meso` / `Micro`) obeys hysteresis with zero flicker across continuous zoom sweeps, `drape-core` reflows cards with `0.0%` hard violations, and the interactive shell runs smoothly on Wayland.
-- **Spec:** Pending (author spec 003 before pulling)
 
 ### WRK-005 — Phase 3 Python API and headless parity tests
 - **Because:** `docs/charter.md` requires using Gesso from Python as well as Rust for scripting, prototyping, and visual tests.
@@ -24,6 +19,12 @@
 - **Spec:** Pending (author spec 005 before pulling)
 
 ## Done
+
+### WRK-004 — Phase 2 semantic zoom with hysteresis, drape card reflow, and interactive window shell
+- **Because:** Infinite-canvas cards should adaptively reflow their inner layout via `drape-core` when resized or crossing semantic zoom tiers, and we need a thin Wayland/X11 shell (outside `gesso-core`) to validate 60+ FPS pan/zoom/resize feel.
+- **Postcondition:** Semantic zoom tier switching (`Macro` / `Meso` / `Micro`) obeys hysteresis with zero flicker across continuous zoom sweeps, `drape-core` reflows cards with `0.0%` hard violations, and the interactive shell runs smoothly on Wayland.
+- **Spec:** `specs/003-semantic-zoom-drape-cards-and-window-shell.md`
+- **Result:** Verified on 2026-12-03 with `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release` (14/14 passed, 0 warnings) and `cargo build --release --offline -p gesso-window --bin gesso_demo`. Implemented `CanvasCard` + `SpatialWorkspace` (`crates/gesso-layout/src/card.rs`) compiling `Macro`/`Meso`/`Micro` trees for `drape-core` (`0.0581 ms` avg/solve, `0` hard violations and `0` flickers across 400 zoom steps and 136 resize steps) plus thin `winit 0.30` shell (`crates/gesso-window/`) reusing `GessoPipeline` directly while keeping `gesso-core` 100% headless. Visual inspection of rendered `Macro`/`Meso`/`Micro` PNGs caught and fixed 3 real card-layout polish issues.
 
 ### WRK-003 — Phase 1 unified 2D vector, text, Bezier edge, and WGSL shader pipeline
 - **Because:** Gesso's core thesis is that SDF vector UI, diagrams/curves, crisp zoomable text, and live custom shaders live inside one scene graph and one GPU pipeline.

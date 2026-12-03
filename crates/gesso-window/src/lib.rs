@@ -1,11 +1,13 @@
 //! Thin interactive Wayland/X11 `winit` shell for Gesso.
 //!
 //! Strictly isolated outside `gesso-core` (enforced by `tools/gate.py` `headless_boundary`).
-//! Renders directly through `gesso_core::GessoPipeline` in a single `wgpu::RenderPass`.
+//! Renders directly through `gesso_core::GessoPipeline` in a single `wgpu::RenderPass`,
+//! using VSync (`PresentMode::Fifo`) and paced `ControlFlow::WaitUntil`/`Wait` to keep
+//! laptop CPU usage low when idle (`BUG-002`).
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gesso_core::{Camera2D, Color, FontFamily, GessoPipeline, Scene, ShaderId, Viewport, WorldRect};
 use gesso_layout::{
@@ -17,6 +19,52 @@ use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, Window
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
+
+/// Idle shader animation interval (~30 Hz keeps laptop CPU quiet while smooth).
+const IDLE_ANIM_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Optional application hook allowing downstream apps (e.g. `gesso-taut`) to reuse
+/// `gesso-window`'s `winit` + `wgpu` shell with custom overlays, hotkeys, and live updates.
+pub trait CanvasHook {
+    /// Called before each frame; return `true` if `workspace` cards/edges changed and need re-layout.
+    fn on_tick(&mut self, _workspace: &mut SpatialWorkspace, _status_shader: ShaderId) -> bool {
+        false
+    }
+
+    /// Handle an application-specific key press when not editing a card's code pane.
+    /// Return `true` if the key was consumed (triggers re-layout + redraw).
+    fn on_key(
+        &mut self,
+        _key: &str,
+        _workspace: &mut SpatialWorkspace,
+        _status_shader: ShaderId,
+    ) -> bool {
+        false
+    }
+
+    /// Emit optional extra world- or screen-space overlays (e.g. Andon banner, review panel, pulses).
+    fn emit_overlay(
+        &self,
+        _scene: &mut Scene,
+        _camera: &Camera2D,
+        _viewport: Viewport,
+        _time_secs: f32,
+    ) {
+    }
+
+    /// Optional extra status text appended to the top HUD bar.
+    fn hud_suffix(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the hook wants periodic wakeups even if shader animation is paused (e.g. live `WATCH`).
+    fn needs_periodic_tick(&self) -> bool {
+        false
+    }
+}
+
+pub struct NoopHook;
+impl CanvasHook for NoopHook {}
 
 #[derive(Debug, Clone, Copy)]
 enum DragMode {
@@ -104,11 +152,9 @@ impl GpuSurfaceState {
             .find(|f| !f.is_srgb())
             .unwrap_or(caps.formats[0]);
 
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else {
-            wgpu::PresentMode::Fifo
-        };
+        // Always use VSync-paced Fifo (guaranteed by WebGPU/Vulkan) instead of uncapped
+        // Mailbox so laptop fans and CPU do not spin at 1000+ FPS (BUG-002).
+        let present_mode = wgpu::PresentMode::Fifo;
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -145,14 +191,20 @@ impl GpuSurfaceState {
     }
 }
 
-pub struct InteractiveCanvasApp {
+pub struct InteractiveCanvasApp<H: CanvasHook = NoopHook> {
     title: String,
     weights_path: Option<String>,
     gpu: Option<GpuSurfaceState>,
     camera: Camera2D,
+    default_camera: Camera2D,
     workspace: SpatialWorkspace,
     engine: DrapeLayoutEngine,
+    hook: H,
     use_gnn: bool,
+    animate_shaders: bool,
+    layout_dirty: bool,
+    needs_redraw: bool,
+    next_anim_frame: Instant,
     cursor_screen: [f64; 2],
     drag: Option<DragMode>,
     start_time: Instant,
@@ -161,11 +213,13 @@ pub struct InteractiveCanvasApp {
     last_drape_us: f64,
 }
 
-impl InteractiveCanvasApp {
+impl<H: CanvasHook> InteractiveCanvasApp<H> {
     pub fn new(
         title: impl Into<String>,
         workspace: SpatialWorkspace,
         weights_path: Option<String>,
+        initial_camera: Camera2D,
+        hook: H,
     ) -> Self {
         let engine = match &weights_path {
             Some(p) if Path::new(p).is_file() => DrapeLayoutEngine::from_drap_or_fallback(p),
@@ -177,15 +231,21 @@ impl InteractiveCanvasApp {
             title: title.into(),
             weights_path,
             gpu: None,
-            camera: Camera2D::new([20.0, 0.0], 0.95),
+            camera: initial_camera,
+            default_camera: initial_camera,
             workspace,
             engine,
+            hook,
             use_gnn,
+            animate_shaders: true,
+            layout_dirty: true,
+            needs_redraw: true,
+            next_anim_frame: now + IDLE_ANIM_INTERVAL,
             cursor_screen: [640.0, 360.0],
             drag: None,
             start_time: now,
             last_frame: now,
-            fps_ema: 60.0,
+            fps_ema: 30.0,
             last_drape_us: 0.0,
         }
     }
@@ -198,6 +258,8 @@ impl InteractiveCanvasApp {
             self.engine = DrapeLayoutEngine::from_drap_or_fallback(p);
             self.use_gnn = self.engine.mode() == LayoutMode::TrainedGnn;
         }
+        self.layout_dirty = true;
+        self.needs_redraw = true;
     }
 
     fn viewport(&self) -> Viewport {
@@ -212,20 +274,29 @@ impl InteractiveCanvasApp {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f64().max(1e-5);
         self.last_frame = now;
-        let inst_fps = (1.0 / dt).clamp(1.0, 500.0);
-        self.fps_ema = self.fps_ema * 0.9 + inst_fps * 0.1;
+        let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
+        self.fps_ema = self.fps_ema * 0.85 + inst_fps * 0.15;
 
         let Some(gpu) = &mut self.gpu else {
             return;
         };
+        let status_shader = gpu.status_shader;
+        if self.hook.on_tick(&mut self.workspace, status_shader) {
+            self.layout_dirty = true;
+        }
+
         let vp = Viewport::new(gpu.config.width, gpu.config.height);
         let time_secs = now.duration_since(self.start_time).as_secs_f32();
 
         let mut scene = Scene::new(Color::from_hex(0x0B1020));
-        self.last_drape_us = self
-            .workspace
-            .solve_and_emit(&mut self.engine, &self.camera, &mut scene);
+        if self.layout_dirty {
+            self.last_drape_us = self.workspace.solve_all(&mut self.engine, &self.camera);
+            self.layout_dirty = false;
+        }
+        self.workspace.emit_cached(&mut scene);
+        self.hook.emit_overlay(&mut scene, &self.camera, vp, time_secs);
 
+        let extra_hud = self.hook.hud_suffix();
         emit_hud(
             &mut scene,
             &self.camera,
@@ -233,7 +304,9 @@ impl InteractiveCanvasApp {
             self.fps_ema,
             self.last_drape_us,
             self.engine.mode(),
+            self.animate_shaders,
             &self.workspace,
+            extra_hud.as_deref(),
         );
 
         let frame = match gpu.surface.get_current_texture() {
@@ -275,10 +348,12 @@ impl InteractiveCanvasApp {
 
         gpu.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
+        self.needs_redraw = false;
+        self.next_anim_frame = Instant::now() + IDLE_ANIM_INTERVAL;
     }
 }
 
-impl ApplicationHandler for InteractiveCanvasApp {
+impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
             return;
@@ -299,6 +374,8 @@ impl ApplicationHandler for InteractiveCanvasApp {
             }
         }
         self.gpu = Some(gpu);
+        self.layout_dirty = true;
+        self.needs_redraw = true;
         window.request_redraw();
     }
 
@@ -318,6 +395,7 @@ impl ApplicationHandler for InteractiveCanvasApp {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
+                self.needs_redraw = true;
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let new_screen = [position.x, position.y];
@@ -333,6 +411,7 @@ impl ApplicationHandler for InteractiveCanvasApp {
                             self.drag = Some(DragMode::Pan {
                                 last_screen: new_screen,
                             });
+                            self.needs_redraw = true;
                         }
                         DragMode::MoveCard {
                             card_index,
@@ -349,6 +428,8 @@ impl ApplicationHandler for InteractiveCanvasApp {
                                 card_index,
                                 last_world: cur_world,
                             });
+                            self.layout_dirty = true;
+                            self.needs_redraw = true;
                         }
                         DragMode::ResizeCard {
                             card_index,
@@ -362,6 +443,8 @@ impl ApplicationHandler for InteractiveCanvasApp {
                                     start_size[1] + (cur_world[1] - start_world[1]),
                                 );
                             }
+                            self.layout_dirty = true;
+                            self.needs_redraw = true;
                         }
                     }
                 }
@@ -402,6 +485,7 @@ impl ApplicationHandler for InteractiveCanvasApp {
                             last_screen: self.cursor_screen,
                         });
                     }
+                    self.needs_redraw = true;
                 }
                 (MouseButton::Middle, ElementState::Pressed) => {
                     self.drag = Some(DragMode::Pan {
@@ -422,6 +506,8 @@ impl ApplicationHandler for InteractiveCanvasApp {
                     let factor = 1.12_f64.powf(scroll_y);
                     let vp = self.viewport();
                     self.camera.zoom_at(self.cursor_screen, factor, vp);
+                    self.layout_dirty = true;
+                    self.needs_redraw = true;
                 }
             }
             WindowEvent::KeyboardInput {
@@ -437,6 +523,7 @@ impl ApplicationHandler for InteractiveCanvasApp {
                 if logical_key == Key::Named(NamedKey::Escape) {
                     if self.workspace.editing_code_card.is_some() {
                         self.workspace.editing_code_card = None;
+                        self.needs_redraw = true;
                     } else {
                         self.gpu = None;
                         event_loop.exit();
@@ -450,10 +537,12 @@ impl ApplicationHandler for InteractiveCanvasApp {
                         match &logical_key {
                             Key::Named(NamedKey::Backspace) => {
                                 card.edit_backspace();
+                                self.needs_redraw = true;
                                 return;
                             }
                             Key::Named(NamedKey::Enter) => {
                                 card.edit_newline();
+                                self.needs_redraw = true;
                                 return;
                             }
                             _ => {
@@ -463,6 +552,7 @@ impl ApplicationHandler for InteractiveCanvasApp {
                                             card.edit_insert_char(ch);
                                         }
                                     }
+                                    self.needs_redraw = true;
                                     return;
                                 }
                             }
@@ -470,27 +560,57 @@ impl ApplicationHandler for InteractiveCanvasApp {
                     }
                 }
 
-                // Canvas shortcuts when not editing code
+                // Space toggles live shader animation (paused = 0% idle CPU).
+                if logical_key == Key::Named(NamedKey::Space) {
+                    self.animate_shaders = !self.animate_shaders;
+                    self.needs_redraw = true;
+                    return;
+                }
+
+                // Delegate application-specific hotkeys to hook first.
+                if let Key::Character(ch) = logical_key.as_ref() {
+                    if let Some(gpu) = &self.gpu {
+                        if self.hook.on_key(ch, &mut self.workspace, gpu.status_shader) {
+                            self.layout_dirty = true;
+                            self.needs_redraw = true;
+                            return;
+                        }
+                    }
+                }
+
+                // Built-in canvas shortcuts
                 match logical_key.as_ref() {
                     Key::Character("r") | Key::Character("R") => {
-                        self.camera = Camera2D::new([20.0, 0.0], 0.95);
+                        self.camera = self.default_camera;
+                        self.layout_dirty = true;
+                        self.needs_redraw = true;
                     }
                     Key::Character("1") => {
                         self.camera.zoom = 0.35;
+                        self.layout_dirty = true;
+                        self.needs_redraw = true;
                     }
                     Key::Character("2") => {
                         self.camera.zoom = 0.85;
+                        self.layout_dirty = true;
+                        self.needs_redraw = true;
                     }
                     Key::Character("3") => {
                         self.camera.zoom = 1.55;
+                        self.layout_dirty = true;
+                        self.needs_redraw = true;
                     }
                     Key::Character("+") | Key::Character("=") => {
                         let vp = self.viewport();
                         self.camera.zoom_at(self.cursor_screen, 1.2, vp);
+                        self.layout_dirty = true;
+                        self.needs_redraw = true;
                     }
                     Key::Character("-") => {
                         let vp = self.viewport();
                         self.camera.zoom_at(self.cursor_screen, 1.0 / 1.2, vp);
+                        self.layout_dirty = true;
+                        self.needs_redraw = true;
                     }
                     Key::Character("h") | Key::Character("H") => {
                         self.toggle_layout_mode();
@@ -505,9 +625,19 @@ impl ApplicationHandler for InteractiveCanvasApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = &self.gpu {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(gpu) = &self.gpu else {
+            return;
+        };
+        let now = Instant::now();
+        let periodic = self.animate_shaders || self.hook.needs_periodic_tick();
+        if self.needs_redraw || (periodic && now >= self.next_anim_frame) {
             gpu.window.request_redraw();
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + IDLE_ANIM_INTERVAL));
+        } else if periodic {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_anim_frame));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 
@@ -523,15 +653,34 @@ pub fn run_interactive(
     workspace: SpatialWorkspace,
     weights_path: Option<String>,
 ) -> Result<(), String> {
+    run_interactive_with_hook(
+        title,
+        workspace,
+        weights_path,
+        Camera2D::new([20.0, 0.0], 0.95),
+        NoopHook,
+    )
+}
+
+/// Launch the interactive Gesso window shell with a custom `CanvasHook`.
+pub fn run_interactive_with_hook<H: CanvasHook>(
+    title: impl Into<String>,
+    workspace: SpatialWorkspace,
+    weights_path: Option<String>,
+    initial_camera: Camera2D,
+    hook: H,
+) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("EventLoop error: {e}"))?;
-    event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = InteractiveCanvasApp::new(title, workspace, weights_path);
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app =
+        InteractiveCanvasApp::new(title, workspace, weights_path, initial_camera, hook);
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("winit run_app error: {e}"))
 }
 
 /// Draw a crisp screen-pinned HUD overlay in the same single render pass.
+#[allow(clippy::too_many_arguments)]
 fn emit_hud(
     scene: &mut Scene,
     camera: &Camera2D,
@@ -539,7 +688,9 @@ fn emit_hud(
     fps: f64,
     drape_us: f64,
     mode: LayoutMode,
+    animating: bool,
     workspace: &SpatialWorkspace,
+    extra_suffix: Option<&str>,
 ) {
     let mut n_macro = 0usize;
     let mut n_meso = 0usize;
@@ -556,16 +707,22 @@ fn emit_hud(
         LayoutMode::TrainedGnn => "Drape GNN",
         LayoutMode::TunedHeuristicFallback => "Drape Heur",
     };
-    let hud_text = format!(
-        "GESSO  |  zoom {:.0}%  |  {:.0} FPS  |  {} {:.0} us  |  tiers M:{}/m:{}/u:{}  |  1/2/3: tiers  H: mode  R: reset  Esc: quit",
+    let anim_str = if animating { "live" } else { "paused" };
+    let mut hud_text = format!(
+        "GESSO | {:.0}% | {:.0} FPS ({}) | {} {:.0} us | M:{}/m:{}/u:{} | 1/2/3 H Space R Esc",
         camera.zoom * 100.0,
         fps,
+        anim_str,
         mode_str,
         drape_us,
         n_macro,
         n_meso,
         n_micro,
     );
+    if let Some(extra) = extra_suffix {
+        hud_text.push_str(" | ");
+        hud_text.push_str(extra);
+    }
 
     let inv_z = 1.0 / camera.zoom;
     let bar_w_px = (vp.width as f64 - 24.0).max(200.0);
@@ -612,6 +769,26 @@ mod tests {
         assert!(
             src.contains("fn exiting(&mut self") && src.contains("self.gpu = None;"),
             "BUG-001: ApplicationHandler::exiting must drop self.gpu before EventLoop closes wl_display"
+        );
+    }
+
+    /// BUG-002 regression guard: verify `gesso-window` uses VSync `PresentMode::Fifo` and
+    /// `ControlFlow::Wait`/`WaitUntil` rather than busy-spinning `ControlFlow::Poll` or `Mailbox`.
+    #[test]
+    fn bug_002_no_busy_poll_or_uncapped_mailbox() {
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            !code.contains("ControlFlow::Poll"),
+            "BUG-002: never use ControlFlow::Poll (causes 100%+ busy-loop CPU usage)"
+        );
+        assert!(
+            !code.contains("PresentMode::Mailbox"),
+            "BUG-002: avoid uncapped PresentMode::Mailbox (spins laptop GPU/CPU at 1000+ FPS)"
+        );
+        assert!(
+            code.contains("PresentMode::Fifo") && code.contains("ControlFlow::WaitUntil"),
+            "BUG-002: expected VSync PresentMode::Fifo and paced ControlFlow::WaitUntil"
         );
     }
 }

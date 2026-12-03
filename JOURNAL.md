@@ -104,3 +104,24 @@
 - **Learned:** In `winit 0.30` + `wgpu` on Wayland, two independent teardown ordering rules both matter: struct field drop order (`wgpu::Surface` must drop before `Arc<Window>`) AND lifecycle timing (`self.gpu = None` must happen inside `ApplicationHandler::exiting()` before `EventLoop::run_app` closes `wl_display`). On the FFI side, Rust edition 2024 requires `#[unsafe(no_mangle)]` and packed `u32` `0xRRGGBBAA` colors keep the C header tiny and unambiguous.
 - **Mistakes & mechanism:** Declared `window: Arc<Window>` first in `GpuSurfaceState`, causing `BUG-001` (`SIGSEGV` on Wayland exit) which headless tests could not catch. Mechanism: recorded as an explicit trap in `AGENTS.md` (`## Traps`), added `bug_001_surface_drops_before_window` regression guard in `crates/gesso-window/src/lib.rs`, and documented the fix in `FIXME.md`.
 - **Next:** Commit `WRK-005`, then author spec 005 and pull `WRK-006` (Phase 4 flagship spatial UI for `/home/henri/taut` Canvas Supervisor: live `AF_UNIX` `SOCK_SEQPACKET` client + deterministic offline replay fixtures, `GRAPH`/`STATUS`/`INSPECT`/`LOGS`/`WATCH`/`REVIEWS`/`ANDON` surfaces, interactive actions, and headless multi-zoom + Andon golden tests).
+
+## 2026-12-03 — Idle CPU Fix (`BUG-002`) & Phase 4 Flagship Taut Spatial UI (`WRK-006`)
+
+### Decisions
+
+- **DEC-008 — Reuse `gesso-window` via a `CanvasHook` trait and speak native Linux `AF_UNIX` `SOCK_SEQPACKET` directly in `gesso-taut`**
+  - **Why:** Extending `crates/gesso-window/src/lib.rs` with a small `CanvasHook` trait (`on_tick`, `on_key`, `emit_overlay`, `hud_suffix`, `needs_periodic_tick`) lets `crates/gesso-taut/` inherit VSync `PresentMode::Fifo`, paced `ControlFlow::WaitUntil`/`Wait` (`BUG-002`), and safe Wayland teardown (`BUG-001`) with zero duplicated `winit`/`wgpu` code. Implementing Taut's `AF_UNIX` `SOCK_SEQPACKET` client directly over `libc` (already locked in `Cargo.lock`) adds zero new external crates while supporting real kernel `SOCK_SEQPACKET` daemons, non-polling `WATCH` threads, and deterministic offline `--demo` replay.
+  - **Rejected:** Spawning `taut` CLI subprocesses on a timer (slow, brittle, loses live `WATCH` streaming) or duplicating the `winit` event loop inside `gesso-taut`.
+
+### Phase 4 Verification Summary
+
+- `BUG-002` (110% CPU usage in `gesso_demo`): logged in `FIXME.md` before fixing; replaced `ControlFlow::Poll` + `PresentMode::Mailbox` with VSync `PresentMode::Fifo` + 30 Hz `ControlFlow::WaitUntil` (and `Space` pause to 0% idle `ControlFlow::Wait`) + cached `SpatialWorkspace::emit_cached` skipping idle `TreeGNN` solves, guarded by `bug_002_no_busy_poll_or_uncapped_mailbox`.
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release`: **21/21 Rust tests passed, 0 warnings** (including real kernel `AF_UNIX` `SOCK_SEQPACKET` loopback + live `WATCH` event delivery, topological drag-preservation + 0 `drape-core` violations, and headless golden renders across Macro/Meso/Micro + crimson ANDON halt on Intel Arc and `llvmpipe`).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **3/3 Python tests passed**.
+- Visual inspection of rendered `taut_meso`, `taut_micro`, and `taut_andon` PNGs caught and fixed a right-edge clip on the Kanban review card header (`"1 pending"`).
+
+### Kaizen
+
+- **Learned:** Uncapped `PresentMode::Mailbox` + `ControlFlow::Poll` passes every headless test while making a real laptop spin at 110% CPU; pacing idle shader ticks to 30 Hz via `ControlFlow::WaitUntil` + VSync `Fifo` + layout caching (`emit_cached`) keeps interactive drags snappy while keeping the laptop cool and quiet.
+- **Mistakes & mechanism:** First-pass Kanban review overlay header clipped `"1 pending"` by 4 characters at `370 px` width; caught immediately during visual PNG inspection and widened to `416 px` with concise header copy. Both `BUG-001` and `BUG-002` now have automated source-guard regression tests in `crates/gesso-window/src/lib.rs` and entries in `AGENTS.md` (`## Traps`).
+- **Next:** Commit `BUG-002` + `WRK-006`, let Henri test `gesso_taut --demo` (and live `--sock` against a running `taut daemon`) and confirm laptop CPU stays quiet, then decide the next milestone with Henri.

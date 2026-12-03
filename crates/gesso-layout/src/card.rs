@@ -885,12 +885,23 @@ impl SpatialWorkspace {
         camera: &Camera2D,
         scene: &mut Scene,
     ) -> f64 {
+        let total_us = self.solve_all(engine, camera);
+        self.emit_cached(scene);
+        total_us
+    }
+
+    /// Re-solve `drape-core` layouts for all cards and return total solve time in microseconds.
+    pub fn solve_all(&mut self, engine: &mut DrapeLayoutEngine, camera: &Camera2D) -> f64 {
         let mut total_us = 0.0;
         for card in &mut self.cards {
             let solved = card.solve(engine, camera);
             total_us += solved.solve_us;
         }
+        total_us
+    }
 
+    /// Emit already-solved card layouts and edges into `scene` without re-running `drape-core`.
+    pub fn emit_cached(&self, scene: &mut Scene) {
         // Draw Bezier graph edges behind cards (with endpoint port dots)
         for edge in &self.edges {
             let (Some(src), Some(dst)) = (self.cards.get(edge.from), self.cards.get(edge.to))
@@ -915,8 +926,6 @@ impl SpatialWorkspace {
                 self.editing_code_card == Some(idx),
             );
         }
-
-        total_us
     }
 
     /// Hit-test cards in reverse z-order (front-most card wins).

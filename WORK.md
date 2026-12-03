@@ -4,16 +4,19 @@
 
 ## Now
 
-*(Empty — Phase 3 `WRK-005` verified! Ready to author spec 005 and pull `WRK-006` for the flagship spatial UI for Taut Canvas Supervisor.)*
+*(Empty — Phases 0–4 roadmap complete (`WRK-001` through `WRK-006` verified)! Ready for Henri's review and next milestone.)*
 
 ## Next
+
+*(Queue empty — candidate next steps: live multi-user/clickable HUD widgets, real font-shaping measurement callback into `drape-core`, or live WGSL shader editor card.)*
+
+## Done
 
 ### WRK-006 — Phase 4 flagship spatial UI for Taut Canvas Supervisor
 - **Because:** Building a real spatial UI for Taut (`GRAPH`, `STATUS`, `INSPECT`, `LOGS`, `WATCH`, `REVIEWS`, `ANDON`) stress-tests Gesso's unified pipeline, `drape` semantic zoom, live code/log views, and custom status shaders on a genuine multi-process system.
 - **Postcondition:** Taut spatial UI renders live `AF_UNIX` `SOCK_SEQPACKET` daemons and deterministic offline replay fixtures, with headless golden tests covering Macro/Meso/Micro zoom, active pull pulses, review cards, and Andon halt mode.
-- **Spec:** Pending (author spec 005 before pulling)
-
-## Done
+- **Spec:** `specs/005-taut-spatial-ui.md`
+- **Result:** Verified on 2026-12-03 with `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release` (21/21 Rust tests passed, 0 warnings), `cargo build --release --offline -p gesso-taut --bin gesso_taut`, `python3 -m unittest discover -s python/tests -v` (3/3 passed), and visual inspection of rendered Macro/Meso/Micro/ANDON PNGs. Implemented `crates/gesso-taut/` with native `AF_UNIX` `SOCK_SEQPACKET` client + non-polling `WATCH` thread, topological `drape-core` canvas mapper preserving dragged card geometry across refreshes, animated Bezier pull pulses, Kanban review & red ANDON halt overlays, and `--demo` / `--sock` CLI modes. Also resolved `BUG-002` (110% idle CPU spin in `gesso-window`).
 
 ### WRK-005 — Phase 3 Python API and headless parity tests
 - **Because:** `docs/charter.md` requires using Gesso from Python as well as Rust for scripting, prototyping, and visual tests.

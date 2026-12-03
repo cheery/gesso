@@ -520,6 +520,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gesso-taut"
+version = "0.1.0"
+dependencies = [
+ "gesso-core",
+ "gesso-layout",
+ "gesso-window",
+ "libc",
+]
+
+[[package]]
 name = "gesso-window"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,11 @@
+[package]
+name = "gesso-taut"
+version.workspace = true
+edition.workspace = true
+description = "Spatial infinite-canvas UI for Taut Canvas Supervisor over AF_UNIX SOCK_SEQPACKET"
+
+[dependencies]
+gesso-core = { path = "../gesso-core" }
+gesso-layout = { path = "../gesso-layout" }
+gesso-window = { path = "../gesso-window" }
+libc.workspace = true

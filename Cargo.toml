@@ -4,6 +4,7 @@ members = [
     "crates/gesso-core",
     "crates/gesso-ffi",
     "crates/gesso-layout",
+    "crates/gesso-taut",
     "crates/gesso-window",
 ]
 
@@ -16,6 +17,7 @@ license = "MIT OR Apache-2.0"
 bytemuck = { version = "1.21", features = ["derive"] }
 drape-core = { path = "../drape/rust/drape-core" }
 fontdue = "0.9"
+libc = "0.2"
 png = "0.17"
 pollster = "0.4"
 wgpu = "24.0"

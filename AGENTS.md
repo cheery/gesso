@@ -10,8 +10,8 @@
 - `WORK.md` — WIP-1 work queue (`Now` <= 1 `WRK-NNN` card; every active card has `Because:`, `Postcondition:`, and `Spec:`).
 - `FIXME.md` — Numbered defect ledger (`BUG-NNN` assigned before any fix; `fixed` requires `Root cause:` and `Verification:`).
 - `JOURNAL.md` — Decision log (`DEC-NNN` with `Why:` + `Rejected:`) and 3-question Kaizen per session.
-- `specs/` — Spec-before-code contracts (`specs/001-architecture-and-headless-spike.md` through `specs/004-python-c-abi-bindings.md`).
-- `crates/` — Rust workspace (`crates/gesso-core/`, `crates/gesso-layout/`, `crates/gesso-window/`, `crates/gesso-ffi/`).
+- `specs/` — Spec-before-code contracts (`specs/001-architecture-and-headless-spike.md` through `specs/005-taut-spatial-ui.md`).
+- `crates/` — Rust workspace (`crates/gesso-core/`, `crates/gesso-layout/`, `crates/gesso-window/`, `crates/gesso-ffi/`, `crates/gesso-taut/`).
 - `python/` — Zero-dep Python `ctypes` bindings (`python/gesso/`) and headless parity tests (`python/tests/`).
 - `assets/` — Bundled `assets/drape_phase3b.drap` weights (optional; falls back to heuristic) and deterministic `assets/fonts/` (Liberation Sans/Mono).
 - `tools/gate.py` — Sub-second, stdlib-only, repo-file-only structural & boundary gate (`.githooks/pre-commit`).
@@ -25,8 +25,8 @@ python3 tools/gate.py && python3 tools/gate.py --explain
 # 2. Run headless Rust + Python parity tests (works with WAYLAND_DISPLAY="" DISPLAY="")
 cargo build --release --offline -p gesso-ffi && cargo test --workspace --offline && python3 -m unittest discover -s python/tests -v
 
-# 3. Launch interactive Wayland/X11 spatial canvas + Drape demo
-cargo run --release -p gesso-window --bin gesso_demo
+# 3. Launch Taut spatial UI (--demo offline or --sock <taut.sock> live) or basic canvas demo
+cargo run --release -p gesso-taut --bin gesso_taut -- --demo
 ```
 
 ## Architectural Invariants
@@ -51,3 +51,4 @@ cargo run --release -p gesso-window --bin gesso_demo
 - **Green gates != visual truth**: `tools/gate.py` only inspects repository files, never rendered pixels or GPU driver behavior. Always check declared blind spots in `docs/gates.md` and `docs/charter.md`.
 - **Headless Vulkan stderr noise when `XDG_RUNTIME_DIR` is unset**: Mesa Vulkan WSI prints `XDG_RUNTIME_DIR is invalid or not set` during adapter enumeration even when `compatible_surface: None`; harmless and offscreen rendering succeeds on both Intel Arc and `llvmpipe`.
 - **Wayland/Vulkan `winit` shutdown drop order (`BUG-001`)**: in `crates/gesso-window/`, `wgpu::Surface` MUST drop strictly before `Arc<Window>` (declare `window` last) AND `self.gpu = None` must run inside `ApplicationHandler::exiting()` before `winit` closes `wl_display`, or shutdown segfaults in `vkDestroySurfaceKHR`.
+- **No busy-loop `ControlFlow::Poll` or uncapped `PresentMode::Mailbox` (`BUG-002`)**: always use VSync `PresentMode::Fifo`, paced `ControlFlow::WaitUntil`/`Wait`, and cached `drape` layouts (`emit_cached`) when idle, or laptop CPU pins at 110%.

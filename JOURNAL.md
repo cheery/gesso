@@ -280,3 +280,24 @@
 - **Learned:** Evaluating drop shadows and Bezier arrowheads analytically inside the existing `crates/gesso-core/src/shaders/sdf_shape.wgsl` and `crates/gesso-core/src/shaders/bezier_edge.wgsl` shaders preserves Gesso's single-pass batch merging so 100 cards + 100 shadows + 115 directed edges + 100 sparklines + 100 live WGSL shaders still render in `~7.1 ms` even with synchronous offscreen readback.
 - **Mistakes & mechanism:** First-pass 100-card test fixture used `260 px` card height with both sparklines and 2 metric cards, leaving tight bottom padding on `CPU`/`MEM` values in `hundred_cards_micro` (spotted immediately during visual PNG inspection), and `custom_slot_count` triggered a harmless `unused_assignments` warning. Mechanism: raised 100-card fixture height to `320 px` (`390 px` row pitch), moved `custom_slot_count` inside the retry loop for 0 warnings, and re-verified the rendered PNGs.
 - **Next:** Ready to commit `WRK-013`, then pull `WRK-014` (real live-code surface: syntax highlighting, movable caret/click placement, vertical scroll, and clipboard inside `Micro` cards) into `## Now` with `SPEC-012`.
+
+## 2026-12-04 — Live-Code Surface: Syntax Highlighting, Cursor Navigation, Scrolling & Clipboard (`WRK-014`)
+
+### Decisions
+
+- **DEC-017 — Build a zero-dependency lossless single-line tokenizer (`CodeLanguage` for WGSL/JSON/Log), Unicode char-indexed `Option<CodeCursor>` with exact `LiberationMono` advance metrics, and an in-process + Wayland/X11 CLI `Clipboard` bridge**
+  - **Why:** Single-line lexical scanners (`crates/gesso-layout/src/code.rs`) add zero crates (`--offline` build stays instant), guarantee `concat(spans) == line` losslessly, and only tokenize visible rows in the scrolled viewport. Using `Option<CodeCursor>` (defaulting to end-of-buffer when `None`) preserves 100% backwards compatibility with append-style callers while enabling full mid-buffer editing (`Left`/`Right`/`Up`/`Down`/`Home`/`End`/`PageUp`/`PageDown`/`Delete`/click-to-place) with Unicode scalar safety. Caching `LiberationMono`'s exact advance via `OnceLock<f64>` aligns per-token text spans, caret bar, and click-to-column mapping to `< 0.01 px`. Backing `Clipboard` (`crates/gesso-window/src/clipboard.rs`) with an in-process buffer plus opportunistic `wl-copy`/`wl-paste`/`xclip`/`xsel` interop guarantees copy/paste works on every Linux host even when optional clipboard utilities are absent.
+  - **Rejected:** Pulling `syntect`/`tree-sitter` or `arboard` crates (breaks `--offline` zero-new-dependency velocity and adds heavy binary/build overhead), byte-indexed cursors (panics on multi-byte UTF-8), or hijacking canvas wheel zoom on non-overflowing code panes.
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release`: **51/51 Rust tests passed, 0 warnings** (`14` `gesso-core`, `2` `gesso-ffi`, `18` `gesso-layout`, `14` `gesso-taut`, `3` `gesso-window`).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **8/8 Python tests passed**.
+- `python3 tools/gate.py`: **8/8 gates passed**.
+- Visual inspection of rendered `syntax_code_cards` PNG caught and resolved a subtle left-corner border overwrite caused by the rectangular gutter fill.
+
+### Kaizen
+
+- **Learned:** In single-pass scissor-clipped UI panes, stroking the rounded container border (`Color::TRANSPARENT` fill) *after* popping the inner content clip guarantees crisp rounded corners that inner gutters, highlights, or text can never paint over.
+- **Mistakes & mechanism:** First-pass `emit_code_pane` painted a sharp-cornered gutter rect at `pane_rect.x` after stroking the outer border, covering the left `8 px` rounded border on `wgsl::plasma` (caught immediately in the rendered PNG). Mechanism: inset `inner_clip` by `1.5 px`, rounded the gutter rect, and moved the border stroke after `pop_clip`, then re-verified visually.
+- **Next:** Ready to commit `WRK-014`, then pull `WRK-015` (live-reloading interactive Python canvas runner and SVG/PNG snapshot export) into `## Now` with `SPEC-013`.

@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod card;
+pub mod code;
 pub mod nav;
 pub mod persist;
 pub mod zoom;
@@ -11,6 +12,11 @@ pub use card::{
     CanvasCard, CanvasEdge, CardHit, CardHitZone, CardMetric, CardSlot, CardStatus,
     LIVE_PLASMA_SHADER_WGSL, MIN_CARD_HEIGHT, MIN_CARD_WIDTH, RESIZE_HANDLE_SIZE,
     STATUS_SHADER_WGSL, SolvedCardLayout, SpatialWorkspace,
+};
+pub use code::{
+    CODE_FONT_SIZE, CODE_LINE_HEIGHT, CodeCursor, CodeLanguage, StyledSpan, TokenKind,
+    cursor_from_world_point, emit_code_pane, gutter_width, max_scroll_line, mono_char_advance,
+    tokenize_line, visible_line_count,
 };
 pub use drape_core::solver::{LayoutHistory, SolverConfig, verify_hard_invariants};
 pub use drape_core::types::{LayoutRect, LayoutResult, NodeRole, Topology, UiNode, UiTree};
@@ -1119,6 +1125,314 @@ fn gesso_fragment(_uv: vec2<f32>, _p: vec2<f32>, _u: GessoUniforms) -> vec4<f32>
                 .encode_png()
                 .unwrap()
                 .starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        }
+    }
+
+    /// SPEC-012 Example 1: Lossless WGSL, JSON, and Log syntax tokenization.
+    #[test]
+    fn spec012_example_1_lossless_wgsl_json_log_tokenization() {
+        let wgsl_line =
+            "fn gesso_fragment(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.5); } // hi";
+        let w_spans = tokenize_line(wgsl_line, CodeLanguage::Wgsl);
+        let w_joined: String = w_spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(w_joined, wgsl_line, "WGSL tokenization must be lossless");
+        let find_kind = |spans: &[StyledSpan], tok: &str| {
+            spans
+                .iter()
+                .find(|s| s.text == tok)
+                .map(|s| s.kind)
+                .unwrap_or_else(|| panic!("missing token '{tok}' in {spans:?}"))
+        };
+        assert_eq!(find_kind(&w_spans, "fn"), TokenKind::Keyword);
+        assert_eq!(find_kind(&w_spans, "return"), TokenKind::Keyword);
+        assert_eq!(find_kind(&w_spans, "vec2"), TokenKind::Type);
+        assert_eq!(find_kind(&w_spans, "f32"), TokenKind::Type);
+        assert_eq!(find_kind(&w_spans, "vec4"), TokenKind::Type);
+        assert_eq!(find_kind(&w_spans, "gesso_fragment"), TokenKind::Function);
+        assert_eq!(find_kind(&w_spans, "0.5"), TokenKind::Number);
+        assert_eq!(find_kind(&w_spans, "// hi"), TokenKind::Comment);
+
+        let json_line = "  \"version\": 1, \"ok\": true, \"name\": \"taut\"";
+        let j_spans = tokenize_line(json_line, CodeLanguage::Json);
+        let j_joined: String = j_spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(j_joined, json_line, "JSON tokenization must be lossless");
+        assert_eq!(find_kind(&j_spans, "\"version\""), TokenKind::JsonKey);
+        assert_eq!(find_kind(&j_spans, "\"ok\""), TokenKind::JsonKey);
+        assert_eq!(find_kind(&j_spans, "\"name\""), TokenKind::JsonKey);
+        assert_eq!(find_kind(&j_spans, "1"), TokenKind::Number);
+        assert_eq!(find_kind(&j_spans, "true"), TokenKind::Keyword);
+        assert_eq!(find_kind(&j_spans, "\"taut\""), TokenKind::StringLit);
+
+        let log_line = "[00:02] ERROR pull_denied -> WARN retry OK";
+        let l_spans = tokenize_line(log_line, CodeLanguage::Log);
+        let l_joined: String = l_spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(l_joined, log_line, "Log tokenization must be lossless");
+        assert_eq!(find_kind(&l_spans, "[00:02]"), TokenKind::LogTimestamp);
+        assert_eq!(find_kind(&l_spans, "ERROR"), TokenKind::LogError);
+        assert_eq!(find_kind(&l_spans, "WARN"), TokenKind::LogWarn);
+        assert_eq!(find_kind(&l_spans, "OK"), TokenKind::LogOk);
+    }
+
+    /// SPEC-012 Example 2: Mid-buffer cursor navigation, UTF-8 editing, and click placement.
+    #[test]
+    fn spec012_example_2_cursor_navigation_utf8_editing_and_click_placement() {
+        let mut engine = DrapeLayoutEngine::heuristic_only();
+        let mut card = CanvasCard::new(
+            "code",
+            "wgsl::editor",
+            "live code",
+            WorldRect::new(0.0, 0.0, 440.0, 400.0),
+            CardStatus::Running,
+        );
+        card.code_lines = vec![
+            "let a = 1;".into(),
+            "let b = 2;".into(),
+            "return a + b;".into(),
+        ];
+        let _ = card.solve(&mut engine, &Camera2D::new([220.0, 200.0], 1.5));
+
+        card.set_cursor(0, 4);
+        card.edit_insert_str("mut ");
+        assert_eq!(card.code_lines[0], "let mut a = 1;");
+        assert_eq!(card.cursor(), CodeCursor { line: 0, col: 8 });
+
+        card.move_cursor_end();
+        assert_eq!(card.cursor(), CodeCursor { line: 0, col: 14 });
+        card.move_cursor_right();
+        assert_eq!(card.cursor(), CodeCursor { line: 1, col: 0 });
+        card.move_cursor_left();
+        assert_eq!(card.cursor(), CodeCursor { line: 0, col: 14 });
+
+        card.move_cursor_down();
+        assert_eq!(card.cursor(), CodeCursor { line: 1, col: 10 });
+        card.move_cursor_home();
+        assert_eq!(card.cursor(), CodeCursor { line: 1, col: 0 });
+        card.edit_delete();
+        assert_eq!(card.code_lines[1], "et b = 2;");
+
+        // Multi-byte UTF-8 editing safety
+        card.set_cursor(2, 0);
+        card.edit_insert_str("αβ");
+        card.move_cursor_left();
+        card.edit_insert_char('!');
+        assert!(card.code_lines[2].starts_with("α!β"));
+
+        // Click placement inside solved code_pane_rect
+        let pane = card
+            .last_solved()
+            .unwrap()
+            .code_pane_rect
+            .expect("Micro card must have code pane");
+        let gw = gutter_width(card.code_lines.len());
+        let adv = mono_char_advance();
+        let click_x = pane.x + gw + 6.0 + 3.0 * adv;
+        let click_y = pane.y + 7.0 + 1.5 * CODE_LINE_HEIGHT;
+        let placed = card
+            .place_cursor_at_world_point([click_x, click_y])
+            .expect("click inside code pane must place cursor");
+        assert_eq!(placed, CodeCursor { line: 1, col: 3 });
+
+        // Copy / cut line helpers
+        assert_eq!(card.code_copy_line(), "et b = 2;");
+        let cut = card.edit_cut_line();
+        assert_eq!(cut, "et b = 2;");
+        assert_eq!(card.code_lines.len(), 2);
+    }
+
+    /// SPEC-012 Example 3: Clamped vertical scrolling & automatic caret follow.
+    #[test]
+    fn spec012_example_3_clamped_vertical_scroll_and_caret_follow() {
+        let mut engine = DrapeLayoutEngine::heuristic_only();
+        let mut card = CanvasCard::new(
+            "logs",
+            "taut::logs",
+            "25 lines",
+            WorldRect::new(0.0, 0.0, 440.0, 380.0),
+            CardStatus::Running,
+        );
+        card.code_lines = (0..25)
+            .map(|i| format!("[00:{i:02}] INFO event #{i} OK"))
+            .collect();
+        let _ = card.solve(&mut engine, &Camera2D::new([220.0, 190.0], 1.5));
+
+        let pane = card.last_solved().unwrap().code_pane_rect.unwrap();
+        let vis = visible_line_count(pane);
+        assert!(vis < 25, "expected overflow: vis={vis}");
+        assert!(card.code_has_vertical_overflow());
+
+        card.scroll_code_by(1000);
+        assert_eq!(card.code_scroll_line, 25 - vis);
+
+        card.scroll_code_by(-1000);
+        assert_eq!(card.code_scroll_line, 0);
+
+        // Moving caret down past visible range automatically scrolls to keep caret visible
+        card.set_cursor(0, 0);
+        for _ in 0..(vis + 4) {
+            card.move_cursor_down();
+        }
+        let cur_line = card.cursor().line;
+        assert!(
+            cur_line >= card.code_scroll_line && cur_line < card.code_scroll_line + vis,
+            "caret line {cur_line} escaped visible scroll window {}..{}",
+            card.code_scroll_line,
+            card.code_scroll_line + vis
+        );
+        assert!(card.code_scroll_line >= 4);
+    }
+
+    /// SPEC-012 Example 4: Headless golden render of syntax-highlighted WGSL, Log & JSON Micro cards.
+    #[test]
+    fn spec012_example_4_headless_golden_syntax_highlighted_micro_cards() {
+        let mut engine = load_test_engine();
+        let vp = Viewport::new(1440, 560);
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let status_id = renderer.register_shader(STATUS_SHADER_WGSL).unwrap();
+
+            let mut ws = SpatialWorkspace::new();
+
+            // 1. Live WGSL editor card with active mid-buffer caret
+            let mut c_wgsl = CanvasCard::new(
+                "wgsl",
+                "wgsl::plasma",
+                "live WGSL · syntax + caret",
+                WorldRect::new(-690.0, -210.0, 440.0, 420.0),
+                CardStatus::Running,
+            );
+            c_wgsl.set_shader_source(
+                "// Live procedural plasma\n\
+                 fn gesso_fragment(uv: vec2<f32>, _p: vec2<f32>, u: GessoUniforms) -> vec4<f32> {\n\
+                     let wave = 0.5 + 0.5 * sin(uv.x * 8.0 + u.time * 2.0);\n\
+                     let col = mix(vec3<f32>(0.08, 0.28, 0.72), vec3<f32>(0.96, 0.34, 0.58), wave);\n\
+                     return vec4<f32>(col, 1.0);\n\
+                 }",
+            );
+            c_wgsl.badges = vec!["live".into()];
+            c_wgsl.metrics = vec![
+                CardMetric::new("STAGE", "frag", Color::from_hex(0x38BDF8)),
+                CardMetric::new("SYNTAX", "WGSL", Color::from_hex(0xC084FC)),
+            ];
+            c_wgsl.set_cursor(2, 19);
+
+            // 2. Scrollable 24-line Taut log card scrolled down to line 6 with scrollbar thumb
+            let mut c_log = CanvasCard::new(
+                "logs",
+                "taut::worker",
+                "scrollable structured log stream",
+                WorldRect::new(-220.0, -210.0, 440.0, 420.0),
+                CardStatus::Running,
+            );
+            c_log.shader_id = Some(status_id);
+            c_log.badges = vec!["24 lines".into()];
+            c_log.metrics = vec![
+                CardMetric::new("SCROLL", "L7..", Color::from_hex(0x38BDF8)),
+                CardMetric::new("LEVEL", "mixed", Color::from_hex(0xFBBF24)),
+            ];
+            c_log.code_language = CodeLanguage::Log;
+            c_log.code_lines = (0..24)
+                .map(|i| match i % 4 {
+                    0 => format!("[00:{i:02}] OK pull_granted source -> worker #{i}"),
+                    1 => format!("[00:{i:02}] WARN latency=18.4ms retry queue={i}"),
+                    2 => format!("[00:{i:02}] ERROR lease_denied path=\"/etc/shadow\""),
+                    _ => format!("[00:{i:02}] RUNNING checkpoint saved #{i} VERIFIED"),
+                })
+                .collect();
+            c_log.code_scroll_line = 6;
+
+            // 3. JSON layout snapshot card
+            let mut c_json = CanvasCard::new(
+                "json",
+                "layout.json",
+                "workspace snapshot · JSON",
+                WorldRect::new(250.0, -210.0, 440.0, 420.0),
+                CardStatus::Frozen,
+            );
+            c_json.shader_id = Some(status_id);
+            c_json.badges = vec!["v1".into()];
+            c_json.metrics = vec![
+                CardMetric::new("FORMAT", "JSON", Color::from_hex(0x4ADE80)),
+                CardMetric::new("CARDS", "3", Color::from_hex(0xF59E0B)),
+            ];
+            c_json.code_language = CodeLanguage::Json;
+            c_json.code_lines = vec![
+                "{".into(),
+                "  \"version\": 1,".into(),
+                "  \"camera\": { \"cx\": 0.0, \"zoom\": 1.05 },".into(),
+                "  \"cards\": [".into(),
+                "    { \"id\": \"wgsl::plasma\", \"live\": true },".into(),
+                "    { \"id\": \"taut::worker\", \"pinned\": false }".into(),
+                "  ]".into(),
+                "}".into(),
+            ];
+
+            ws.cards = vec![c_wgsl, c_log, c_json];
+            ws.selected_card = Some(0);
+            ws.editing_code_card = Some(0);
+            let _ = ws.compile_dirty_shaders(&mut renderer);
+
+            let cam = Camera2D::new([0.0, 0.0], 1.02); // 440 * 1.02 = 448.8 px -> Micro tier!
+            let mut scene = Scene::new(Color::from_hex(0x0B1020));
+            ws.solve_and_emit(&mut engine, &cam, &mut scene);
+
+            for (i, c) in ws.cards.iter().enumerate() {
+                let s = c.last_solved().unwrap();
+                assert_eq!(s.tier, SemanticTier::Micro, "card {i} must be in Micro tier");
+                assert!(verify_hard_invariants(&s.tree, &s.result).is_empty());
+            }
+
+            let frame = renderer.render_at_time(&scene, &cam, vp, 0.9).unwrap();
+            assert!(frame
+                .encode_png()
+                .unwrap()
+                .starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            // Confirm multiple distinct syntax color hues appear inside the 3 code panes
+            let mut violet_px = 0usize;
+            let mut amber_px = 0usize;
+            let mut green_px = 0usize;
+            let mut red_px = 0usize;
+            for c in &ws.cards {
+                let pr = c.last_solved().unwrap().code_pane_rect.unwrap();
+                let tl = cam.world_to_screen([pr.x, pr.y], vp);
+                let br = cam.world_to_screen([pr.x + pr.w, pr.y + pr.h], vp);
+                let x0 = (tl[0].max(0.0) as u32).min(vp.width);
+                let y0 = (tl[1].max(0.0) as u32).min(vp.height);
+                let x1 = (br[0].max(0.0) as u32).min(vp.width);
+                let y1 = (br[1].max(0.0) as u32).min(vp.height);
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let [r, g, b, _] = frame.pixel(x, y);
+                        if r > 120 && b > 170 && g < 140 {
+                            violet_px += 1;
+                        }
+                        if r > 180 && g > 110 && b < 70 {
+                            amber_px += 1;
+                        }
+                        if g > 150 && r < 110 && b < 150 {
+                            green_px += 1;
+                        }
+                        if r > 175 && g < 110 && b < 110 {
+                            red_px += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                violet_px > 20 && amber_px > 20 && green_px > 20 && red_px > 20,
+                "Adapter {:?}: expected distinct syntax highlight hues (violet={violet_px}, amber={amber_px}, green={green_px}, red={red_px})",
+                renderer.adapter_summary()
+            );
+
+            if dump && pref == AdapterPreference::Auto {
+                let _ = std::fs::create_dir_all("outputs/wrk014");
+                let _ = frame.write_png("outputs/wrk014/syntax_code_cards.png");
+            }
         }
     }
 }

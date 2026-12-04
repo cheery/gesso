@@ -9,6 +9,10 @@ use gesso_core::{
 };
 
 use crate::bridge::{DrapeLayoutEngine, ShaderCompiler, TextMeasurer};
+use crate::code::{
+    CodeCursor, CodeLanguage, char_to_byte_idx, cursor_from_world_point, emit_code_pane,
+    max_scroll_line, visible_line_count,
+};
 use crate::zoom::{SemanticTier, SemanticZoomConfig, SemanticZoomTracker};
 
 pub const MIN_CARD_WIDTH: f64 = 180.0;
@@ -131,6 +135,12 @@ pub struct CanvasCard {
     /// Multi-series telemetry sparklines rendered inside a `drape-core`-solved slot in Meso & Micro.
     pub sparklines: Vec<SparklineSeries>,
     pub code_lines: Vec<String>,
+    /// Syntax highlighting language (`Auto` detects WGSL/JSON/Log automatically).
+    pub code_language: CodeLanguage,
+    /// Optional explicit caret position (`None` defaults to end-of-buffer for backwards compatibility).
+    pub code_cursor: Option<CodeCursor>,
+    /// Top visible 0-based line index inside the `Micro` `CodePane`.
+    pub code_scroll_line: usize,
     pub read_only_code: bool,
     pub shader_id: Option<ShaderId>,
     /// When `true`, `code_lines` holds live WGSL (`fn gesso_fragment`) hot-recompiled into `shader_id`.
@@ -171,6 +181,9 @@ impl CanvasCard {
             metrics: Vec::new(),
             sparklines: Vec::new(),
             code_lines: vec![String::new()],
+            code_language: CodeLanguage::Auto,
+            code_cursor: None,
+            code_scroll_line: 0,
             read_only_code: false,
             shader_id: None,
             live_shader_editor: false,
@@ -210,55 +223,297 @@ impl CanvasCard {
         self.rect.y += dy;
     }
 
-    /// Append a printable character to the end of the live code/log buffer.
+    /// Return the current caret position clamped to `code_lines` (defaulting to end-of-buffer).
+    pub fn cursor(&self) -> CodeCursor {
+        if self.code_lines.is_empty() {
+            return CodeCursor::default();
+        }
+        match self.code_cursor {
+            Some(c) => {
+                let line = c.line.min(self.code_lines.len() - 1);
+                let col = c.col.min(self.code_lines[line].chars().count());
+                CodeCursor { line, col }
+            }
+            None => {
+                let line = self.code_lines.len() - 1;
+                let col = self.code_lines[line].chars().count();
+                CodeCursor { line, col }
+            }
+        }
+    }
+
+    /// Explicitly move the caret to `(line, col)` (clamped to valid Unicode character bounds)
+    /// and scroll so the caret remains visible.
+    pub fn set_cursor(&mut self, line: usize, col: usize) {
+        if self.code_lines.is_empty() {
+            self.code_lines.push(String::new());
+        }
+        let l = line.min(self.code_lines.len() - 1);
+        let c = col.min(self.code_lines[l].chars().count());
+        self.code_cursor = Some(CodeCursor { line: l, col: c });
+        self.ensure_cursor_visible();
+    }
+
+    /// Move caret left by one Unicode character, wrapping to the end of the previous line at col 0.
+    pub fn move_cursor_left(&mut self) {
+        let cur = self.cursor();
+        if cur.col > 0 {
+            self.set_cursor(cur.line, cur.col - 1);
+        } else if cur.line > 0 {
+            let prev_len = self.code_lines[cur.line - 1].chars().count();
+            self.set_cursor(cur.line - 1, prev_len);
+        } else {
+            self.set_cursor(0, 0);
+        }
+    }
+
+    /// Move caret right by one Unicode character, wrapping to the start of the next line at EOL.
+    pub fn move_cursor_right(&mut self) {
+        let cur = self.cursor();
+        let line_len = self
+            .code_lines
+            .get(cur.line)
+            .map(|l| l.chars().count())
+            .unwrap_or(0);
+        if cur.col < line_len {
+            self.set_cursor(cur.line, cur.col + 1);
+        } else if cur.line + 1 < self.code_lines.len() {
+            self.set_cursor(cur.line + 1, 0);
+        } else {
+            self.set_cursor(cur.line, line_len);
+        }
+    }
+
+    /// Move caret up one line, clamping column to the target line's character length.
+    pub fn move_cursor_up(&mut self) {
+        let cur = self.cursor();
+        let target_line = cur.line.saturating_sub(1);
+        self.set_cursor(target_line, cur.col);
+    }
+
+    /// Move caret down one line, clamping column to the target line's character length.
+    pub fn move_cursor_down(&mut self) {
+        let cur = self.cursor();
+        let max_line = self.code_lines.len().saturating_sub(1);
+        let target_line = (cur.line + 1).min(max_line);
+        self.set_cursor(target_line, cur.col);
+    }
+
+    /// Move caret to column 0 of the current line.
+    pub fn move_cursor_home(&mut self) {
+        let cur = self.cursor();
+        self.set_cursor(cur.line, 0);
+    }
+
+    /// Move caret to the end of the current line.
+    pub fn move_cursor_end(&mut self) {
+        let cur = self.cursor();
+        let len = self
+            .code_lines
+            .get(cur.line)
+            .map(|l| l.chars().count())
+            .unwrap_or(0);
+        self.set_cursor(cur.line, len);
+    }
+
+    /// Move caret up or down by one visible page of lines.
+    pub fn move_cursor_page(&mut self, pages: isize) {
+        let vis = self
+            .last_solved
+            .as_ref()
+            .and_then(|s| s.code_pane_rect)
+            .map(visible_line_count)
+            .unwrap_or(8)
+            .max(1) as isize;
+        let cur = self.cursor();
+        let max_line = self.code_lines.len().saturating_sub(1) as isize;
+        let target = (cur.line as isize + pages * vis).clamp(0, max_line) as usize;
+        self.set_cursor(target, cur.col);
+    }
+
+    /// Place the caret at the character position under `world_pt` inside the solved `CodePane`.
+    pub fn place_cursor_at_world_point(&mut self, world_pt: [f64; 2]) -> Option<CodeCursor> {
+        let pane = self.last_solved.as_ref()?.code_pane_rect?;
+        let cursor = cursor_from_world_point(pane, world_pt, &self.code_lines, self.code_scroll_line);
+        self.set_cursor(cursor.line, cursor.col);
+        Some(cursor)
+    }
+
+    /// Scroll the `Micro` `CodePane` vertically by `delta_lines` (positive = down, negative = up),
+    /// strictly clamped to `0..=max_scroll`.
+    pub fn scroll_code_by(&mut self, delta_lines: isize) {
+        let pane = self.last_solved.as_ref().and_then(|s| s.code_pane_rect);
+        let max_s = max_scroll_line(self.code_lines.len(), pane) as isize;
+        let next = (self.code_scroll_line as isize + delta_lines).clamp(0, max_s);
+        self.code_scroll_line = next as usize;
+    }
+
+    /// Whether the `Micro` `CodePane` currently has more lines than fit without scrolling.
+    pub fn code_has_vertical_overflow(&self) -> bool {
+        let Some(pane) = self.last_solved.as_ref().and_then(|s| s.code_pane_rect) else {
+            return false;
+        };
+        self.code_lines.len() > visible_line_count(pane)
+    }
+
+    /// Adjust `code_scroll_line` minimally so the current caret line stays inside the visible window.
+    pub fn ensure_cursor_visible(&mut self) {
+        let pane = self.last_solved.as_ref().and_then(|s| s.code_pane_rect);
+        let max_s = max_scroll_line(self.code_lines.len(), pane);
+        self.code_scroll_line = self.code_scroll_line.min(max_s);
+        let Some(pane_rect) = pane else {
+            return;
+        };
+        let vis = visible_line_count(pane_rect).max(1);
+        let line = self.cursor().line;
+        if line < self.code_scroll_line {
+            self.code_scroll_line = line;
+        } else if line >= self.code_scroll_line + vis {
+            self.code_scroll_line = (line + 1).saturating_sub(vis).min(max_s);
+        }
+    }
+
+    /// Copy the current caret line (for `Ctrl+Shift+C` / `Ctrl+X`).
+    pub fn code_copy_line(&self) -> String {
+        let cur = self.cursor();
+        self.code_lines
+            .get(cur.line)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Copy the entire code buffer joined by `\n` (for `Ctrl+C`).
+    pub fn code_copy_all(&self) -> String {
+        self.code_lines.join("\n")
+    }
+
+    /// Cut (copy & remove) the current caret line.
+    pub fn edit_cut_line(&mut self) -> String {
+        if self.code_lines.is_empty() {
+            self.code_lines.push(String::new());
+            return String::new();
+        }
+        let cur = self.cursor();
+        let removed = if self.code_lines.len() == 1 {
+            std::mem::take(&mut self.code_lines[0])
+        } else {
+            self.code_lines.remove(cur.line)
+        };
+        let next_line = cur.line.min(self.code_lines.len() - 1);
+        self.set_cursor(next_line, 0);
+        if self.live_shader_editor {
+            self.shader_dirty = true;
+        }
+        removed
+    }
+
+    /// Insert a printable character at the current caret position.
     pub fn edit_insert_char(&mut self, ch: char) {
         if self.code_lines.is_empty() {
             self.code_lines.push(String::new());
         }
-        if let Some(last) = self.code_lines.last_mut() {
-            last.push(ch);
-        }
+        let cur = self.cursor();
+        let byte_idx = char_to_byte_idx(&self.code_lines[cur.line], cur.col);
+        self.code_lines[cur.line].insert(byte_idx, ch);
+        self.code_cursor = Some(CodeCursor {
+            line: cur.line,
+            col: cur.col + 1,
+        });
+        self.ensure_cursor_visible();
         if self.live_shader_editor {
             self.shader_dirty = true;
         }
     }
 
-    /// Append a string (e.g. tab spaces or pasted snippet) to the live code buffer.
+    /// Insert a string (e.g. tab spaces or pasted multi-line snippet) at the current caret position.
     pub fn edit_insert_str(&mut self, s: &str) {
         for ch in s.chars() {
+            if ch == '\r' {
+                continue;
+            }
             if ch == '\n' {
                 self.edit_newline();
+            } else if ch == '\t' {
+                for _ in 0..4 {
+                    self.edit_insert_char(' ');
+                }
             } else if !ch.is_control() {
                 self.edit_insert_char(ch);
             }
         }
     }
 
-    /// Insert a newline in the live code/log buffer.
+    /// Split the current line at the caret position and move the caret to column 0 of the new line.
     pub fn edit_newline(&mut self) {
-        self.code_lines.push(String::new());
+        if self.code_lines.is_empty() {
+            self.code_lines.push(String::new());
+        }
+        let cur = self.cursor();
+        let byte_idx = char_to_byte_idx(&self.code_lines[cur.line], cur.col);
+        let tail = self.code_lines[cur.line].split_off(byte_idx);
+        self.code_lines.insert(cur.line + 1, tail);
+        self.code_cursor = Some(CodeCursor {
+            line: cur.line + 1,
+            col: 0,
+        });
+        self.ensure_cursor_visible();
         if self.live_shader_editor {
             self.shader_dirty = true;
         }
     }
 
-    /// Delete the previous character (or merge empty trailing line) in the live code/log buffer.
+    /// Delete the character immediately before the caret (or join with the previous line at col 0).
     pub fn edit_backspace(&mut self) {
+        if self.code_lines.is_empty() {
+            self.code_lines.push(String::new());
+            self.code_cursor = Some(CodeCursor::default());
+            return;
+        }
+        let cur = self.cursor();
+        if cur.col > 0 {
+            let start = char_to_byte_idx(&self.code_lines[cur.line], cur.col - 1);
+            let end = char_to_byte_idx(&self.code_lines[cur.line], cur.col);
+            self.code_lines[cur.line].replace_range(start..end, "");
+            self.code_cursor = Some(CodeCursor {
+                line: cur.line,
+                col: cur.col - 1,
+            });
+        } else if cur.line > 0 {
+            let current = self.code_lines.remove(cur.line);
+            let prev_len = self.code_lines[cur.line - 1].chars().count();
+            self.code_lines[cur.line - 1].push_str(&current);
+            self.code_cursor = Some(CodeCursor {
+                line: cur.line - 1,
+                col: prev_len,
+            });
+        } else {
+            self.code_cursor = Some(CodeCursor::default());
+        }
+        self.ensure_cursor_visible();
+        if self.live_shader_editor {
+            self.shader_dirty = true;
+        }
+    }
+
+    /// Delete the character at the caret (or join the next line when at EOL).
+    pub fn edit_delete(&mut self) {
         if self.code_lines.is_empty() {
             self.code_lines.push(String::new());
             return;
         }
-        let popped_empty = {
-            let last = self.code_lines.last_mut().unwrap();
-            if last.pop().is_some() {
-                false
-            } else {
-                self.code_lines.len() > 1
-            }
-        };
-        if popped_empty {
-            self.code_lines.pop();
+        let cur = self.cursor();
+        let line_len = self.code_lines[cur.line].chars().count();
+        if cur.col < line_len {
+            let start = char_to_byte_idx(&self.code_lines[cur.line], cur.col);
+            let end = char_to_byte_idx(&self.code_lines[cur.line], cur.col + 1);
+            self.code_lines[cur.line].replace_range(start..end, "");
+            self.code_cursor = Some(cur);
+        } else if cur.line + 1 < self.code_lines.len() {
+            let next = self.code_lines.remove(cur.line + 1);
+            self.code_lines[cur.line].push_str(&next);
+            self.code_cursor = Some(cur);
         }
+        self.ensure_cursor_visible();
         if self.live_shader_editor {
             self.shader_dirty = true;
         }
@@ -275,6 +530,9 @@ impl CanvasCard {
         if self.code_lines.is_empty() {
             self.code_lines.push(String::new());
         }
+        self.code_language = CodeLanguage::Wgsl;
+        self.code_cursor = None;
+        self.code_scroll_line = 0;
         self.live_shader_editor = true;
         self.shader_dirty = true;
     }
@@ -1235,35 +1493,19 @@ impl CanvasCard {
                     }
                 }
                 CardSlot::CodePane => {
-                    let pane_border = if self.live_shader_editor && self.shader_error.is_some() {
-                        Color::from_hex(0xF87171)
-                    } else if is_editing_code {
-                        Color::from_hex(0x38BDF8)
-                    } else {
-                        Color::from_hex(0x2A384D)
-                    };
-                    scene.push_rounded_rect(
+                    let lang = self
+                        .code_language
+                        .resolve(self.live_shader_editor, &self.code_lines);
+                    emit_code_pane(
+                        scene,
                         r,
-                        8.0,
-                        Color::from_hex(0x0B1120),
-                        if is_editing_code { 1.5 } else { 1.0 },
-                        pane_border,
+                        &self.code_lines,
+                        lang,
+                        self.cursor(),
+                        self.code_scroll_line,
+                        is_editing_code,
+                        self.live_shader_editor && self.shader_error.is_some(),
                     );
-                    scene.push_clip(r);
-                    let rendered = self.format_code_lines(is_editing_code);
-                    scene.push_text(
-                        [r.x + 8.0, r.y + 8.0],
-                        rendered,
-                        FontFamily::Mono,
-                        11.5,
-                        if self.live_shader_editor && self.shader_error.is_some() {
-                            Color::from_hex(0xFCA5A5)
-                        } else {
-                            Color::from_hex(0x93C5FD)
-                        },
-                        None,
-                    );
-                    scene.pop_clip();
                 }
             }
         }

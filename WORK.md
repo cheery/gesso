@@ -4,14 +4,9 @@
 
 ## Now
 
-*(Empty — ready to pull `WRK-014` into `## Now` next.)*
+*(Empty — ready to pull `WRK-015` into `## Now` next.)*
 
 ## Next
-
-### WRK-014 — Real live-code surface: syntax highlighting, cursor navigation, scrolling, and clipboard inside Micro cards
-- **Because:** `WRK-009` proved live WGSL shader editing inside `Micro` cards, but monochrome end-of-buffer typing limits real authoring and log inspection; adding token-level syntax highlighting, cursor navigation/click placement, vertical scroll, and clipboard copy/paste makes live code a first-class canvas citizen.
-- **Postcondition:** `gesso-layout` + `gesso-core` render syntax-highlighted WGSL/log/JSON code inside `Micro` cards with movable caret (`Left`/`Right`/`Up`/`Down`/`Home`/`End`/click), clamped vertical scrolling, and clipboard copy/paste, verified by headless tests and golden renders.
-- **Spec:** Planned SPEC-012 (written before implementation)
 
 ### WRK-015 — Live-reloading interactive Python canvas runner and SVG/PNG snapshot export
 - **Because:** Python users can currently only render offline PNGs (`python/examples/`); an interactive Wayland live-reload runner (`gesso-watch` / `gesso.show`) plus vector SVG & HiDPI PNG export turns Gesso into a live spatial notebook and diagram tool for Python workflows.
@@ -24,6 +19,12 @@
 - **Spec:** Planned SPEC-014 (written before implementation)
 
 ## Done
+
+### WRK-014 — Real live-code surface: syntax highlighting, cursor navigation, scrolling, and clipboard inside Micro cards
+- **Because:** `WRK-009` proved live WGSL shader editing inside `Micro` cards, but monochrome end-of-buffer typing limits real authoring and log inspection; adding token-level syntax highlighting, cursor navigation/click placement, vertical scroll, and clipboard copy/paste makes live code a first-class canvas citizen.
+- **Postcondition:** `gesso-layout` + `gesso-core` render syntax-highlighted WGSL/log/JSON code inside `Micro` cards with movable caret (`Left`/`Right`/`Up`/`Down`/`Home`/`End`/click), clamped vertical scrolling, and clipboard copy/paste, verified by headless tests and golden renders.
+- **Spec:** `specs/012-live-code-surface-syntax-cursor-scroll-clipboard.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release` (51/51 Rust tests passed, 0 warnings, covering all 4 SPEC-012 worked examples across Intel Arc Vulkan + Mesa `llvmpipe` plus clipboard round-trip in `gesso-window`), `python3 -m unittest discover -s python/tests -v` (8/8 Python tests passed), `python3 tools/gate.py` (8/8 passed), and visual inspection of rendered `syntax_code_cards` PNG. Added zero-dep lossless WGSL/JSON/Log tokenizers, Unicode-safe `CodeCursor` navigation/editing, exact `LiberationMono` click-to-caret placement, clamped vertical scrolling with scrollbar thumb, line-number gutter, active-line highlight, and cyan caret bar in `crates/gesso-layout/src/code.rs` + `crates/gesso-layout/src/card.rs`, plus zero-dep `Clipboard` (`Ctrl+C`/`Ctrl+Shift+C`/`Ctrl+V`/`Ctrl+X`, in-process + Wayland/X11 CLI bridge) and wheel-to-scroll routing in `crates/gesso-window/`.
 
 ### WRK-013 — Engine scale & polish: frustum culling, glyph-atlas eviction, SDF shadows/arrowheads, and 100-card benchmark
 - **Because:** `docs/charter.md` flags glyph-atlas exhaustion during rapid zoom sweeps and unculled scene traversal as blind spots; adding frustum culling, safe shelf-atlas eviction, analytic card drop shadows, and directed Bezier arrowheads hardens Gesso for 100+ card canvases at 60 FPS.

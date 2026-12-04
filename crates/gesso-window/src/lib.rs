@@ -5,9 +5,13 @@
 //! using VSync (`PresentMode::Fifo`) and paced `ControlFlow::WaitUntil`/`Wait` to keep
 //! laptop CPU usage low when idle (`BUG-002`).
 
+pub mod clipboard;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub use clipboard::Clipboard;
 
 use gesso_core::{
     Camera2D, CameraTween, Color, FontFamily, GessoPipeline, Scene, ShaderId, Viewport, WorldRect,
@@ -301,6 +305,7 @@ pub struct InteractiveCanvasApp<H: CanvasHook = NoopHook> {
     animate_shaders: bool,
     show_minimap: bool,
     search_palette: SearchPalette,
+    clipboard: Clipboard,
     modifiers: ModifiersState,
     last_header_click: Option<(Instant, usize)>,
     display_scale: f64,
@@ -385,6 +390,7 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             animate_shaders: true,
             show_minimap: options.show_minimap,
             search_palette: SearchPalette::new(),
+            clipboard: Clipboard::new(),
             modifiers: ModifiersState::empty(),
             last_header_click: None,
             display_scale: 1.0,
@@ -849,6 +855,8 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                             {
                                 self.last_header_click = None;
                                 self.workspace.editing_code_card = Some(hit.card_index);
+                                let _ = self.workspace.cards[hit.card_index]
+                                    .place_cursor_at_world_point(world_pt);
                                 self.drag = None;
                             }
                             CardHitZone::Header => {
@@ -931,9 +939,27 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     MouseScrollDelta::PixelDelta(pos) => pos.y / 60.0,
                 };
                 if scroll_y.abs() > 1e-6 {
+                    let vp = self.viewport();
+                    // Scroll overflowing Micro CodePanes vertically when hovered (unless Ctrl is held to zoom).
+                    if !self.modifiers.control_key() && !self.modifiers.super_key() {
+                        let world_pt = self.camera.screen_to_world(self.cursor_screen, vp);
+                        if let Some(hit) = self.workspace.hit_test(world_pt) {
+                            if hit.zone == CardHitZone::CodePane
+                                && self.workspace.cards[hit.card_index].code_has_vertical_overflow()
+                            {
+                                let step = if scroll_y > 0.0 {
+                                    -(scroll_y.ceil().max(1.0) as isize)
+                                } else {
+                                    (-scroll_y).ceil().max(1.0) as isize
+                                };
+                                self.workspace.cards[hit.card_index].scroll_code_by(step * 2);
+                                self.needs_redraw = true;
+                                return;
+                            }
+                        }
+                    }
                     self.camera_tween = None;
                     let factor = 1.12_f64.powf(scroll_y);
-                    let vp = self.viewport();
                     self.camera.zoom_at(self.cursor_screen, factor, vp);
                     self.layout_dirty = true;
                     self.needs_redraw = true;
@@ -1020,29 +1046,101 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     return;
                 }
 
-                // If editing a Micro card's live code pane, route typing straight into it.
+                // If editing a Micro card's live code pane, route cursor/clipboard/typing into it.
                 if let Some(idx) = self.workspace.editing_code_card {
+                    let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+                    let shift = self.modifiers.shift_key();
                     let mut edited = false;
+                    let mut handled = false;
                     if let Some(card) = self.workspace.cards.get_mut(idx) {
-                        match &logical_key {
-                            Key::Named(NamedKey::Backspace) => {
-                                card.edit_backspace();
-                                edited = true;
+                        if ctrl {
+                            match logical_key.as_ref() {
+                                Key::Character("c") | Key::Character("C") => {
+                                    let clip = if shift {
+                                        card.code_copy_line()
+                                    } else {
+                                        card.code_copy_all()
+                                    };
+                                    self.clipboard.set_text(clip);
+                                    handled = true;
+                                }
+                                Key::Character("x") | Key::Character("X") => {
+                                    let cut = card.edit_cut_line();
+                                    self.clipboard.set_text(cut);
+                                    edited = true;
+                                    handled = true;
+                                }
+                                Key::Character("v") | Key::Character("V") => {
+                                    if let Some(pasted) = self.clipboard.get_text() {
+                                        card.edit_insert_str(&pasted);
+                                        edited = true;
+                                    }
+                                    handled = true;
+                                }
+                                _ => {}
                             }
-                            Key::Named(NamedKey::Enter) => {
-                                card.edit_newline();
-                                edited = true;
-                            }
-                            Key::Named(NamedKey::Tab) => {
-                                card.edit_insert_str("    ");
-                                edited = true;
-                            }
-                            _ => {
-                                if let Some(txt) = text {
-                                    for ch in txt.chars() {
-                                        if !ch.is_control() {
-                                            card.edit_insert_char(ch);
-                                            edited = true;
+                        } else {
+                            match &logical_key {
+                                Key::Named(NamedKey::ArrowLeft) => {
+                                    card.move_cursor_left();
+                                    handled = true;
+                                }
+                                Key::Named(NamedKey::ArrowRight) => {
+                                    card.move_cursor_right();
+                                    handled = true;
+                                }
+                                Key::Named(NamedKey::ArrowUp) => {
+                                    card.move_cursor_up();
+                                    handled = true;
+                                }
+                                Key::Named(NamedKey::ArrowDown) => {
+                                    card.move_cursor_down();
+                                    handled = true;
+                                }
+                                Key::Named(NamedKey::Home) => {
+                                    card.move_cursor_home();
+                                    handled = true;
+                                }
+                                Key::Named(NamedKey::End) => {
+                                    card.move_cursor_end();
+                                    handled = true;
+                                }
+                                Key::Named(NamedKey::PageUp) => {
+                                    card.move_cursor_page(-1);
+                                    handled = true;
+                                }
+                                Key::Named(NamedKey::PageDown) => {
+                                    card.move_cursor_page(1);
+                                    handled = true;
+                                }
+                                Key::Named(NamedKey::Backspace) => {
+                                    card.edit_backspace();
+                                    edited = true;
+                                    handled = true;
+                                }
+                                Key::Named(NamedKey::Delete) => {
+                                    card.edit_delete();
+                                    edited = true;
+                                    handled = true;
+                                }
+                                Key::Named(NamedKey::Enter) => {
+                                    card.edit_newline();
+                                    edited = true;
+                                    handled = true;
+                                }
+                                Key::Named(NamedKey::Tab) => {
+                                    card.edit_insert_str("    ");
+                                    edited = true;
+                                    handled = true;
+                                }
+                                _ => {
+                                    if let Some(txt) = text {
+                                        for ch in txt.chars() {
+                                            if !ch.is_control() {
+                                                card.edit_insert_char(ch);
+                                                edited = true;
+                                                handled = true;
+                                            }
                                         }
                                     }
                                 }
@@ -1053,6 +1151,8 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                         if self.compile_dirty_shaders() {
                             self.layout_dirty = true;
                         }
+                    }
+                    if handled {
                         self.needs_redraw = true;
                         return;
                     }
@@ -1383,5 +1483,31 @@ mod tests {
             code.contains("PresentMode::Fifo") && code.contains("ControlFlow::WaitUntil"),
             "BUG-002: expected VSync PresentMode::Fifo and paced ControlFlow::WaitUntil"
         );
+    }
+
+    /// SPEC-012 clipboard round-trip & multi-line paste integration with `CanvasCard`.
+    #[test]
+    fn spec012_clipboard_copy_paste_round_trip() {
+        let mut cb = super::Clipboard::in_memory();
+        assert_eq!(cb.get_text(), None);
+
+        let mut card = gesso_layout::CanvasCard::new(
+            "wgsl",
+            "wgsl::live",
+            "sub",
+            gesso_core::WorldRect::new(0.0, 0.0, 440.0, 400.0),
+            gesso_layout::CardStatus::Running,
+        );
+        card.code_lines = vec!["let a = 1;".into(), "let b = 2;".into()];
+        cb.set_text(card.code_copy_all());
+        assert_eq!(cb.get_text().as_deref(), Some("let a = 1;\nlet b = 2;"));
+
+        card.set_cursor(1, 0);
+        if let Some(pasted) = cb.get_text() {
+            card.edit_insert_str(&pasted);
+        }
+        assert_eq!(card.code_lines.len(), 3);
+        assert_eq!(card.code_lines[1], "let a = 1;");
+        assert_eq!(card.code_lines[2], "let b = 2;let b = 2;");
     }
 }

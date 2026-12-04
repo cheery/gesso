@@ -25,6 +25,8 @@ pub struct CachedGlyph {
     pub metrics: Metrics,
     /// Normalized `[u0, v0, u1, v1]` in the atlas texture.
     pub uv: [f32; 4],
+    /// Monotonic frame ID when this glyph was last touched (for frame-safe eviction).
+    pub last_used_frame: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +46,10 @@ pub struct TextEngine {
     cursor_x: u32,
     cursor_y: u32,
     shelf_h: u32,
+    frame_id: u64,
+    atlas_generation: u64,
+    eviction_count: u64,
+    repack_count: u64,
     dirty: bool,
 }
 
@@ -72,8 +78,34 @@ impl TextEngine {
             cursor_x: 1,
             cursor_y: 1,
             shelf_h: 0,
+            frame_id: 0,
+            atlas_generation: 0,
+            eviction_count: 0,
+            repack_count: 0,
             dirty: true,
         }
+    }
+
+    /// Advance the frame counter at the start of a render pass so eviction knows
+    /// which cached glyphs are active in the current frame versus stale from earlier frames.
+    #[inline]
+    pub fn begin_frame(&mut self) {
+        self.frame_id = self.frame_id.wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    pub fn atlas_generation(&self) -> u64 {
+        self.atlas_generation
+    }
+
+    #[inline]
+    pub fn eviction_count(&self) -> u64 {
+        self.eviction_count
+    }
+
+    #[inline]
+    pub fn repack_count(&self) -> u64 {
+        self.repack_count
     }
 
     #[inline]
@@ -211,8 +243,9 @@ impl TextEngine {
             ch,
             px: px_key,
         };
-        if let Some(&entry) = self.cache.get(&key) {
-            return entry;
+        if let Some(entry) = self.cache.get_mut(&key) {
+            entry.last_used_frame = self.frame_id;
+            return *entry;
         }
 
         let (metrics, bitmap) = self.font(family).rasterize(ch, px_key as f32);
@@ -220,6 +253,7 @@ impl TextEngine {
             let entry = CachedGlyph {
                 metrics,
                 uv: [0.0; 4],
+                last_used_frame: self.frame_id,
             };
             self.cache.insert(key, entry);
             return entry;
@@ -229,13 +263,36 @@ impl TextEngine {
         let gh = metrics.height as u32;
         let pad = 1u32;
 
-        // Shelf pack with 1 px gutter; reset atlas cleanly if full.
+        // Check whether the glyph fits on the current shelf or next shelf.
+        let needs_new_shelf = self.cursor_x + gw + pad >= ATLAS_SIZE;
+        let next_y = if needs_new_shelf {
+            self.cursor_y + self.shelf_h + pad
+        } else {
+            self.cursor_y
+        };
+        if next_y + gh + pad >= ATLAS_SIZE {
+            self.evict_stale_and_repack();
+        }
+
+        self.pack_bitmap(key, metrics, &bitmap)
+    }
+
+    fn pack_bitmap(&mut self, key: GlyphKey, metrics: Metrics, bitmap: &[u8]) -> CachedGlyph {
+        let gw = metrics.width as u32;
+        let gh = metrics.height as u32;
+        let pad = 1u32;
+
         if self.cursor_x + gw + pad >= ATLAS_SIZE {
             self.cursor_x = 1;
             self.cursor_y += self.shelf_h + pad;
             self.shelf_h = 0;
         }
         if self.cursor_y + gh + pad >= ATLAS_SIZE {
+            // Pathological fallback if even active glyphs exceed ATLAS_SIZE in one frame.
+            let evicted = self.cache.len() as u64;
+            self.eviction_count += evicted;
+            self.repack_count += 1;
+            self.atlas_generation += 1;
             self.atlas_pixels.fill(0);
             self.cache.clear();
             self.cursor_x = 1;
@@ -265,9 +322,56 @@ impl TextEngine {
                 (ax + gw) as f32 * inv,
                 (ay + gh) as f32 * inv,
             ],
+            last_used_frame: self.frame_id,
         };
         self.cache.insert(key, entry);
         entry
+    }
+
+    /// Evict glyphs not touched in the current frame, reset shelves, and repack active glyphs
+    /// (sorted by pixel height descending for tight shelf utilization).
+    fn evict_stale_and_repack(&mut self) {
+        let cur_frame = self.frame_id;
+        let total_before = self.cache.len();
+        let mut active_keys: Vec<GlyphKey> = self
+            .cache
+            .iter()
+            .filter_map(|(&k, v)| (v.last_used_frame == cur_frame).then_some(k))
+            .collect();
+
+        // If every cached glyph belongs to the current frame, we must clear everything to make room.
+        if active_keys.len() == total_before {
+            active_keys.clear();
+        }
+        let evicted = total_before.saturating_sub(active_keys.len()) as u64;
+        self.eviction_count += evicted;
+        self.repack_count += 1;
+        self.atlas_generation += 1;
+
+        self.atlas_pixels.fill(0);
+        self.cache.clear();
+        self.cursor_x = 1;
+        self.cursor_y = 1;
+        self.shelf_h = 0;
+        self.dirty = true;
+
+        // Pack taller glyphs first to minimize shelf waste.
+        active_keys.sort_by(|a, b| b.px.cmp(&a.px));
+        for k in active_keys {
+            let (metrics, bitmap) = self.font(k.family).rasterize(k.ch, k.px as f32);
+            if metrics.width == 0 || metrics.height == 0 {
+                self.cache.insert(
+                    k,
+                    CachedGlyph {
+                        metrics,
+                        uv: [0.0; 4],
+                        last_used_frame: cur_frame,
+                    },
+                );
+            } else {
+                let _ = self.pack_bitmap(k, metrics, &bitmap);
+            }
+        }
     }
 }
 

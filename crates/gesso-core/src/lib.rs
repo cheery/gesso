@@ -10,10 +10,10 @@ pub mod text;
 pub use bezier::{eval_cubic, flatten_cubic_bezier};
 pub use camera::{Camera2D, CameraTween, Viewport, WorldRect};
 pub use headless::{AdapterPreference, AdapterSummary, HeadlessRenderer, RenderedFrame};
-pub use pipeline::GessoPipeline;
+pub use pipeline::{FrameStats, GessoPipeline};
 pub use scene::{
-    Color, CubicBezierCmd, DrawCmd, FontFamily, RoundedRectCmd, Scene, ShaderId, ShaderRectCmd,
-    SparklineChartCmd, SparklineSeries, TextCmd,
+    Color, CubicBezierCmd, DrawCmd, DropShadowCmd, FontFamily, RoundedRectCmd, Scene, ShaderId,
+    ShaderRectCmd, SparklineChartCmd, SparklineSeries, TextCmd,
 };
 pub use text::TextEngine;
 
@@ -630,5 +630,298 @@ fn gesso_fragment(_uv: vec2<f32>, _local_px: vec2<f32>, _u: GessoUniforms) -> ve
         );
         assert!((c_end.zoom - 2.0).abs() < 1e-9);
         assert!(tween.is_finished());
+    }
+
+    /// SPEC-011 Example 1: `f64` world-space frustum culling zero-false-cull & exact pixel parity.
+    #[test]
+    fn spec011_example_1_frustum_culling_parity_and_bezier_convex_hull() {
+        let vp = Viewport::new(640, 480);
+        let cam = Camera2D::new([0.0, 0.0], 1.0);
+        let bg = Color::from_hex(0x0F172A);
+
+        let build_visible_card = |s: &mut Scene| {
+            let r = WorldRect::new(-100.0, -60.0, 200.0, 120.0);
+            s.push_drop_shadow(r, 12.0, [0.0, 8.0], 14.0, 1.0, Color::rgba(0, 0, 0, 140));
+            s.push_rounded_rect(r, 12.0, Color::from_hex(0x1E293B), 2.0, Color::from_hex(0x38BDF8));
+            s.push_text(
+                [-80.0, -16.0],
+                "VISIBLE",
+                FontFamily::Sans,
+                20.0,
+                Color::from_hex(0xF8FAFC),
+                None,
+            );
+        };
+
+        let mut scene_base = Scene::new(bg);
+        build_visible_card(&mut scene_base);
+
+        let mut scene_many = Scene::new(bg);
+        build_visible_card(&mut scene_many);
+        for i in 0..100 {
+            let ox = 2000.0 + (i % 10) as f64 * 420.0;
+            let oy = -2000.0 + (i / 10) as f64 * 320.0;
+            let r = WorldRect::new(ox, oy, 300.0, 200.0);
+            scene_many.push_drop_shadow(r, 12.0, [0.0, 8.0], 14.0, 0.0, Color::rgba(0, 0, 0, 120));
+            scene_many.push_rounded_rect(
+                r,
+                12.0,
+                Color::from_hex(0x1E293B),
+                2.0,
+                Color::from_hex(0x22C55E),
+            );
+            scene_many.push_directed_cubic_bezier(
+                [ox, oy],
+                [ox + 100.0, oy - 40.0],
+                [ox + 200.0, oy + 40.0],
+                [ox + 300.0, oy],
+                3.0,
+                Color::from_hex(0xF59E0B),
+                12.0,
+            );
+            scene_many.push_text(
+                [ox + 16.0, oy + 16.0],
+                format!("OFFSCREEN_CARD_{i}"),
+                FontFamily::Mono,
+                14.0,
+                Color::from_hex(0xCBD5E1),
+                None,
+            );
+        }
+
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::Auto).unwrap();
+        let f_base = renderer.render(&scene_base, &cam, vp).unwrap();
+        let f_many = renderer.render(&scene_many, &cam, vp).unwrap();
+        let stats = renderer.last_frame_stats();
+        assert!(
+            stats.culled_commands >= 400,
+            "expected >= 400 off-screen commands culled, got {stats:?}"
+        );
+        assert_eq!(stats.rendered_commands, 3, "only the 3 visible commands should render");
+        assert_eq!(
+            f_base.rgba, f_many.rgba,
+            "culled off-screen cards must produce byte-exact identical RGBA pixels"
+        );
+
+        // Convex-hull Bezier test: endpoints off-screen left, control points pull curve through center.
+        let mut hull_scene = Scene::new(bg);
+        hull_scene.push_cubic_bezier(
+            [-500.0, 0.0],
+            [300.0, -100.0],
+            [300.0, 100.0],
+            [-500.0, 0.0],
+            6.0,
+            Color::from_hex(0xF59E0B),
+        );
+        let f_hull = renderer.render(&hull_scene, &cam, vp).unwrap();
+        let hull_stats = renderer.last_frame_stats();
+        assert_eq!(hull_stats.culled_commands, 0, "visible Bezier belly must not be culled");
+        // Midpoint B(0.5) = 0.125*(-500) + 0.375*300 + 0.375*300 + 0.125*(-500) = +100, y = 0 -> screen (420, 240)
+        assert_pixel_near(f_hull.pixel(420, 240), [0xF5, 0x9E, 0x0B, 0xFF], 4, "bezier belly");
+    }
+
+    /// SPEC-011 Example 2: Rapid zoom-sweep glyph-atlas exhaustion & frame-safe eviction/repack.
+    #[test]
+    fn spec011_example_2_glyph_atlas_exhaustion_eviction_and_midframe_safety() {
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::SoftwareFallback).unwrap();
+        let vp = Viewport::new(720, 360);
+        let cam = Camera2D::new([0.0, 0.0], 1.0);
+        let bg = Color::from_hex(0x0B1020);
+        let bg_px = [0x0B, 0x10, 0x20, 0xFF];
+        let sample_text = "ABCDEFGHIJKLM NOPQRSTUVWXYZ abcdefghijklm nopqrstuvwxyz 0123456789";
+
+        // Sweep 45 distinct font pixel sizes from 18 px to 118 px to guarantee shelf atlas fills
+        for step in 0..45 {
+            let font_px = 18.0 + step as f64 * 2.25;
+            let mut scene = Scene::new(bg);
+            scene.push_text(
+                [-340.0, -140.0],
+                sample_text,
+                FontFamily::Sans,
+                font_px,
+                Color::from_hex(0xF8FAFC),
+                Some(680.0),
+            );
+            scene.push_text(
+                [-340.0, 10.0],
+                sample_text,
+                FontFamily::Mono,
+                font_px,
+                Color::from_hex(0x38BDF8),
+                Some(680.0),
+            );
+            let frame = renderer.render(&scene, &cam, vp).unwrap();
+            assert!(
+                count_non_bg_pixels(&frame, bg_px, 12) > 50,
+                "step={step} font_px={font_px:.1}: rendered text disappeared after atlas sweep"
+            );
+        }
+
+        let stats = renderer.last_frame_stats();
+        assert!(
+            stats.atlas_repacks >= 1 && stats.atlas_evictions > 0,
+            "expected atlas eviction & repack during 45-size sweep, got {stats:?}"
+        );
+
+        // Verify zero mid-frame UV corruption: render 10 distinct text runs across top..bottom
+        // with large fresh pixel sizes that push the atlas across a repack boundary mid-frame.
+        let mut multi_scene = Scene::new(bg);
+        for row in 0..10 {
+            let y = -165.0 + row as f64 * 33.0;
+            multi_scene.push_text(
+                [-340.0, y],
+                format!("ROW_{row:02}_GESSO_ATLAS_CHECK_XYZ"),
+                if row % 2 == 0 {
+                    FontFamily::Sans
+                } else {
+                    FontFamily::Mono
+                },
+                22.0 + (row as f64) * 0.5,
+                Color::from_hex(0xE2E8F0),
+                None,
+            );
+        }
+        let f_multi = renderer.render(&multi_scene, &cam, vp).unwrap();
+        let count_band = |y0: u32, y1: u32| -> usize {
+            let mut n = 0usize;
+            for y in y0..y1 {
+                for x in 10..700 {
+                    let px = f_multi.pixel(x, y);
+                    if px[0].abs_diff(bg_px[0]).max(px[1].abs_diff(bg_px[1])) > 20 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let top_ink = count_band(10, 48);
+        let bot_ink = count_band(305, 355);
+        assert!(
+            top_ink > 100 && bot_ink > 100,
+            "both first row ({top_ink}) and last row ({bot_ink}) must have crisp ink with zero UV corruption"
+        );
+    }
+
+    /// SPEC-011 Example 3: Analytic SDF drop shadow Gaussian falloff & directed Bezier arrowhead.
+    #[test]
+    fn spec011_example_3_sdf_drop_shadow_and_directed_bezier_arrowhead() {
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut r) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+
+            // 1. Analytic SDF drop shadow on light canvas -> monotonic luminance fade below card
+            let vp_s = Viewport::new(240, 180);
+            let cam_s = Camera2D::new([120.0, 90.0], 1.0);
+            let mut s_shadow = Scene::new(Color::from_hex(0xE2E8F0));
+            let card_r = WorldRect::new(60.0, 50.0, 120.0, 80.0);
+            s_shadow.push_drop_shadow(
+                card_r,
+                12.0,
+                [0.0, 8.0],
+                16.0,
+                0.0,
+                Color::rgba(0, 0, 0, 200),
+            );
+            s_shadow.push_rounded_rect(
+                card_r,
+                12.0,
+                Color::from_hex(0xFFFFFF),
+                1.0,
+                Color::from_hex(0xCBD5E1),
+            );
+            let f_s = r.render(&s_shadow, &cam_s, vp_s).unwrap();
+            let lum = |y: u32| f_s.pixel(120, y)[0];
+            let (l132, l138, l146, l174) = (lum(132), lum(138), lum(146), lum(174));
+            assert!(
+                l132 < l138 && l138 < l146 && l146 < l174,
+                "Adapter {:?}: shadow luminance must fade monotonically: 132={l132}, 138={l138}, 146={l146}, 174={l174}",
+                r.adapter_summary()
+            );
+            assert!(l174 >= 220, "far background should return to 0xE2 (226), got {l174}");
+
+            // 2. Directed Bezier arrowhead -> sharp tip at (210, 70), zero protrusion past tip
+            let vp_a = Viewport::new(260, 140);
+            let cam_a = Camera2D::new([130.0, 70.0], 1.0);
+            let mut s_arr = Scene::new(Color::from_hex(0x12161E));
+            s_arr.push_directed_cubic_bezier(
+                [30.0, 70.0],
+                [90.0, 20.0],
+                [150.0, 120.0],
+                [210.0, 70.0],
+                4.0,
+                Color::from_hex(0xF59E0B),
+                16.0,
+            );
+            let f_a = r.render(&s_arr, &cam_a, vp_a).unwrap();
+            // Interior of arrowhead behind tip along arrival tangent from (150, 120) -> (210, 70)
+            let p_body = f_a.pixel(202, 74);
+            assert!(
+                p_body[0] > 200 && p_body[1] > 120 && p_body[2] < 40,
+                "Adapter {:?}: expected amber arrowhead interior at (202,74), got {p_body:?}",
+                r.adapter_summary()
+            );
+            // Just past tip (214, 70) must remain pure dark background (no round cap protrusion!)
+            assert_pixel_near(
+                f_a.pixel(214, 70),
+                [0x12, 0x16, 0x1E, 0xFF],
+                2,
+                "past arrow tip must be pure bg",
+            );
+
+            if dump && pref == AdapterPreference::Auto {
+                let mut showcase = Scene::new(Color::from_hex(0x0B1020));
+                let c1 = WorldRect::new(-240.0, -90.0, 190.0, 150.0);
+                let c2 = WorldRect::new(60.0, -90.0, 190.0, 150.0);
+                showcase.push_directed_cubic_bezier(
+                    [-50.0, -15.0],
+                    [5.0, -65.0],
+                    [5.0, 35.0],
+                    [58.0, -15.0],
+                    3.5,
+                    Color::from_hex(0xF59E0B),
+                    14.0,
+                );
+                showcase.push_directed_cubic_bezier(
+                    [-50.0, 25.0],
+                    [5.0, 55.0],
+                    [5.0, 55.0],
+                    [58.0, 25.0],
+                    3.0,
+                    Color::from_hex(0x38BDF8),
+                    13.0,
+                );
+                for (rect, title, border) in [
+                    (c1, "Source Card", Color::from_hex(0x38BDF8)),
+                    (c2, "Target Card", Color::from_hex(0x22C55E)),
+                ] {
+                    showcase.push_drop_shadow(
+                        rect,
+                        12.0,
+                        [0.0, 10.0],
+                        20.0,
+                        2.0,
+                        Color::rgba(0, 0, 0, 170),
+                    );
+                    showcase.push_rounded_rect(rect, 12.0, Color::from_hex(0x161E2E), 2.0, border);
+                    showcase.push_text(
+                        [rect.x + 16.0, rect.y + 18.0],
+                        title,
+                        FontFamily::Sans,
+                        16.0,
+                        Color::from_hex(0xF8FAFC),
+                        None,
+                    );
+                }
+                let f_show = r
+                    .render(&showcase, &Camera2D::new([0.0, -10.0], 1.25), Viewport::new(720, 360))
+                    .unwrap();
+                let _ = std::fs::create_dir_all("outputs/wrk013");
+                let _ = f_show.write_png("outputs/wrk013/shadows_and_arrows.png");
+            }
+        }
     }
 }

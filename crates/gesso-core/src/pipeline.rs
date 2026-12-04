@@ -54,13 +54,25 @@ impl ScissorRect {
     }
 }
 
+/// Per-frame culling, batching, and glyph-atlas statistics recorded by `GessoPipeline`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    pub total_commands: usize,
+    pub culled_commands: usize,
+    pub rendered_commands: usize,
+    pub batch_count: usize,
+    pub atlas_evictions: u64,
+    pub atlas_repacks: u64,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct SdfVertex {
     pos_ndc: [f32; 2],
     local_px: [f32; 2],
     half_size_px: [f32; 2],
-    radius_border: [f32; 2],
+    /// `[corner_radius_px, border_width_px, shadow_blur_px, 0.0]`
+    shape_params: [f32; 4],
     fill_color: [f32; 4],
     border_color: [f32; 4],
 }
@@ -88,15 +100,15 @@ impl SdfVertex {
             wgpu::VertexAttribute {
                 offset: 24,
                 shader_location: 3,
-                format: wgpu::VertexFormat::Float32x2,
+                format: wgpu::VertexFormat::Float32x4,
             },
             wgpu::VertexAttribute {
-                offset: 32,
+                offset: 40,
                 shader_location: 4,
                 format: wgpu::VertexFormat::Float32x4,
             },
             wgpu::VertexAttribute {
-                offset: 48,
+                offset: 56,
                 shader_location: 5,
                 format: wgpu::VertexFormat::Float32x4,
             },
@@ -256,6 +268,7 @@ pub struct GessoPipeline {
     custom_shaders: Vec<wgpu::RenderPipeline>,
     uniform_slot_stride: usize,
     text: TextEngine,
+    last_frame_stats: FrameStats,
 }
 
 impl GessoPipeline {
@@ -482,11 +495,16 @@ impl GessoPipeline {
             custom_shaders: Vec::new(),
             uniform_slot_stride,
             text: TextEngine::new(),
+            last_frame_stats: FrameStats::default(),
         }
     }
 
     pub fn text_engine(&self) -> &TextEngine {
         &self.text
+    }
+
+    pub fn last_frame_stats(&self) -> FrameStats {
+        self.last_frame_stats
     }
 
     pub fn measure_text(
@@ -609,445 +627,581 @@ impl GessoPipeline {
         let vp_w = viewport.width as f32;
         let vp_h = viewport.height as f32;
         let root_scissor = ScissorRect::full(viewport);
-        let mut clip_stack: Vec<Option<ScissorRect>> = vec![Some(root_scissor)];
+        let frustum_world = camera
+            .visible_world_rect(viewport)
+            .expand(2.0 / camera.zoom.max(Camera2D::MIN_ZOOM));
+
+        self.text.begin_frame();
 
         let mut sdf_verts: Vec<SdfVertex> = Vec::new();
         let mut area_verts: Vec<AreaVertex> = Vec::new();
         let mut bezier_verts: Vec<BezierVertex> = Vec::new();
         let mut glyph_verts: Vec<GlyphVertex> = Vec::new();
         let mut custom_uniform_bytes: Vec<u8> = Vec::new();
-        let mut custom_slot_count: u32 = 0;
         let mut batches: Vec<DrawBatch> = Vec::new();
+        let mut total_commands = 0usize;
+        let mut culled_commands = 0usize;
+        let mut rendered_commands = 0usize;
 
-        for cmd in &scene.commands {
-            match cmd {
-                DrawCmd::PushClip(world_rect) => {
-                    let next = match clip_stack.last().copied().flatten() {
-                        None => None,
-                        Some(parent) => project_scissor(*world_rect, camera, viewport)
-                            .and_then(|r| parent.intersect(r)),
-                    };
-                    clip_stack.push(next);
-                }
-                DrawCmd::PopClip => {
-                    if clip_stack.len() > 1 {
-                        clip_stack.pop();
-                    }
-                }
-                DrawCmd::RoundedRect(c) => {
-                    let Some(scissor) = clip_stack.last().copied().flatten() else {
-                        continue;
-                    };
-                    let [sx, sy, sw, sh] = camera.world_rect_to_screen_f32(c.rect, viewport);
-                    if sw <= 0.0 || sh <= 0.0 {
-                        continue;
-                    }
-                    let half_w = sw * 0.5;
-                    let half_h = sh * 0.5;
-                    let radius = ((c.corner_radius * camera.zoom) as f32)
-                        .clamp(0.0, half_w.min(half_h));
-                    let border_w = ((c.border_width * camera.zoom) as f32).max(0.0);
-                    let fill = c.fill.to_rgba_f32();
-                    let border = c.border_color.to_rgba_f32();
+        // Re-encode once if the glyph atlas repacks mid-frame so every glyph quad in the
+        // submitted frame references consistent, uncorrupted UVs in the uploaded texture.
+        for attempt in 0..2 {
+            let gen_before = self.text.atlas_generation();
+            let mut clip_stack: Vec<Option<ScissorRect>> = vec![Some(root_scissor)];
+            sdf_verts.clear();
+            area_verts.clear();
+            bezier_verts.clear();
+            glyph_verts.clear();
+            custom_uniform_bytes.clear();
+            let mut custom_slot_count: u32 = 0;
+            batches.clear();
+            total_commands = 0;
+            culled_commands = 0;
+            rendered_commands = 0;
 
-                    let pad = 1.5f32;
-                    let cx = sx + half_w;
-                    let cy = sy + half_h;
-                    let x0 = sx - pad;
-                    let y0 = sy - pad;
-                    let x1 = sx + sw + pad;
-                    let y1 = sy + sh + pad;
-
-                    let make_v = |px: f32, py: f32| SdfVertex {
-                        pos_ndc: screen_to_ndc(px, py, vp_w, vp_h),
-                        local_px: [px - cx, py - cy],
-                        half_size_px: [half_w, half_h],
-                        radius_border: [radius, border_w],
-                        fill_color: fill,
-                        border_color: border,
-                    };
-
-                    let start = sdf_verts.len() as u32;
-                    sdf_verts.extend_from_slice(&[
-                        make_v(x0, y0),
-                        make_v(x0, y1),
-                        make_v(x1, y1),
-                        make_v(x0, y0),
-                        make_v(x1, y1),
-                        make_v(x1, y0),
-                    ]);
-                    let end = sdf_verts.len() as u32;
-                    push_batch(&mut batches, scissor, BatchKind::Sdf, start..end);
-                }
-                DrawCmd::CubicBezier(c) => {
-                    let Some(scissor) = clip_stack.last().copied().flatten() else {
-                        continue;
-                    };
-                    let half_w = ((c.thickness * camera.zoom) * 0.5) as f32;
-                    if half_w <= 0.0 {
-                        continue;
-                    }
-                    let sp0 = camera.world_to_screen(c.p0, viewport);
-                    let sp1 = camera.world_to_screen(c.p1, viewport);
-                    let sp2 = camera.world_to_screen(c.p2, viewport);
-                    let sp3 = camera.world_to_screen(c.p3, viewport);
-                    let pts = flatten_cubic_bezier(
-                        sp0,
-                        sp1,
-                        sp2,
-                        sp3,
-                        BEZIER_FLATNESS_TOLERANCE_PX,
-                    );
-                    if pts.len() < 2 {
-                        continue;
-                    }
-
-                    let color = c.color.to_rgba_f32();
-                    let pad = half_w + 1.5;
-                    let start = bezier_verts.len() as u32;
-
-                    for seg in pts.windows(2) {
-                        let a = [seg[0][0] as f32, seg[0][1] as f32];
-                        let b = [seg[1][0] as f32, seg[1][1] as f32];
-                        let dx = b[0] - a[0];
-                        let dy = b[1] - a[1];
-                        let len = (dx * dx + dy * dy).sqrt();
-                        let (tx, ty) = if len > 1e-4 {
-                            (dx / len, dy / len)
-                        } else {
-                            (1.0, 0.0)
+            for cmd in &scene.commands {
+                match cmd {
+                    DrawCmd::PushClip(world_rect) => {
+                        let next = match clip_stack.last().copied().flatten() {
+                            None => None,
+                            Some(parent) => project_scissor(*world_rect, camera, viewport)
+                                .and_then(|r| parent.intersect(r)),
                         };
-                        let nx = -ty;
-                        let ny = tx;
-
-                        let p0 = [a[0] - tx * pad - nx * pad, a[1] - ty * pad - ny * pad];
-                        let p1 = [a[0] - tx * pad + nx * pad, a[1] - ty * pad + ny * pad];
-                        let p2 = [b[0] + tx * pad + nx * pad, b[1] + ty * pad + ny * pad];
-                        let p3 = [b[0] + tx * pad - nx * pad, b[1] + ty * pad - ny * pad];
-
-                        let make_v = |p: [f32; 2]| BezierVertex {
-                            pos_ndc: screen_to_ndc(p[0], p[1], vp_w, vp_h),
-                            p_px: p,
-                            a_px: a,
-                            b_px: b,
-                            half_width_px: half_w,
-                            color,
-                        };
-                        bezier_verts.extend_from_slice(&[
-                            make_v(p0),
-                            make_v(p1),
-                            make_v(p2),
-                            make_v(p0),
-                            make_v(p2),
-                            make_v(p3),
-                        ]);
+                        clip_stack.push(next);
                     }
-                    let end = bezier_verts.len() as u32;
-                    if end > start {
-                        push_batch(&mut batches, scissor, BatchKind::Bezier, start..end);
-                    }
-                }
-                DrawCmd::Text(c) => {
-                    let Some(scissor) = clip_stack.last().copied().flatten() else {
-                        continue;
-                    };
-                    let screen_origin = camera.world_to_screen(c.origin, viewport);
-                    let quads = self.text.layout_screen_glyphs(
-                        &c.text,
-                        c.family,
-                        screen_origin,
-                        c.font_size,
-                        camera.zoom,
-                        c.max_width,
-                    );
-                    if quads.is_empty() {
-                        continue;
-                    }
-                    let color = c.color.to_rgba_f32();
-                    let start = glyph_verts.len() as u32;
-                    for q in quads {
-                        let x0 = q.x;
-                        let y0 = q.y;
-                        let x1 = q.x + q.w;
-                        let y1 = q.y + q.h;
-                        let [u0, v0, u1, v1] = q.uv;
-                        glyph_verts.extend_from_slice(&[
-                            GlyphVertex {
-                                pos_ndc: screen_to_ndc(x0, y0, vp_w, vp_h),
-                                uv: [u0, v0],
-                                color,
-                            },
-                            GlyphVertex {
-                                pos_ndc: screen_to_ndc(x0, y1, vp_w, vp_h),
-                                uv: [u0, v1],
-                                color,
-                            },
-                            GlyphVertex {
-                                pos_ndc: screen_to_ndc(x1, y1, vp_w, vp_h),
-                                uv: [u1, v1],
-                                color,
-                            },
-                            GlyphVertex {
-                                pos_ndc: screen_to_ndc(x0, y0, vp_w, vp_h),
-                                uv: [u0, v0],
-                                color,
-                            },
-                            GlyphVertex {
-                                pos_ndc: screen_to_ndc(x1, y1, vp_w, vp_h),
-                                uv: [u1, v1],
-                                color,
-                            },
-                            GlyphVertex {
-                                pos_ndc: screen_to_ndc(x1, y0, vp_w, vp_h),
-                                uv: [u1, v0],
-                                color,
-                            },
-                        ]);
-                    }
-                    let end = glyph_verts.len() as u32;
-                    push_batch(&mut batches, scissor, BatchKind::Glyph, start..end);
-                }
-                DrawCmd::ShaderRect(c) => {
-                    let Some(scissor) = clip_stack.last().copied().flatten() else {
-                        continue;
-                    };
-                    if (c.shader_id.0 as usize) >= self.custom_shaders.len() {
-                        return Err(format!("Unknown ShaderId({})", c.shader_id.0));
-                    }
-                    let rect_px = camera.world_rect_to_screen_f32(c.rect, viewport);
-                    if rect_px[2] <= 0.0 || rect_px[3] <= 0.0 {
-                        continue;
-                    }
-                    let uniforms = GessoUniforms {
-                        viewport_size: [vp_w, vp_h],
-                        time: time_secs,
-                        zoom: camera.zoom as f32,
-                        rect_px,
-                        corner_radius_px: (c.corner_radius * camera.zoom) as f32,
-                        _pad0: 0.0,
-                        _pad1: 0.0,
-                        _pad2: 0.0,
-                        params: c.params,
-                    };
-                    let slot = custom_slot_count;
-                    custom_slot_count += 1;
-                    let base = custom_uniform_bytes.len();
-                    custom_uniform_bytes.resize(base + self.uniform_slot_stride, 0);
-                    let raw = bytemuck::bytes_of(&uniforms);
-                    custom_uniform_bytes[base..base + raw.len()].copy_from_slice(raw);
-                    batches.push(DrawBatch {
-                        scissor,
-                        kind: BatchKind::CustomShader {
-                            shader_id: c.shader_id,
-                            slot,
-                        },
-                        range: 0..6,
-                    });
-                }
-                DrawCmd::SparklineChart(c) => {
-                    let Some(scissor) = clip_stack.last().copied().flatten() else {
-                        continue;
-                    };
-                    let [sx, sy, sw, sh] = camera.world_rect_to_screen_f32(c.rect, viewport);
-                    if sw <= 2.0 || sh <= 2.0 {
-                        continue;
-                    }
-
-                    // 1. Rounded chart shell via SDF batch
-                    let radius = ((c.corner_radius * camera.zoom) as f32)
-                        .clamp(0.0, (sw * 0.5).min(sh * 0.5));
-                    let border_w = (1.0 * camera.zoom as f32).max(0.75);
-                    let start_bg = sdf_verts.len() as u32;
-                    push_sdf_rect_verts(
-                        &mut sdf_verts,
-                        [sx, sy, sw, sh],
-                        radius,
-                        border_w,
-                        c.background.to_rgba_f32(),
-                        c.border_color.to_rgba_f32(),
-                        vp_w,
-                        vp_h,
-                    );
-                    push_batch(
-                        &mut batches,
-                        scissor,
-                        BatchKind::Sdf,
-                        start_bg..sdf_verts.len() as u32,
-                    );
-
-                    // Clip all chart internals tightly inside chart rect
-                    let Some(plot_scissor) =
-                        project_scissor(c.rect, camera, viewport).and_then(|r| scissor.intersect(r))
-                    else {
-                        continue;
-                    };
-
-                    let pad_x = (6.0 * camera.zoom as f32).clamp(2.0, sw * 0.12);
-                    let pad_top = (15.0 * camera.zoom as f32).clamp(4.0, sh * 0.32);
-                    let pad_bot = (6.0 * camera.zoom as f32).clamp(2.0, sh * 0.16);
-                    let plot_x0 = sx + pad_x;
-                    let plot_w = (sw - pad_x * 2.0).max(2.0);
-                    let plot_y0 = sy + pad_top;
-                    let plot_h = (sh - pad_top - pad_bot).max(2.0);
-                    let plot_y1 = plot_y0 + plot_h;
-
-                    // 2. Subtle horizontal gridlines
-                    if c.grid_lines > 0 && c.grid_color.a > 0 {
-                        let gc = c.grid_color.to_rgba_f32();
-                        let start_g = bezier_verts.len() as u32;
-                        for gi in 1..=c.grid_lines {
-                            let t = gi as f32 / (c.grid_lines + 1) as f32;
-                            let gy = plot_y0 + t * plot_h;
-                            push_capsule_segment_verts(
-                                &mut bezier_verts,
-                                [plot_x0, gy],
-                                [plot_x0 + plot_w, gy],
-                                0.5,
-                                gc,
-                                vp_w,
-                                vp_h,
-                            );
-                        }
-                        if bezier_verts.len() as u32 > start_g {
-                            push_batch(
-                                &mut batches,
-                                plot_scissor,
-                                BatchKind::Bezier,
-                                start_g..bezier_verts.len() as u32,
-                            );
+                    DrawCmd::PopClip => {
+                        if clip_stack.len() > 1 {
+                            clip_stack.pop();
                         }
                     }
-
-                    // 3. Per-series smooth gradient area fills, AA polylines, and terminal dots
-                    for series in &c.series {
-                        let finite: Vec<f64> = series
-                            .values
-                            .iter()
-                            .copied()
-                            .filter(|v| v.is_finite())
-                            .collect();
-                        if finite.is_empty() {
+                    DrawCmd::RoundedRect(c) => {
+                        total_commands += 1;
+                        let Some(scissor) = clip_stack.last().copied().flatten() else {
+                            culled_commands += 1;
+                            continue;
+                        };
+                        if !c.rect.expand(c.border_width * 0.5).intersects(frustum_world) {
+                            culled_commands += 1;
                             continue;
                         }
-
-                        let (lo, hi) = match series.domain {
-                            Some([d_lo, d_hi])
-                                if d_lo.is_finite() && d_hi.is_finite() && d_hi > d_lo =>
-                            {
-                                (d_lo, d_hi)
-                            }
-                            _ => {
-                                let mut min_v = f64::INFINITY;
-                                let mut max_v = f64::NEG_INFINITY;
-                                for &v in &finite {
-                                    min_v = min_v.min(v);
-                                    max_v = max_v.max(v);
-                                }
-                                let span = max_v - min_v;
-                                if span.abs() < 1e-9 {
-                                    (min_v - 1.0, max_v + 1.0)
-                                } else {
-                                    (min_v - span * 0.08, max_v + span * 0.08)
-                                }
-                            }
+                        let [sx, sy, sw, sh] = camera.world_rect_to_screen_f32(c.rect, viewport);
+                        if sw <= 0.0 || sh <= 0.0 {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        rendered_commands += 1;
+                        let half_w = sw * 0.5;
+                        let half_h = sh * 0.5;
+                        let radius = ((c.corner_radius * camera.zoom) as f32)
+                            .clamp(0.0, half_w.min(half_h));
+                        let border_w = ((c.border_width * camera.zoom) as f32).max(0.0);
+                        let start = sdf_verts.len() as u32;
+                        push_sdf_rect_verts(
+                            &mut sdf_verts,
+                            [sx, sy, sw, sh],
+                            radius,
+                            border_w,
+                            c.fill.to_rgba_f32(),
+                            c.border_color.to_rgba_f32(),
+                            vp_w,
+                            vp_h,
+                        );
+                        let end = sdf_verts.len() as u32;
+                        push_batch(&mut batches, scissor, BatchKind::Sdf, start..end);
+                    }
+                    DrawCmd::DropShadow(c) => {
+                        total_commands += 1;
+                        let Some(scissor) = clip_stack.last().copied().flatten() else {
+                            culled_commands += 1;
+                            continue;
                         };
-                        let inv_span = 1.0 / (hi - lo);
-
-                        let n = finite.len();
-                        let mut pts: Vec<[f32; 2]> = Vec::with_capacity(n);
-                        for (i, &val) in finite.iter().enumerate() {
-                            let tx = if n == 1 {
-                                0.5
-                            } else {
-                                i as f32 / (n - 1) as f32
-                            };
-                            let norm = ((val - lo) * inv_span).clamp(0.0, 1.0) as f32;
-                            pts.push([plot_x0 + tx * plot_w, plot_y1 - norm * plot_h]);
+                        if c.color.a == 0 {
+                            culled_commands += 1;
+                            continue;
                         }
-
-                        // 3a. Smooth vertical-gradient area fill beneath polyline
-                        if series.fill_color.a > 0 && pts.len() >= 2 {
-                            let top_col = series.fill_color.to_rgba_f32();
-                            let bot_col = [top_col[0], top_col[1], top_col[2], 0.0];
-                            let start_a = area_verts.len() as u32;
-                            for seg in pts.windows(2) {
-                                let a = seg[0];
-                                let b = seg[1];
-                                let a_ndc = screen_to_ndc(a[0], a[1], vp_w, vp_h);
-                                let b_ndc = screen_to_ndc(b[0], b[1], vp_w, vp_h);
-                                let ab_ndc = screen_to_ndc(a[0], plot_y1, vp_w, vp_h);
-                                let bb_ndc = screen_to_ndc(b[0], plot_y1, vp_w, vp_h);
-                                area_verts.extend_from_slice(&[
-                                    AreaVertex { pos_ndc: a_ndc, color: top_col },
-                                    AreaVertex { pos_ndc: ab_ndc, color: bot_col },
-                                    AreaVertex { pos_ndc: bb_ndc, color: bot_col },
-                                    AreaVertex { pos_ndc: a_ndc, color: top_col },
-                                    AreaVertex { pos_ndc: bb_ndc, color: bot_col },
-                                    AreaVertex { pos_ndc: b_ndc, color: top_col },
-                                ]);
-                            }
-                            if area_verts.len() as u32 > start_a {
-                                push_batch(
-                                    &mut batches,
-                                    plot_scissor,
-                                    BatchKind::Area,
-                                    start_a..area_verts.len() as u32,
-                                );
-                            }
+                        let shadow_world = WorldRect::new(
+                            c.rect.x + c.offset[0] - c.spread,
+                            c.rect.y + c.offset[1] - c.spread,
+                            (c.rect.w + c.spread * 2.0).max(0.0),
+                            (c.rect.h + c.spread * 2.0).max(0.0),
+                        );
+                        if !shadow_world
+                            .expand(c.blur_radius * 2.0)
+                            .intersects(frustum_world)
+                        {
+                            culled_commands += 1;
+                            continue;
                         }
+                        let [sx, sy, sw, sh] =
+                            camera.world_rect_to_screen_f32(shadow_world, viewport);
+                        if sw <= 0.0 || sh <= 0.0 {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        rendered_commands += 1;
+                        let blur_px = ((c.blur_radius * camera.zoom) as f32).max(0.5);
+                        let radius = (((c.corner_radius + c.spread.max(0.0)) * camera.zoom) as f32)
+                            .clamp(0.0, (sw * 0.5).min(sh * 0.5));
+                        let start = sdf_verts.len() as u32;
+                        push_sdf_shadow_verts(
+                            &mut sdf_verts,
+                            [sx, sy, sw, sh],
+                            radius,
+                            blur_px,
+                            c.color.to_rgba_f32(),
+                            vp_w,
+                            vp_h,
+                        );
+                        let end = sdf_verts.len() as u32;
+                        push_batch(&mut batches, scissor, BatchKind::Sdf, start..end);
+                    }
+                    DrawCmd::CubicBezier(c) => {
+                        total_commands += 1;
+                        let Some(scissor) = clip_stack.last().copied().flatten() else {
+                            culled_commands += 1;
+                            continue;
+                        };
+                        let min_x = c.p0[0].min(c.p1[0]).min(c.p2[0]).min(c.p3[0]);
+                        let max_x = c.p0[0].max(c.p1[0]).max(c.p2[0]).max(c.p3[0]);
+                        let min_y = c.p0[1].min(c.p1[1]).min(c.p2[1]).min(c.p3[1]);
+                        let max_y = c.p0[1].max(c.p1[1]).max(c.p2[1]).max(c.p3[1]);
+                        let hull = WorldRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+                            .expand(c.thickness * 0.5 + c.arrow_end);
+                        if !hull.intersects(frustum_world) {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        let half_w = ((c.thickness * camera.zoom) * 0.5) as f32;
+                        if half_w <= 0.0 && c.arrow_end <= 0.0 {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        let sp0 = camera.world_to_screen(c.p0, viewport);
+                        let sp1 = camera.world_to_screen(c.p1, viewport);
+                        let sp2 = camera.world_to_screen(c.p2, viewport);
+                        let sp3 = camera.world_to_screen(c.p3, viewport);
+                        let mut pts = flatten_cubic_bezier(
+                            sp0,
+                            sp1,
+                            sp2,
+                            sp3,
+                            BEZIER_FLATNESS_TOLERANCE_PX,
+                        );
+                        if pts.len() < 2 {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        rendered_commands += 1;
 
-                        // 3b. Anti-aliased SDF capsule polyline
-                        if pts.len() >= 2 {
-                            let stroke_col = series.stroke_color.to_rgba_f32();
-                            let half_w = ((series.stroke_width * camera.zoom) * 0.5).max(0.75) as f32;
-                            let start_b = bezier_verts.len() as u32;
+                        let arrow_len_px = (c.arrow_end * camera.zoom) as f32;
+                        let arrow_geom = if arrow_len_px >= 1.5 {
+                            let dir = bezier_end_tangent(sp0, sp1, sp2, sp3, &pts);
+                            let tip = [sp3[0] as f32, sp3[1] as f32];
+                            let base = [
+                                tip[0] - dir[0] as f32 * arrow_len_px,
+                                tip[1] - dir[1] as f32 * arrow_len_px,
+                            ];
+                            let half_base = (arrow_len_px * 0.48).max(half_w * 1.45);
+                            // Pull the round stroke cap back inside the arrowhead body so it
+                            // never protrudes past the sharp arrowhead tip.
+                            trim_polyline_end(&mut pts, (arrow_len_px * 0.72) as f64);
+                            Some((base, tip, half_base))
+                        } else {
+                            None
+                        };
+
+                        let color = c.color.to_rgba_f32();
+                        let start = bezier_verts.len() as u32;
+
+                        if half_w > 0.0 && pts.len() >= 2 {
                             for seg in pts.windows(2) {
+                                let a = [seg[0][0] as f32, seg[0][1] as f32];
+                                let b = [seg[1][0] as f32, seg[1][1] as f32];
                                 push_capsule_segment_verts(
                                     &mut bezier_verts,
-                                    seg[0],
-                                    seg[1],
+                                    a,
+                                    b,
                                     half_w,
-                                    stroke_col,
+                                    color,
                                     vp_w,
                                     vp_h,
                                 );
                             }
-                            if bezier_verts.len() as u32 > start_b {
+                        }
+                        if let Some((base, tip, half_base)) = arrow_geom {
+                            push_arrow_verts(
+                                &mut bezier_verts,
+                                base,
+                                tip,
+                                half_base,
+                                color,
+                                vp_w,
+                                vp_h,
+                            );
+                        }
+                        let end = bezier_verts.len() as u32;
+                        if end > start {
+                            push_batch(&mut batches, scissor, BatchKind::Bezier, start..end);
+                        }
+                    }
+                    DrawCmd::Text(c) => {
+                        total_commands += 1;
+                        let Some(scissor) = clip_stack.last().copied().flatten() else {
+                            culled_commands += 1;
+                            continue;
+                        };
+                        if !text_conservative_world_bounds(c).intersects(frustum_world) {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        let screen_origin = camera.world_to_screen(c.origin, viewport);
+                        let quads = self.text.layout_screen_glyphs(
+                            &c.text,
+                            c.family,
+                            screen_origin,
+                            c.font_size,
+                            camera.zoom,
+                            c.max_width,
+                        );
+                        if quads.is_empty() {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        rendered_commands += 1;
+                        let color = c.color.to_rgba_f32();
+                        let start = glyph_verts.len() as u32;
+                        for q in quads {
+                            let x0 = q.x;
+                            let y0 = q.y;
+                            let x1 = q.x + q.w;
+                            let y1 = q.y + q.h;
+                            let [u0, v0, u1, v1] = q.uv;
+                            glyph_verts.extend_from_slice(&[
+                                GlyphVertex {
+                                    pos_ndc: screen_to_ndc(x0, y0, vp_w, vp_h),
+                                    uv: [u0, v0],
+                                    color,
+                                },
+                                GlyphVertex {
+                                    pos_ndc: screen_to_ndc(x0, y1, vp_w, vp_h),
+                                    uv: [u0, v1],
+                                    color,
+                                },
+                                GlyphVertex {
+                                    pos_ndc: screen_to_ndc(x1, y1, vp_w, vp_h),
+                                    uv: [u1, v1],
+                                    color,
+                                },
+                                GlyphVertex {
+                                    pos_ndc: screen_to_ndc(x0, y0, vp_w, vp_h),
+                                    uv: [u0, v0],
+                                    color,
+                                },
+                                GlyphVertex {
+                                    pos_ndc: screen_to_ndc(x1, y1, vp_w, vp_h),
+                                    uv: [u1, v1],
+                                    color,
+                                },
+                                GlyphVertex {
+                                    pos_ndc: screen_to_ndc(x1, y0, vp_w, vp_h),
+                                    uv: [u1, v0],
+                                    color,
+                                },
+                            ]);
+                        }
+                        let end = glyph_verts.len() as u32;
+                        push_batch(&mut batches, scissor, BatchKind::Glyph, start..end);
+                    }
+                    DrawCmd::ShaderRect(c) => {
+                        total_commands += 1;
+                        let Some(scissor) = clip_stack.last().copied().flatten() else {
+                            culled_commands += 1;
+                            continue;
+                        };
+                        if (c.shader_id.0 as usize) >= self.custom_shaders.len() {
+                            return Err(format!("Unknown ShaderId({})", c.shader_id.0));
+                        }
+                        if !c.rect.intersects(frustum_world) {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        let rect_px = camera.world_rect_to_screen_f32(c.rect, viewport);
+                        if rect_px[2] <= 0.0 || rect_px[3] <= 0.0 {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        rendered_commands += 1;
+                        let uniforms = GessoUniforms {
+                            viewport_size: [vp_w, vp_h],
+                            time: time_secs,
+                            zoom: camera.zoom as f32,
+                            rect_px,
+                            corner_radius_px: (c.corner_radius * camera.zoom) as f32,
+                            _pad0: 0.0,
+                            _pad1: 0.0,
+                            _pad2: 0.0,
+                            params: c.params,
+                        };
+                        let slot = custom_slot_count;
+                        custom_slot_count += 1;
+                        let base = custom_uniform_bytes.len();
+                        custom_uniform_bytes.resize(base + self.uniform_slot_stride, 0);
+                        let raw = bytemuck::bytes_of(&uniforms);
+                        custom_uniform_bytes[base..base + raw.len()].copy_from_slice(raw);
+                        batches.push(DrawBatch {
+                            scissor,
+                            kind: BatchKind::CustomShader {
+                                shader_id: c.shader_id,
+                                slot,
+                            },
+                            range: 0..6,
+                        });
+                    }
+                    DrawCmd::SparklineChart(c) => {
+                        total_commands += 1;
+                        let Some(scissor) = clip_stack.last().copied().flatten() else {
+                            culled_commands += 1;
+                            continue;
+                        };
+                        if !c.rect.intersects(frustum_world) {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        let [sx, sy, sw, sh] = camera.world_rect_to_screen_f32(c.rect, viewport);
+                        if sw <= 2.0 || sh <= 2.0 {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        rendered_commands += 1;
+
+                        // 1. Rounded chart shell via SDF batch
+                        let radius = ((c.corner_radius * camera.zoom) as f32)
+                            .clamp(0.0, (sw * 0.5).min(sh * 0.5));
+                        let border_w = (1.0 * camera.zoom as f32).max(0.75);
+                        let start_bg = sdf_verts.len() as u32;
+                        push_sdf_rect_verts(
+                            &mut sdf_verts,
+                            [sx, sy, sw, sh],
+                            radius,
+                            border_w,
+                            c.background.to_rgba_f32(),
+                            c.border_color.to_rgba_f32(),
+                            vp_w,
+                            vp_h,
+                        );
+                        push_batch(
+                            &mut batches,
+                            scissor,
+                            BatchKind::Sdf,
+                            start_bg..sdf_verts.len() as u32,
+                        );
+
+                        // Clip all chart internals tightly inside chart rect
+                        let Some(plot_scissor) = project_scissor(c.rect, camera, viewport)
+                            .and_then(|r| scissor.intersect(r))
+                        else {
+                            continue;
+                        };
+
+                        let pad_x = (6.0 * camera.zoom as f32).clamp(2.0, sw * 0.12);
+                        let pad_top = (15.0 * camera.zoom as f32).clamp(4.0, sh * 0.32);
+                        let pad_bot = (6.0 * camera.zoom as f32).clamp(2.0, sh * 0.16);
+                        let plot_x0 = sx + pad_x;
+                        let plot_w = (sw - pad_x * 2.0).max(2.0);
+                        let plot_y0 = sy + pad_top;
+                        let plot_h = (sh - pad_top - pad_bot).max(2.0);
+                        let plot_y1 = plot_y0 + plot_h;
+
+                        // 2. Subtle horizontal gridlines
+                        if c.grid_lines > 0 && c.grid_color.a > 0 {
+                            let gc = c.grid_color.to_rgba_f32();
+                            let start_g = bezier_verts.len() as u32;
+                            for gi in 1..=c.grid_lines {
+                                let t = gi as f32 / (c.grid_lines + 1) as f32;
+                                let gy = plot_y0 + t * plot_h;
+                                push_capsule_segment_verts(
+                                    &mut bezier_verts,
+                                    [plot_x0, gy],
+                                    [plot_x0 + plot_w, gy],
+                                    0.5,
+                                    gc,
+                                    vp_w,
+                                    vp_h,
+                                );
+                            }
+                            if bezier_verts.len() as u32 > start_g {
                                 push_batch(
                                     &mut batches,
                                     plot_scissor,
                                     BatchKind::Bezier,
-                                    start_b..bezier_verts.len() as u32,
+                                    start_g..bezier_verts.len() as u32,
                                 );
                             }
                         }
 
-                        // 3c. Terminal reading dot at latest sample
-                        if let Some(&last) = pts.last() {
-                            let dot_r = ((series.stroke_width * 1.45) * camera.zoom)
-                                .clamp(2.2, 5.5) as f32;
-                            let start_d = sdf_verts.len() as u32;
-                            push_sdf_rect_verts(
-                                &mut sdf_verts,
-                                [last[0] - dot_r, last[1] - dot_r, dot_r * 2.0, dot_r * 2.0],
-                                dot_r,
-                                1.0,
-                                series.stroke_color.to_rgba_f32(),
-                                Color::from_hex(0x0F172A).to_rgba_f32(),
-                                vp_w,
-                                vp_h,
-                            );
-                            push_batch(
-                                &mut batches,
-                                plot_scissor,
-                                BatchKind::Sdf,
-                                start_d..sdf_verts.len() as u32,
-                            );
+                        // 3. Per-series smooth gradient area fills, AA polylines, and terminal dots
+                        for series in &c.series {
+                            let finite: Vec<f64> = series
+                                .values
+                                .iter()
+                                .copied()
+                                .filter(|v| v.is_finite())
+                                .collect();
+                            if finite.is_empty() {
+                                continue;
+                            }
+
+                            let (lo, hi) = match series.domain {
+                                Some([d_lo, d_hi])
+                                    if d_lo.is_finite() && d_hi.is_finite() && d_hi > d_lo =>
+                                {
+                                    (d_lo, d_hi)
+                                }
+                                _ => {
+                                    let mut min_v = f64::INFINITY;
+                                    let mut max_v = f64::NEG_INFINITY;
+                                    for &v in &finite {
+                                        min_v = min_v.min(v);
+                                        max_v = max_v.max(v);
+                                    }
+                                    let span = max_v - min_v;
+                                    if span.abs() < 1e-9 {
+                                        (min_v - 1.0, max_v + 1.0)
+                                    } else {
+                                        (min_v - span * 0.08, max_v + span * 0.08)
+                                    }
+                                }
+                            };
+                            let inv_span = 1.0 / (hi - lo);
+
+                            let n = finite.len();
+                            let mut pts: Vec<[f32; 2]> = Vec::with_capacity(n);
+                            for (i, &val) in finite.iter().enumerate() {
+                                let tx = if n == 1 {
+                                    0.5
+                                } else {
+                                    i as f32 / (n - 1) as f32
+                                };
+                                let norm = ((val - lo) * inv_span).clamp(0.0, 1.0) as f32;
+                                pts.push([plot_x0 + tx * plot_w, plot_y1 - norm * plot_h]);
+                            }
+
+                            // 3a. Smooth vertical-gradient area fill beneath polyline
+                            if series.fill_color.a > 0 && pts.len() >= 2 {
+                                let top_col = series.fill_color.to_rgba_f32();
+                                let bot_col = [top_col[0], top_col[1], top_col[2], 0.0];
+                                let start_a = area_verts.len() as u32;
+                                for seg in pts.windows(2) {
+                                    let a = seg[0];
+                                    let b = seg[1];
+                                    let a_ndc = screen_to_ndc(a[0], a[1], vp_w, vp_h);
+                                    let b_ndc = screen_to_ndc(b[0], b[1], vp_w, vp_h);
+                                    let ab_ndc = screen_to_ndc(a[0], plot_y1, vp_w, vp_h);
+                                    let bb_ndc = screen_to_ndc(b[0], plot_y1, vp_w, vp_h);
+                                    area_verts.extend_from_slice(&[
+                                        AreaVertex {
+                                            pos_ndc: a_ndc,
+                                            color: top_col,
+                                        },
+                                        AreaVertex {
+                                            pos_ndc: ab_ndc,
+                                            color: bot_col,
+                                        },
+                                        AreaVertex {
+                                            pos_ndc: bb_ndc,
+                                            color: bot_col,
+                                        },
+                                        AreaVertex {
+                                            pos_ndc: a_ndc,
+                                            color: top_col,
+                                        },
+                                        AreaVertex {
+                                            pos_ndc: bb_ndc,
+                                            color: bot_col,
+                                        },
+                                        AreaVertex {
+                                            pos_ndc: b_ndc,
+                                            color: top_col,
+                                        },
+                                    ]);
+                                }
+                                if area_verts.len() as u32 > start_a {
+                                    push_batch(
+                                        &mut batches,
+                                        plot_scissor,
+                                        BatchKind::Area,
+                                        start_a..area_verts.len() as u32,
+                                    );
+                                }
+                            }
+
+                            // 3b. Anti-aliased SDF capsule polyline
+                            if pts.len() >= 2 {
+                                let stroke_col = series.stroke_color.to_rgba_f32();
+                                let half_w =
+                                    ((series.stroke_width * camera.zoom) * 0.5).max(0.75) as f32;
+                                let start_b = bezier_verts.len() as u32;
+                                for seg in pts.windows(2) {
+                                    push_capsule_segment_verts(
+                                        &mut bezier_verts,
+                                        seg[0],
+                                        seg[1],
+                                        half_w,
+                                        stroke_col,
+                                        vp_w,
+                                        vp_h,
+                                    );
+                                }
+                                if bezier_verts.len() as u32 > start_b {
+                                    push_batch(
+                                        &mut batches,
+                                        plot_scissor,
+                                        BatchKind::Bezier,
+                                        start_b..bezier_verts.len() as u32,
+                                    );
+                                }
+                            }
+
+                            // 3c. Terminal reading dot at latest sample
+                            if let Some(&last) = pts.last() {
+                                let dot_r = ((series.stroke_width * 1.45) * camera.zoom)
+                                    .clamp(2.2, 5.5) as f32;
+                                let start_d = sdf_verts.len() as u32;
+                                push_sdf_rect_verts(
+                                    &mut sdf_verts,
+                                    [last[0] - dot_r, last[1] - dot_r, dot_r * 2.0, dot_r * 2.0],
+                                    dot_r,
+                                    1.0,
+                                    series.stroke_color.to_rgba_f32(),
+                                    Color::from_hex(0x0F172A).to_rgba_f32(),
+                                    vp_w,
+                                    vp_h,
+                                );
+                                push_batch(
+                                    &mut batches,
+                                    plot_scissor,
+                                    BatchKind::Sdf,
+                                    start_d..sdf_verts.len() as u32,
+                                );
+                            }
                         }
                     }
                 }
             }
+
+            if self.text.atlas_generation() == gen_before || attempt == 1 {
+                break;
+            }
         }
+
+        self.last_frame_stats = FrameStats {
+            total_commands,
+            culled_commands,
+            rendered_commands,
+            batch_count: batches.len(),
+            atlas_evictions: self.text.eviction_count(),
+            atlas_repacks: self.text.repack_count(),
+        };
 
         // Upload dirty glyph atlas before starting the single render pass.
         if self.text.is_dirty() {
@@ -1225,7 +1379,7 @@ fn push_sdf_rect_verts(
         pos_ndc: screen_to_ndc(px, py, vp_w, vp_h),
         local_px: [px - cx, py - cy],
         half_size_px: [half_w, half_h],
-        radius_border: [radius, border_w],
+        shape_params: [radius, border_w, 0.0, 0.0],
         fill_color: fill,
         border_color: border,
     };
@@ -1238,6 +1392,182 @@ fn push_sdf_rect_verts(
         make_v(x1, y1),
         make_v(x1, y0),
     ]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_sdf_shadow_verts(
+    out: &mut Vec<SdfVertex>,
+    rect_px: [f32; 4],
+    radius: f32,
+    blur_px: f32,
+    color: [f32; 4],
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let [sx, sy, sw, sh] = rect_px;
+    let half_w = sw * 0.5;
+    let half_h = sh * 0.5;
+    // 1.6 * blur_px covers > 3.2 sigma (alpha < 0.001) without hard quad clipping.
+    let pad = (blur_px * 1.6 + 2.0).max(2.0);
+    let cx = sx + half_w;
+    let cy = sy + half_h;
+    let x0 = sx - pad;
+    let y0 = sy - pad;
+    let x1 = sx + sw + pad;
+    let y1 = sy + sh + pad;
+
+    let make_v = |px: f32, py: f32| SdfVertex {
+        pos_ndc: screen_to_ndc(px, py, vp_w, vp_h),
+        local_px: [px - cx, py - cy],
+        half_size_px: [half_w, half_h],
+        shape_params: [radius, 0.0, blur_px, 0.0],
+        fill_color: color,
+        border_color: [0.0; 4],
+    };
+
+    out.extend_from_slice(&[
+        make_v(x0, y0),
+        make_v(x0, y1),
+        make_v(x1, y1),
+        make_v(x0, y0),
+        make_v(x1, y1),
+        make_v(x1, y0),
+    ]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_arrow_verts(
+    out: &mut Vec<BezierVertex>,
+    base: [f32; 2],
+    tip: [f32; 2],
+    half_base: f32,
+    color: [f32; 4],
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let dx = tip[0] - base[0];
+    let dy = tip[1] - base[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 1e-4 {
+        return;
+    }
+    let tx = dx / len;
+    let ty = dy / len;
+    let nx = -ty;
+    let ny = tx;
+    let pad_t = 2.0f32;
+    let pad_n = half_base + 2.0f32;
+
+    let p0 = [
+        base[0] - tx * pad_t - nx * pad_n,
+        base[1] - ty * pad_t - ny * pad_n,
+    ];
+    let p1 = [
+        base[0] - tx * pad_t + nx * pad_n,
+        base[1] - ty * pad_t + ny * pad_n,
+    ];
+    let p2 = [
+        tip[0] + tx * pad_t + nx * pad_n,
+        tip[1] + ty * pad_t + ny * pad_n,
+    ];
+    let p3 = [
+        tip[0] + tx * pad_t - nx * pad_n,
+        tip[1] + ty * pad_t - ny * pad_n,
+    ];
+
+    let make_v = |p: [f32; 2]| BezierVertex {
+        pos_ndc: screen_to_ndc(p[0], p[1], vp_w, vp_h),
+        p_px: p,
+        a_px: base,
+        b_px: tip,
+        half_width_px: -half_base,
+        color,
+    };
+    out.extend_from_slice(&[
+        make_v(p0),
+        make_v(p1),
+        make_v(p2),
+        make_v(p0),
+        make_v(p2),
+        make_v(p3),
+    ]);
+}
+
+fn bezier_end_tangent(
+    sp0: [f64; 2],
+    sp1: [f64; 2],
+    sp2: [f64; 2],
+    sp3: [f64; 2],
+    pts: &[[f64; 2]],
+) -> [f64; 2] {
+    for prev in [sp2, sp1, sp0] {
+        let dx = sp3[0] - prev[0];
+        let dy = sp3[1] - prev[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if len > 1e-6 {
+            return [dx / len, dy / len];
+        }
+    }
+    if pts.len() >= 2 {
+        let a = pts[pts.len() - 2];
+        let b = pts[pts.len() - 1];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if len > 1e-6 {
+            return [dx / len, dy / len];
+        }
+    }
+    [1.0, 0.0]
+}
+
+fn trim_polyline_end(pts: &mut Vec<[f64; 2]>, mut trim_px: f64) {
+    while pts.len() >= 2 && trim_px > 0.0 {
+        let last = pts[pts.len() - 1];
+        let prev = pts[pts.len() - 2];
+        let dx = last[0] - prev[0];
+        let dy = last[1] - prev[1];
+        let seg_len = (dx * dx + dy * dy).sqrt();
+        if seg_len <= trim_px {
+            pts.pop();
+            trim_px -= seg_len;
+        } else {
+            let keep = (seg_len - trim_px) / seg_len;
+            let end_idx = pts.len() - 1;
+            pts[end_idx] = [prev[0] + dx * keep, prev[1] + dy * keep];
+            break;
+        }
+    }
+}
+
+/// Conservative `f64` world-space AABB for a `TextCmd` so off-screen text can be culled
+/// before invoking `fontdue` shaping/rasterization with zero false culls.
+fn text_conservative_world_bounds(c: &crate::scene::TextCmd) -> WorldRect {
+    let mut explicit_lines = 1usize;
+    let mut longest_chars = 0usize;
+    let mut total_chars = 0usize;
+    for line in c.text.split('\n') {
+        let n = line.chars().count();
+        longest_chars = longest_chars.max(n);
+        total_chars += n;
+    }
+    explicit_lines = explicit_lines.max(c.text.split('\n').count());
+    let char_adv = c.font_size * 1.15;
+    let (w, est_lines) = match c.max_width {
+        Some(mw) if mw > 0.0 => {
+            let chars_per_line = (mw / (c.font_size * 0.45)).floor().max(1.0) as usize;
+            let wrapped = total_chars.div_ceil(chars_per_line).max(1) + explicit_lines;
+            (mw.max(c.font_size * 2.0), wrapped)
+        }
+        _ => ((longest_chars.max(1) as f64) * char_adv, explicit_lines),
+    };
+    let h = (est_lines as f64) * (c.font_size * 1.6) + c.font_size * 0.6;
+    WorldRect::new(
+        c.origin[0] - c.font_size * 0.3,
+        c.origin[1] - c.font_size * 0.3,
+        w + c.font_size * 0.6,
+        h,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -998,6 +998,14 @@ impl CanvasCard {
         };
         let border_w = if is_selected { 2.5 } else { 1.75 };
 
+        // Soft single-pass analytic elevation shadow behind the card
+        let (sh_offset, sh_blur, sh_spread, sh_color) = if is_selected {
+            ([0.0, 10.0], 22.0, 2.0, Color::rgba(0, 0, 0, 148))
+        } else {
+            ([0.0, 8.0], 18.0, 1.0, Color::rgba(0, 0, 0, 115))
+        };
+        scene.push_drop_shadow(self.rect, 12.0, sh_offset, sh_blur, sh_spread, sh_color);
+
         // Outer card shell
         scene.push_rounded_rect(
             self.rect,
@@ -1368,20 +1376,20 @@ impl SpatialWorkspace {
 
     /// Emit already-solved card layouts and edges into `scene` without re-running `drape-core`.
     pub fn emit_cached(&self, scene: &mut Scene) {
-        // Draw Bezier graph edges behind cards (with endpoint port dots)
+        // Draw directed Bezier graph edges behind cards (source port dot + analytic arrowhead)
         for edge in &self.edges {
             let (Some(src), Some(dst)) = (self.cards.get(edge.from), self.cards.get(edge.to))
             else {
                 continue;
             };
             let p0 = [src.rect.x + src.rect.w, src.rect.y + src.rect.h * 0.5];
-            let p3 = [dst.rect.x, dst.rect.y + dst.rect.h * 0.5];
+            let p3 = [dst.rect.x - 1.5, dst.rect.y + dst.rect.h * 0.5];
             let dx = (p3[0] - p0[0]).abs().max(90.0) * 0.45;
             let p1 = [p0[0] + dx, p0[1]];
             let p2 = [p3[0] - dx, p3[1]];
-            scene.push_cubic_bezier(p0, p1, p2, p3, edge.thickness, edge.color);
+            let arrow_size = (edge.thickness * 4.0).clamp(10.0, 16.0);
+            scene.push_directed_cubic_bezier(p0, p1, p2, p3, edge.thickness, edge.color, arrow_size);
             scene.push_circle(p0, 4.5, edge.color, 1.5, Color::from_hex(0x0F172A));
-            scene.push_circle(p3, 4.5, edge.color, 1.5, Color::from_hex(0x0F172A));
         }
 
         // Draw cards in z-order

@@ -75,6 +75,17 @@ pub struct RoundedRectCmd {
     pub border_color: Color,
 }
 
+/// Analytic single-pass rounded-box drop shadow (`SPEC-011`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DropShadowCmd {
+    pub rect: WorldRect,
+    pub corner_radius: f64,
+    pub offset: [f64; 2],
+    pub blur_radius: f64,
+    pub spread: f64,
+    pub color: Color,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CubicBezierCmd {
     pub p0: [f64; 2],
@@ -83,6 +94,8 @@ pub struct CubicBezierCmd {
     pub p3: [f64; 2],
     pub thickness: f64,
     pub color: Color,
+    /// Optional directed arrowhead length in world units at `p3` (`0.0` = no arrowhead).
+    pub arrow_end: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +158,7 @@ pub struct SparklineChartCmd {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DrawCmd {
     RoundedRect(RoundedRectCmd),
+    DropShadow(DropShadowCmd),
     CubicBezier(CubicBezierCmd),
     Text(TextCmd),
     ShaderRect(ShaderRectCmd),
@@ -226,6 +240,25 @@ impl Scene {
         );
     }
 
+    pub fn push_drop_shadow(
+        &mut self,
+        rect: WorldRect,
+        corner_radius: f64,
+        offset: [f64; 2],
+        blur_radius: f64,
+        spread: f64,
+        color: Color,
+    ) {
+        self.commands.push(DrawCmd::DropShadow(DropShadowCmd {
+            rect,
+            corner_radius: corner_radius.max(0.0),
+            offset,
+            blur_radius: blur_radius.max(0.0),
+            spread,
+            color,
+        }));
+    }
+
     pub fn push_cubic_bezier(
         &mut self,
         p0: [f64; 2],
@@ -242,6 +275,30 @@ impl Scene {
             p3,
             thickness: thickness.max(0.0),
             color,
+            arrow_end: 0.0,
+        }));
+    }
+
+    /// Push a directed cubic Bezier edge with an analytic anti-aliased arrowhead at `p3`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_directed_cubic_bezier(
+        &mut self,
+        p0: [f64; 2],
+        p1: [f64; 2],
+        p2: [f64; 2],
+        p3: [f64; 2],
+        thickness: f64,
+        color: Color,
+        arrow_size: f64,
+    ) {
+        self.commands.push(DrawCmd::CubicBezier(CubicBezierCmd {
+            p0,
+            p1,
+            p2,
+            p3,
+            thickness: thickness.max(0.0),
+            color,
+            arrow_end: arrow_size.max(0.0),
         }));
     }
 

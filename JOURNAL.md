@@ -258,3 +258,25 @@
 - **Learned:** Testing minimap placement across all HiDPI scales (`1.0, 1.5, 2.0, 2.5`) with open drawers immediately caught a real layout collision at `ui_scale = 2.0` on `1280x720`, where `gesso-taut`'s right drawer widens to `1120 px` and leaves less than `124 px` on the left. Returning `Option<MinimapPlacement>` from `CanvasHook` solved both tight clamping (`max_width_px`) and full-width HiDPI drawer yielding cleanly.
 - **Mistakes & mechanism:** First-pass `TautCanvasHook` unconditionally anchored the minimap bottom-left when a drawer was open without checking remaining horizontal room against `drawer[0]`, and `MinimapLayout` used `12*s` margin instead of `10*s` (leaving a 2 px right-edge step vs. `REVIEW`). Mechanism: `spec010_taut_minimap_non_overlap_across_ui_scales` now enforces zero overlap across `ui_scale in [1.0..=2.5]` for both default and open-drawer states, and visual PNG inspection verified exact edge alignment.
 - **Next:** Ready to commit `WRK-012` (or test `gesso_taut --demo --layout /tmp/taut-layout.json` interactively on Wayland), then pull `WRK-013` (engine scale & polish: frustum culling, glyph-atlas eviction, SDF shadows/arrowheads, and 100-card benchmark) into `## Now` with `SPEC-011`.
+
+## 2026-12-04 — Engine Scale & Visual Polish (`WRK-013`)
+
+### Decisions
+
+- **DEC-016 — Unify analytic Gaussian drop shadows inside `crates/gesso-core/src/shaders/sdf_shape.wgsl` and analytic isosceles arrowheads inside `crates/gesso-core/src/shaders/bezier_edge.wgsl`, paired with `f64` frustum culling and frame-safe 1-retry glyph-atlas eviction**
+  - **Why:** Extending `SdfVertex` with `shape_params: [radius, border_w, blur_px, 0.0]` and evaluating a fast Winitzki `erf` Gaussian falloff inside `crates/gesso-core/src/shaders/sdf_shape.wgsl` lets card drop shadows batch directly into `BatchKind::Sdf` with zero extra render passes or pipeline switches. Extending `crates/gesso-core/src/shaders/bezier_edge.wgsl` with an exact Inigo Quilez isosceles-triangle SDF (when `half_width_px < 0.0`) and trimming the curve polyline inside the arrowhead base lets directed edges and their arrowheads share `BatchKind::Bezier` with sharp, anti-aliased tips and zero stroke protrusion. Tracking `last_used_frame` + `atlas_generation` in `TextEngine` and re-encoding once inside `GessoPipeline::encode_scene` whenever a mid-frame repack occurs eliminates UV corruption during rapid zoom sweeps while keeping the atlas fixed at 1 MB (`1024x1024`).
+  - **Rejected:** Multi-pass offscreen Gaussian blur render targets for card shadows (breaks single-pass simplicity and burns memory bandwidth on 100-card canvases), un-antialiased raw triangle fans for arrowheads (jagged edges at angled Bezier arrivals), or blindly clearing `atlas_pixels` mid-frame without re-encoding already-emitted glyph quads (corrupts earlier text in the same frame).
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release`: **46/46 Rust tests passed, 0 warnings** (`14` `gesso-core`, `2` `gesso-ffi`, `14` `gesso-layout`, `14` `gesso-taut`, `2` `gesso-window`).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **8/8 Python tests passed**.
+- `python3 tools/gate.py`: **8/8 gates passed**.
+- 100-card `1280x720` headless benchmark on `Intel(R) Graphics (LNL)` (including synchronous GPU->CPU RGBA readback): **Macro overview `~7.1 ms/frame`** (`drape` 100-card solve `~3.1 ms`), **Micro zoomed `~4.4 ms/frame`** (**`95.1%` commands culled** in `f64` world space)—well within the `16.6 ms` 60 FPS frame budget.
+- Visually inspected rendered `shadows_and_arrows`, `hundred_cards_overview`, and `hundred_cards_micro` PNGs.
+
+### Kaizen
+
+- **Learned:** Evaluating drop shadows and Bezier arrowheads analytically inside the existing `crates/gesso-core/src/shaders/sdf_shape.wgsl` and `crates/gesso-core/src/shaders/bezier_edge.wgsl` shaders preserves Gesso's single-pass batch merging so 100 cards + 100 shadows + 115 directed edges + 100 sparklines + 100 live WGSL shaders still render in `~7.1 ms` even with synchronous offscreen readback.
+- **Mistakes & mechanism:** First-pass 100-card test fixture used `260 px` card height with both sparklines and 2 metric cards, leaving tight bottom padding on `CPU`/`MEM` values in `hundred_cards_micro` (spotted immediately during visual PNG inspection), and `custom_slot_count` triggered a harmless `unused_assignments` warning. Mechanism: raised 100-card fixture height to `320 px` (`390 px` row pitch), moved `custom_slot_count` inside the retry loop for 0 warnings, and re-verified the rendered PNGs.
+- **Next:** Ready to commit `WRK-013`, then pull `WRK-014` (real live-code surface: syntax highlighting, movable caret/click placement, vertical scroll, and clipboard inside `Micro` cards) into `## Now` with `SPEC-012`.

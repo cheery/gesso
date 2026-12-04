@@ -174,6 +174,10 @@ impl HeadlessRenderer {
         self.pipeline.text_engine()
     }
 
+    pub fn last_frame_stats(&self) -> crate::pipeline::FrameStats {
+        self.pipeline.last_frame_stats()
+    }
+
     pub fn measure_text(
         &self,
         text: &str,

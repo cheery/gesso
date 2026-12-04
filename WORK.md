@@ -4,14 +4,9 @@
 
 ## Now
 
-*(Empty — ready to pull `WRK-013` into `## Now` next.)*
+*(Empty — ready to pull `WRK-014` into `## Now` next.)*
 
 ## Next
-
-### WRK-013 — Engine scale & polish: frustum culling, glyph-atlas eviction, SDF shadows/arrowheads, and 100-card benchmark
-- **Because:** `docs/charter.md` flags glyph-atlas exhaustion during rapid zoom sweeps and unculled scene traversal as blind spots; adding frustum culling, safe shelf-atlas eviction, analytic card drop shadows, and directed Bezier arrowheads hardens Gesso for 100+ card canvases at 60 FPS.
-- **Postcondition:** `GessoPipeline` culls off-screen commands in `f64` world space, `TextEngine` evicts/repacks cleanly when the glyph atlas fills across rapid font-size sweeps, SDF shadows + directed Bezier arrowheads render in the single pass, and a headless 100-card stress test stays within the `16.6 ms` frame budget.
-- **Spec:** Planned SPEC-011 (written before implementation)
 
 ### WRK-014 — Real live-code surface: syntax highlighting, cursor navigation, scrolling, and clipboard inside Micro cards
 - **Because:** `WRK-009` proved live WGSL shader editing inside `Micro` cards, but monochrome end-of-buffer typing limits real authoring and log inspection; adding token-level syntax highlighting, cursor navigation/click placement, vertical scroll, and clipboard copy/paste makes live code a first-class canvas citizen.
@@ -29,6 +24,12 @@
 - **Spec:** Planned SPEC-014 (written before implementation)
 
 ## Done
+
+### WRK-013 — Engine scale & polish: frustum culling, glyph-atlas eviction, SDF shadows/arrowheads, and 100-card benchmark
+- **Because:** `docs/charter.md` flags glyph-atlas exhaustion during rapid zoom sweeps and unculled scene traversal as blind spots; adding frustum culling, safe shelf-atlas eviction, analytic card drop shadows, and directed Bezier arrowheads hardens Gesso for 100+ card canvases at 60 FPS.
+- **Postcondition:** `GessoPipeline` culls off-screen commands in `f64` world space, `TextEngine` evicts/repacks cleanly when the glyph atlas fills across rapid font-size sweeps, SDF shadows + directed Bezier arrowheads render in the single pass, and a headless 100-card stress test stays within the `16.6 ms` frame budget.
+- **Spec:** `specs/011-engine-scale-and-visual-polish.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release` (46/46 Rust tests passed, 0 warnings, covering all 4 SPEC-011 worked examples on Intel Arc Vulkan + Mesa `llvmpipe`), `python3 -m unittest discover -s python/tests -v` (8/8 Python tests passed), `python3 tools/gate.py` (8/8 passed), and visual inspection of rendered `shadows_and_arrows`, `hundred_cards_overview`, and `hundred_cards_micro` PNGs. Added `f64` world-space frustum culling + `FrameStats` in `crates/gesso-core/src/pipeline.rs`, frame-safe LRU shelf glyph-atlas eviction + mid-frame repack retry in `crates/gesso-core/src/text.rs`, analytic Gaussian rounded-box drop shadows (`DrawCmd::DropShadow`) in `crates/gesso-core/src/shaders/sdf_shape.wgsl`, analytic isosceles Bezier arrowheads (`Scene::push_directed_cubic_bezier`) in `crates/gesso-core/src/shaders/bezier_edge.wgsl`, and card shadows + directed edges in `crates/gesso-layout/src/card.rs`. On Intel Arc Vulkan (`1280x720`, including full synchronous RGBA readback), 100-card Macro overview averaged `~7.1 ms` (`drape` solve `~3.1 ms`) and Micro zoomed averaged `~4.4 ms` with `95.1%` commands culled.
 
 ### WRK-012 — Spatial navigation, interactive minimap, card search palette, and JSON workspace persistence
 - **Because:** Navigating multi-card infinite canvases in `gesso_taut` and `gesso_demo` currently lacks smooth camera transitions (`fit-all`, double-click/jump-to-card), spatial orientation at deep zoom (minimap), quick card search, and persistence of dragged/resized card geometry across restarts.

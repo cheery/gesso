@@ -71,6 +71,15 @@ impl WorldRect {
         let p = pad.max(0.0);
         Self::new(self.x - p, self.y - p, self.w + p * 2.0, self.h + p * 2.0)
     }
+
+    /// Test whether `self` overlaps or touches `other` in `f64` world space.
+    #[inline]
+    pub fn intersects(self, other: Self) -> bool {
+        self.x <= other.right()
+            && self.right() >= other.x
+            && self.y <= other.bottom()
+            && self.bottom() >= other.y
+    }
 }
 
 /// 2D infinite-canvas camera using `f64` world coordinates.

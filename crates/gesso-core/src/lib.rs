@@ -7,17 +7,23 @@ pub mod pipeline;
 pub mod scene;
 pub mod svg;
 pub mod text;
+pub mod vector;
 
 pub use bezier::{eval_cubic, flatten_cubic_bezier};
 pub use camera::{Camera2D, CameraTween, Viewport, WorldRect};
 pub use headless::{AdapterPreference, AdapterSummary, HeadlessRenderer, RenderedFrame};
 pub use pipeline::{FrameStats, GessoPipeline};
 pub use scene::{
-    Color, CubicBezierCmd, DrawCmd, DropShadowCmd, FontFamily, RoundedRectCmd, Scene, ShaderId,
-    ShaderRectCmd, SparklineChartCmd, SparklineSeries, TextCmd,
+    Color, CubicBezierCmd, DrawCmd, DropShadowCmd, FontFamily, ImageFilter, ImageId, ImageRectCmd,
+    LinearGradientRectCmd, RoundedRectCmd, Scene, ShaderId, ShaderRectCmd, SparklineChartCmd,
+    SparklineSeries, TextCmd, VectorPathCmd,
 };
 pub use svg::{export_scene_svg, write_scene_svg};
 pub use text::TextEngine;
+pub use vector::{
+    dash_polyline_segments, polygon_signed_area_2, tessellate_arc, tessellate_ring_sector,
+    triangle_area, triangulate_polygon,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1021,5 +1027,241 @@ fn gesso_fragment(_uv: vec2<f32>, _local_px: vec2<f32>, _u: GessoUniforms) -> ve
             !svg1.contains("OFFSCREEN_MARKER"),
             "off-screen text must be frustum-culled out of SVG"
         );
+    }
+
+    /// SPEC-015 Example 1: GPU RGBA image quads (`Nearest` vs `Linear`, sub-UV, rounded SDF mask,
+    /// in-place `update_image`, and validation errors) on both Auto & SoftwareFallback.
+    #[test]
+    fn spec015_example_1_gpu_image_quads_and_live_update() {
+        let vp = Viewport::new(240, 240);
+        let cam = Camera2D::new([0.0, 0.0], 1.0);
+        let bg = Color::from_hex(0x0F172A);
+
+        // 2x2 checkerboard: [Red, Green; Blue, White]
+        let checker: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255, // row 0: TL red, TR green
+            0, 0, 255, 255, 255, 255, 255, 255, // row 1: BL blue, BR white
+        ];
+        let cyan: [u8; 16] = [
+            0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255,
+        ];
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+
+            // Validation guards must fail cleanly without panicking
+            assert!(renderer.register_image(0, 2, &[], ImageFilter::Nearest).is_err());
+            assert!(renderer.register_image(2, 2, &[0u8; 12], ImageFilter::Nearest).is_err());
+            assert!(
+                renderer
+                    .update_image(ImageId(99), 2, 2, &checker, ImageFilter::Nearest)
+                    .is_err()
+            );
+
+            let img_id = renderer
+                .register_image(2, 2, &checker, ImageFilter::Nearest)
+                .expect("valid 2x2 RGBA upload");
+
+            // World rect [-80..80, -80..80] maps to screen [40..200, 40..200]
+            let mut scene = Scene::new(bg);
+            scene.push_image_rect(
+                WorldRect::new(-80.0, -80.0, 160.0, 160.0),
+                24.0,
+                img_id,
+                [0.0, 0.0, 1.0, 1.0],
+                Color::rgb(255, 255, 255),
+                0.0,
+                Color::TRANSPARENT,
+            );
+            let frame1 = renderer.render(&scene, &cam, vp).unwrap();
+            assert_pixel_near(frame1.pixel(80, 80), [255, 0, 0, 255], 3, "TL red");
+            assert_pixel_near(frame1.pixel(160, 80), [0, 255, 0, 255], 3, "TR green");
+            assert_pixel_near(frame1.pixel(80, 160), [0, 0, 255, 255], 3, "BL blue");
+            assert_pixel_near(frame1.pixel(160, 160), [255, 255, 255, 255], 3, "BR white");
+            // Outer rounded corner must be cleanly masked back to scene background
+            assert_pixel_near(
+                frame1.pixel(42, 42),
+                [bg.r, bg.g, bg.b, 255],
+                3,
+                "rounded corner clip",
+            );
+
+            // Sub-UV crop selecting only bottom-left Blue texel [0.0..0.5, 0.5..1.0]
+            let mut sub_scene = Scene::new(bg);
+            sub_scene.push_image_rect(
+                WorldRect::new(-80.0, -80.0, 160.0, 160.0),
+                0.0,
+                img_id,
+                [0.0, 0.5, 0.5, 1.0],
+                Color::rgb(255, 255, 255),
+                0.0,
+                Color::TRANSPARENT,
+            );
+            let sub_frame = renderer.render(&sub_scene, &cam, vp).unwrap();
+            assert_pixel_near(sub_frame.pixel(120, 120), [0, 0, 255, 255], 3, "sub-UV blue");
+
+            // In-place update_image to solid Cyan
+            renderer
+                .update_image(img_id, 2, 2, &cyan, ImageFilter::Nearest)
+                .expect("in-place update_image");
+            let frame2 = renderer.render(&scene, &cam, vp).unwrap();
+            for (x, y) in [(80, 80), (160, 80), (80, 160), (160, 160)] {
+                assert_pixel_near(frame2.pixel(x, y), [0, 255, 255, 255], 3, "updated cyan");
+            }
+
+            // Unknown ImageId in Scene must fail cleanly
+            let mut bad_scene = Scene::new(bg);
+            bad_scene.push_image(WorldRect::new(-10.0, -10.0, 20.0, 20.0), 0.0, ImageId(42));
+            assert!(renderer.render(&bad_scene, &cam, vp).is_err());
+        }
+    }
+
+    /// SPEC-015 Example 2: Concave ear-clipping triangulation, `f64` arc-length dashing, and ring sectors.
+    #[test]
+    fn spec015_example_2_concave_polygon_dashing_and_ring_sector() {
+        // 1. Unit triangulation on concave L-shape (area = 100*100 - 50*50 = 7500)
+        let l_shape = vec![
+            [-50.0, -50.0],
+            [0.0, -50.0],
+            [0.0, 0.0],
+            [50.0, 0.0],
+            [50.0, 50.0],
+            [-50.0, 50.0],
+        ];
+        let tris = triangulate_polygon(&l_shape);
+        assert_eq!(tris.len(), 4, "6-vertex simple polygon must yield 4 triangles");
+        let total_area: f64 = tris
+            .iter()
+            .map(|&[a, b, c]| triangle_area(l_shape[a], l_shape[b], l_shape[c]))
+            .sum();
+        assert!(
+            (total_area - 7500.0).abs() < 1e-6,
+            "expected area 7500.0, got {total_area}"
+        );
+
+        // 2. Unit arc-length dashing: (0,0)->(100,0) with [20, 20] -> [0..20], [40..60], [80..100]
+        let segs = dash_polyline_segments(&[[0.0, 0.0], [100.0, 0.0]], false, &[20.0, 20.0]);
+        assert_eq!(segs.len(), 3);
+        assert!((segs[0].0[0] - 0.0).abs() < 1e-9 && (segs[0].1[0] - 20.0).abs() < 1e-9);
+        assert!((segs[1].0[0] - 40.0).abs() < 1e-9 && (segs[1].1[0] - 60.0).abs() < 1e-9);
+        assert!((segs[2].0[0] - 80.0).abs() < 1e-9 && (segs[2].1[0] - 100.0).abs() < 1e-9);
+
+        // 3. Headless render verifying concave cutout, dashed gaps, and ring sector hole
+        let vp = Viewport::new(400, 300);
+        let cam = Camera2D::new([0.0, 0.0], 1.0);
+        let bg = Color::from_hex(0x0B1020);
+        let mut scene = Scene::new(bg);
+
+        // Concave L-shape shifted left to x in [-170..-70], y in [-50..50]
+        let l_world: Vec<[f64; 2]> = l_shape.iter().map(|p| [p[0] - 120.0, p[1]]).collect();
+        scene.push_polygon(l_world, Color::from_hex(0x22C55E), 0.0, Color::TRANSPARENT, Vec::new());
+
+        // Dashed horizontal line across y = 100, x in [-50..50] (screen x in [150..250], y = 250)
+        scene.push_polyline(
+            vec![[-50.0, 100.0], [50.0, 100.0]],
+            6.0,
+            Color::from_hex(0xF59E0B),
+            vec![20.0, 20.0],
+        );
+
+        // 90-degree ring sector centered at (90, -20) (screen (290, 130)), inner=40, outer=80, angle [0..PI/2]
+        scene.push_ring_sector(
+            [90.0, -20.0],
+            40.0,
+            80.0,
+            0.0,
+            std::f64::consts::FRAC_PI_2,
+            Color::from_hex(0x38BDF8),
+            0.0,
+            Color::TRANSPARENT,
+        );
+
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::SoftwareFallback).unwrap();
+        let frame = renderer.render(&scene, &cam, vp).unwrap();
+
+        // Concave L-shape: solid lower-left arm vs empty upper-right concave cutout
+        assert_pixel_near(frame.pixel(55, 175), [0x22, 0xC5, 0x5E, 255], 4, "L-shape solid arm");
+        assert_pixel_near(frame.pixel(105, 125), [bg.r, bg.g, bg.b, 255], 4, "L-shape concave cutout");
+
+        // Dashed polyline: dashes at screen x=160, 200, 240; gaps at screen x=180, 220
+        for x in [160u32, 200, 240] {
+            assert_pixel_near(frame.pixel(x, 250), [0xF5, 0x9E, 0x0B, 255], 5, "dash hit");
+        }
+        for x in [180u32, 220] {
+            assert_pixel_near(frame.pixel(x, 250), [bg.r, bg.g, bg.b, 255], 4, "dash gap");
+        }
+
+        // Ring sector: center (290, 130) empty; midpoint at angle 45 deg, r=60 -> (290+42, 130+42) = (332, 172) filled
+        assert_pixel_near(frame.pixel(290, 130), [bg.r, bg.g, bg.b, 255], 4, "ring hole empty");
+        assert_pixel_near(frame.pixel(332, 172), [0x38, 0xBD, 0xF8, 255], 4, "ring sector midpoint");
+    }
+
+    /// SPEC-015 Example 3: Arbitrary-angle `LinearGradientRect` rendering & deterministic SVG 1.1 export.
+    #[test]
+    fn spec015_example_3_linear_gradient_rect_and_svg_parity() {
+        let vp = Viewport::new(320, 200);
+        let cam = Camera2D::new([0.0, 0.0], 1.0);
+        let bg = Color::from_hex(0x0B1020);
+
+        let mut scene = Scene::new(bg);
+        scene.push_linear_gradient_rect(
+            WorldRect::new(-100.0, -40.0, 200.0, 80.0),
+            12.0,
+            Color::rgb(255, 0, 0),
+            Color::rgb(0, 0, 255),
+            0.0,
+            0.0,
+            Color::TRANSPARENT,
+        );
+
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::SoftwareFallback).unwrap();
+        let frame = renderer.render(&scene, &cam, vp).unwrap();
+        // Rect maps to screen x in [60..260], y in [60..140]
+        let left = frame.pixel(70, 100);
+        let mid = frame.pixel(160, 100);
+        let right = frame.pixel(250, 100);
+        assert!(left[0] > 220 && left[2] < 35, "left gradient pixel={left:?}");
+        assert!(
+            mid[0].abs_diff(128) <= 8 && mid[2].abs_diff(128) <= 8,
+            "mid gradient pixel={mid:?}"
+        );
+        assert!(right[0] < 35 && right[2] > 220, "right gradient pixel={right:?}");
+
+        // Composite SVG export check including ImageRect, LinearGradientRect, VectorPath, dashed polyline, off-screen cull
+        scene.push_image(WorldRect::new(-100.0, 50.0, 60.0, 30.0), 6.0, ImageId(0));
+        scene.push_polygon(
+            vec![[10.0, 50.0], [50.0, 50.0], [30.0, 80.0]],
+            Color::from_hex(0x22C55E),
+            1.5,
+            Color::from_hex(0xF8FAFC),
+            Vec::new(),
+        );
+        scene.push_polyline(
+            vec![[-90.0, -60.0], [90.0, -60.0]],
+            2.0,
+            Color::from_hex(0xF59E0B),
+            vec![8.0, 4.0],
+        );
+        // Off-screen polygon at x=5000 must be culled
+        scene.push_polygon(
+            vec![[5000.0, 0.0], [5100.0, 0.0], [5050.0, 80.0]],
+            Color::from_hex(0xEF4444),
+            0.0,
+            Color::TRANSPARENT,
+            Vec::new(),
+        );
+
+        let svg1 = export_scene_svg(&scene, &cam, vp);
+        let svg2 = export_scene_svg(&scene, &cam, vp);
+        assert_eq!(svg1, svg2);
+        assert!(svg1.contains("<linearGradient id=\"lgrad1\""));
+        assert!(svg1.contains("data-gesso-image-id=\"0\""));
+        assert!(svg1.contains("<polygon points=\""));
+        assert!(svg1.contains("<polyline points=\""));
+        assert!(svg1.contains("stroke-dasharray=\"8.00,4.00\""));
+        assert!(!svg1.contains("#ef4444"), "off-screen polygon must be culled from SVG");
     }
 }

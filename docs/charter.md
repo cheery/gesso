@@ -36,6 +36,33 @@ Rather than building throwaway toy demos, Gesso's primary end-to-end demo applic
 | **Phase 3 — Python API** | Expose Gesso scenes, headless rendering, and `drape`-backed cards to Python with automated parity tests. | Python script builds and renders a multi-card canvas headlessly to PNG/bytes matching Rust output. |
 | **Phase 4 — Taut Spatial UI Demo** | Build the live + offline-replay Taut Canvas UI (`GRAPH`, `STATUS`, `INSPECT`, `LOGS`, `WATCH`, `REVIEWS`, `ANDON`). | Headless golden snapshots pass for Macro/Meso/Micro zoom + Andon state, and live `taut daemon` control works interactively. |
 
+*(Phases 0–4 and follow-on hardening milestones `WRK-001`–`WRK-016` are complete and verified in `WORK.md`.)*
+
+## Scope Boundaries
+
+Gesso's identity is a **GPU-native infinite-canvas spatial UI and visual-computing toolkit** (Rust core + Python API, with `drape-core` owning inner card layout). To keep the architecture sharp as the project grows past v0.1, scope is bounded explicitly:
+
+### In Scope (Core & Post-v0.1 Directions)
+
+1. **Richer 2D GPU visual primitives (`crates/gesso-core`)**:
+   - Image and RGBA/GPU texture quads (NumPy/image arrays, heatmaps, plots, live framebuffers) composited in the same single render pass.
+   - General 2D vector paths and fills (polylines/polygons, arcs/rings, dashed strokes, linear/radial gradients) alongside SDF shapes, Bezier curves, sparklines, and custom WGSL shader cards.
+2. **Bidirectional interactive Python notebooks (`crates/gesso-ffi`, `crates/gesso-window`, `python/`)**:
+   - Evolving `gesso_watch` / `gesso.show` from save-triggered reload into lightweight bidirectional canvas events (clicks, drags, sliders, text inputs routed back to a running Python process) so Python users can build GPU-native spatial notebooks and dashboards.
+3. **Canvas-scale spatial editing & live-code ergonomics (`crates/gesso-layout`, `crates/gesso-window`)**:
+   - Multi-select (marquee drag / `Shift+Click`), spatial grouping/frames with semantic zoom over clusters, alignment/snap guides, and interactive port-to-port Bezier wire authoring.
+   - Crisp live-code surface polish inside `Micro` cards: text selection (`Shift+Arrows` and drag-select), undo/redo history, and bold/italic/symbol font fallback.
+4. **Scale, packaging & real-world validation**:
+   - Spatial indexing (BVH/uniform grid) and GPU instancing to sustain 60 FPS across 1,000–10,000 cards.
+   - Clean Python packaging, root project documentation with rendered examples, and live soak testing of `gesso-taut` against evolving `taut` daemons.
+
+### Out of Scope (Explicit Non-Goals)
+
+- **HTML, DOM, or CSS layout engines**: Gesso exists specifically to avoid DOM/CSS trade-offs on an infinite GPU canvas; inner layout belongs to `drape-core`, not a re-implemented flexbox/CSS engine.
+- **A full IDE or LSP client**: Live-code cards should feel fast, accurate, and pleasant for shaders, scripts, and logs, without turning Gesso into an editor/LSP host.
+- **A 3D game engine or CAD kernel**: The spatial world remains a 2D `f64` infinite canvas (custom WGSL shader cards can still render 3D raymarching inside their own rect).
+- **Domain/supervisor logic inside core crates**: `crates/gesso-core`, `crates/gesso-layout`, and `crates/gesso-window` stay domain-agnostic; `crates/gesso-taut` (and any future spatial apps) remain thin consumers over their own protocols.
+
 ## Quality Metrics & Honest Blind Spots
 
 | Metric | Target | What This Metric Cannot See (Blind Spots) |

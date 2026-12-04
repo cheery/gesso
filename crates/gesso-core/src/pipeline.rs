@@ -12,8 +12,9 @@ use wgpu::util::DeviceExt;
 
 use crate::bezier::flatten_cubic_bezier;
 use crate::camera::{Camera2D, Viewport, WorldRect};
-use crate::scene::{Color, DrawCmd, FontFamily, Scene, ShaderId};
+use crate::scene::{Color, DrawCmd, FontFamily, ImageFilter, ImageId, Scene, ShaderId};
 use crate::text::{ATLAS_SIZE, TextEngine};
+use crate::vector::{dash_polyline_segments, triangulate_polygon};
 
 const CUSTOM_SHADER_TEMPLATE: &str = include_str!("shaders/custom_shader_template.wgsl");
 const BEZIER_FLATNESS_TOLERANCE_PX: f64 = 0.25;
@@ -226,6 +227,120 @@ impl AreaVertex {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GradientVertex {
+    pos_ndc: [f32; 2],
+    local_px: [f32; 2],
+    half_size_px: [f32; 2],
+    /// `[corner_radius_px, border_width_px, cos_angle, sin_angle]`
+    shape_params: [f32; 4],
+    start_color: [f32; 4],
+    end_color: [f32; 4],
+    border_color: [f32; 4],
+}
+
+impl GradientVertex {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<GradientVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 8,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 16,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 40,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 56,
+                shader_location: 5,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 72,
+                shader_location: 6,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ],
+    };
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct ImageVertex {
+    pos_ndc: [f32; 2],
+    uv: [f32; 2],
+    local_px: [f32; 2],
+    half_size_px: [f32; 2],
+    /// `[corner_radius_px, border_width_px, 0.0, 0.0]`
+    shape_params: [f32; 4],
+    tint: [f32; 4],
+    border_color: [f32; 4],
+}
+
+impl ImageVertex {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<ImageVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 8,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 16,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 48,
+                shader_location: 5,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 64,
+                shader_location: 6,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ],
+    };
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GessoUniforms {
     viewport_size: [f32; 2],
     time: f32,
@@ -241,10 +356,20 @@ struct GessoUniforms {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatchKind {
     Sdf,
+    Gradient,
+    Image { image_id: ImageId },
     Area,
     Bezier,
     Glyph,
     CustomShader { shader_id: ShaderId, slot: u32 },
+}
+
+struct RegisteredImage {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    filter: ImageFilter,
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +383,12 @@ struct DrawBatch {
 pub struct GessoPipeline {
     target_format: wgpu::TextureFormat,
     sdf_pipeline: wgpu::RenderPipeline,
+    gradient_pipeline: wgpu::RenderPipeline,
+    image_pipeline: wgpu::RenderPipeline,
+    image_bgl: wgpu::BindGroupLayout,
+    image_sampler_linear: wgpu::Sampler,
+    image_sampler_nearest: wgpu::Sampler,
+    images: Vec<RegisteredImage>,
     area_pipeline: wgpu::RenderPipeline,
     bezier_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
@@ -311,7 +442,103 @@ impl GessoPipeline {
             cache: None,
         });
 
-        // 1b. Smooth vertical-gradient area-fill pipeline (for sparklines & time-series charts)
+        // 1b. Arbitrary-angle linear gradient SDF rounded-rect pipeline
+        let gradient_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gesso-gradient-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/gradient_rect.wgsl").into()),
+        });
+        let gradient_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gesso-gradient-pipeline"),
+            layout: Some(&empty_layout),
+            vertex: wgpu::VertexState {
+                module: &gradient_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[GradientVertex::LAYOUT],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &gradient_shader,
+                entry_point: Some("fs_main"),
+                targets: &blend_target,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // 1c. GPU RGBA image / texture quad pipeline with SDF rounded corners
+        let image_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gesso-image-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let image_sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("gesso-image-sampler-linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let image_sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("gesso-image-sampler-nearest"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gesso-image-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/image_quad.wgsl").into()),
+        });
+        let image_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gesso-image-layout"),
+            bind_group_layouts: &[&image_bgl],
+            push_constant_ranges: &[],
+        });
+        let image_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gesso-image-pipeline"),
+            layout: Some(&image_layout),
+            vertex: wgpu::VertexState {
+                module: &image_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[ImageVertex::LAYOUT],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &image_shader,
+                entry_point: Some("fs_main"),
+                targets: &blend_target,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // 1d. Smooth vertical-gradient area-fill & polygon-fill pipeline
         let area_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gesso-area-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/area_fill.wgsl").into()),
@@ -485,6 +712,12 @@ impl GessoPipeline {
         Self {
             target_format,
             sdf_pipeline,
+            gradient_pipeline,
+            image_pipeline,
+            image_bgl,
+            image_sampler_linear,
+            image_sampler_nearest,
+            images: Vec::new(),
             area_pipeline,
             bezier_pipeline,
             glyph_pipeline,
@@ -611,6 +844,166 @@ impl GessoPipeline {
         Ok(())
     }
 
+    fn upload_rgba_texture(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        filter: ImageFilter,
+    ) -> Result<RegisteredImage, String> {
+        if width == 0 || height == 0 {
+            return Err("Image width and height must be > 0".to_string());
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "Image dimensions overflow".to_string())?;
+        if rgba.len() != expected {
+            return Err(format!(
+                "Image RGBA buffer length mismatch: got {}, expected {} ({width}x{height}x4)",
+                rgba.len(),
+                expected
+            ));
+        }
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gesso-user-image"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = match filter {
+            ImageFilter::Linear => &self.image_sampler_linear,
+            ImageFilter::Nearest => &self.image_sampler_nearest,
+        };
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gesso-user-image-bg"),
+            layout: &self.image_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        Ok(RegisteredImage {
+            texture,
+            bind_group,
+            width,
+            height,
+            filter,
+        })
+    }
+
+    /// Upload an RGBA8 image texture for single-pass rendering via `DrawCmd::ImageRect`.
+    pub fn register_image(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        filter: ImageFilter,
+    ) -> Result<ImageId, String> {
+        let entry = self.upload_rgba_texture(device, queue, width, height, rgba, filter)?;
+        let id = self.images.len() as u32;
+        self.images.push(entry);
+        Ok(ImageId(id))
+    }
+
+    /// Update an existing GPU image texture in-place (reusing the GPU texture without reallocation
+    /// when dimensions and `ImageFilter` are unchanged).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_image(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        image_id: ImageId,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        filter: ImageFilter,
+    ) -> Result<(), String> {
+        let idx = image_id.0 as usize;
+        if idx >= self.images.len() {
+            return Err(format!("Unknown ImageId({})", image_id.0));
+        }
+        if width == 0 || height == 0 {
+            return Err("Image width and height must be > 0".to_string());
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "Image dimensions overflow".to_string())?;
+        if rgba.len() != expected {
+            return Err(format!(
+                "Image RGBA buffer length mismatch: got {}, expected {} ({width}x{height}x4)",
+                rgba.len(),
+                expected
+            ));
+        }
+        let existing = &self.images[idx];
+        if existing.width == width && existing.height == height && existing.filter == filter {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &existing.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            return Ok(());
+        }
+        let entry = self.upload_rgba_texture(device, queue, width, height, rgba, filter)?;
+        self.images[idx] = entry;
+        Ok(())
+    }
+
     /// Encode the entire `Scene` into `target_view` inside ONE single `wgpu::RenderPass`.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_scene(
@@ -634,6 +1027,8 @@ impl GessoPipeline {
         self.text.begin_frame();
 
         let mut sdf_verts: Vec<SdfVertex> = Vec::new();
+        let mut gradient_verts: Vec<GradientVertex> = Vec::new();
+        let mut image_verts: Vec<ImageVertex> = Vec::new();
         let mut area_verts: Vec<AreaVertex> = Vec::new();
         let mut bezier_verts: Vec<BezierVertex> = Vec::new();
         let mut glyph_verts: Vec<GlyphVertex> = Vec::new();
@@ -649,6 +1044,8 @@ impl GessoPipeline {
             let gen_before = self.text.atlas_generation();
             let mut clip_stack: Vec<Option<ScissorRect>> = vec![Some(root_scissor)];
             sdf_verts.clear();
+            gradient_verts.clear();
+            image_verts.clear();
             area_verts.clear();
             bezier_verts.clear();
             glyph_verts.clear();
@@ -708,6 +1105,205 @@ impl GessoPipeline {
                         );
                         let end = sdf_verts.len() as u32;
                         push_batch(&mut batches, scissor, BatchKind::Sdf, start..end);
+                    }
+                    DrawCmd::LinearGradientRect(c) => {
+                        total_commands += 1;
+                        let Some(scissor) = clip_stack.last().copied().flatten() else {
+                            culled_commands += 1;
+                            continue;
+                        };
+                        if !c.rect.expand(c.border_width * 0.5).intersects(frustum_world) {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        let [sx, sy, sw, sh] = camera.world_rect_to_screen_f32(c.rect, viewport);
+                        if sw <= 0.0 || sh <= 0.0 {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        rendered_commands += 1;
+                        let radius = ((c.corner_radius * camera.zoom) as f32)
+                            .clamp(0.0, (sw * 0.5).min(sh * 0.5));
+                        let border_w = ((c.border_width * camera.zoom) as f32).max(0.0);
+                        let rad = c.angle_deg.to_radians();
+                        let start = gradient_verts.len() as u32;
+                        push_gradient_rect_verts(
+                            &mut gradient_verts,
+                            [sx, sy, sw, sh],
+                            radius,
+                            border_w,
+                            rad.cos() as f32,
+                            rad.sin() as f32,
+                            c.start_color.to_rgba_f32(),
+                            c.end_color.to_rgba_f32(),
+                            c.border_color.to_rgba_f32(),
+                            vp_w,
+                            vp_h,
+                        );
+                        let end = gradient_verts.len() as u32;
+                        push_batch(&mut batches, scissor, BatchKind::Gradient, start..end);
+                    }
+                    DrawCmd::ImageRect(c) => {
+                        total_commands += 1;
+                        let Some(scissor) = clip_stack.last().copied().flatten() else {
+                            culled_commands += 1;
+                            continue;
+                        };
+                        if (c.image_id.0 as usize) >= self.images.len() {
+                            return Err(format!("Unknown ImageId({})", c.image_id.0));
+                        }
+                        if !c.rect.expand(c.border_width * 0.5).intersects(frustum_world) {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        let [sx, sy, sw, sh] = camera.world_rect_to_screen_f32(c.rect, viewport);
+                        if sw <= 0.0 || sh <= 0.0 {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        rendered_commands += 1;
+                        let radius = ((c.corner_radius * camera.zoom) as f32)
+                            .clamp(0.0, (sw * 0.5).min(sh * 0.5));
+                        let border_w = ((c.border_width * camera.zoom) as f32).max(0.0);
+                        let start = image_verts.len() as u32;
+                        push_image_rect_verts(
+                            &mut image_verts,
+                            [sx, sy, sw, sh],
+                            c.uv_rect,
+                            radius,
+                            border_w,
+                            c.tint.to_rgba_f32(),
+                            c.border_color.to_rgba_f32(),
+                            vp_w,
+                            vp_h,
+                        );
+                        let end = image_verts.len() as u32;
+                        push_batch(
+                            &mut batches,
+                            scissor,
+                            BatchKind::Image {
+                                image_id: c.image_id,
+                            },
+                            start..end,
+                        );
+                    }
+                    DrawCmd::VectorPath(c) => {
+                        total_commands += 1;
+                        let Some(scissor) = clip_stack.last().copied().flatten() else {
+                            culled_commands += 1;
+                            continue;
+                        };
+                        if c.points.len() < 2 {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        let mut min_x = f64::INFINITY;
+                        let mut max_x = f64::NEG_INFINITY;
+                        let mut min_y = f64::INFINITY;
+                        let mut max_y = f64::NEG_INFINITY;
+                        for &p in &c.points {
+                            if p[0].is_finite() && p[1].is_finite() {
+                                min_x = min_x.min(p[0]);
+                                max_x = max_x.max(p[0]);
+                                min_y = min_y.min(p[1]);
+                                max_y = max_y.max(p[1]);
+                            }
+                        }
+                        if !min_x.is_finite() {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        let bounds = WorldRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+                            .expand(c.stroke_width * 0.5 + 1.0);
+                        if !bounds.intersects(frustum_world) {
+                            culled_commands += 1;
+                            continue;
+                        }
+                        let mut drew_any = false;
+                        // 1. Optional solid fill for closed polygons via ear-clipping triangulation
+                        if c.closed && c.fill.a > 0 && c.points.len() >= 3 {
+                            let tris = triangulate_polygon(&c.points);
+                            if !tris.is_empty() {
+                                let col = c.fill.to_rgba_f32();
+                                let start_a = area_verts.len() as u32;
+                                for [i0, i1, i2] in tris {
+                                    let s0 = camera.world_to_screen(c.points[i0], viewport);
+                                    let s1 = camera.world_to_screen(c.points[i1], viewport);
+                                    let s2 = camera.world_to_screen(c.points[i2], viewport);
+                                    area_verts.extend_from_slice(&[
+                                        AreaVertex {
+                                            pos_ndc: screen_to_ndc(
+                                                s0[0] as f32,
+                                                s0[1] as f32,
+                                                vp_w,
+                                                vp_h,
+                                            ),
+                                            color: col,
+                                        },
+                                        AreaVertex {
+                                            pos_ndc: screen_to_ndc(
+                                                s1[0] as f32,
+                                                s1[1] as f32,
+                                                vp_w,
+                                                vp_h,
+                                            ),
+                                            color: col,
+                                        },
+                                        AreaVertex {
+                                            pos_ndc: screen_to_ndc(
+                                                s2[0] as f32,
+                                                s2[1] as f32,
+                                                vp_w,
+                                                vp_h,
+                                            ),
+                                            color: col,
+                                        },
+                                    ]);
+                                }
+                                let end_a = area_verts.len() as u32;
+                                if end_a > start_a {
+                                    push_batch(&mut batches, scissor, BatchKind::Area, start_a..end_a);
+                                    drew_any = true;
+                                }
+                            }
+                        }
+                        // 2. Optional solid or dashed anti-aliased stroke via capsule pipeline
+                        let half_w = ((c.stroke_width * camera.zoom) * 0.5) as f32;
+                        if half_w > 0.0 && c.stroke_color.a > 0 {
+                            let segs = dash_polyline_segments(&c.points, c.closed, &c.dash_pattern);
+                            if !segs.is_empty() {
+                                let col = c.stroke_color.to_rgba_f32();
+                                let start_b = bezier_verts.len() as u32;
+                                for (pa, pb) in segs {
+                                    let sa = camera.world_to_screen(pa, viewport);
+                                    let sb = camera.world_to_screen(pb, viewport);
+                                    push_capsule_segment_verts(
+                                        &mut bezier_verts,
+                                        [sa[0] as f32, sa[1] as f32],
+                                        [sb[0] as f32, sb[1] as f32],
+                                        half_w,
+                                        col,
+                                        vp_w,
+                                        vp_h,
+                                    );
+                                }
+                                let end_b = bezier_verts.len() as u32;
+                                if end_b > start_b {
+                                    push_batch(
+                                        &mut batches,
+                                        scissor,
+                                        BatchKind::Bezier,
+                                        start_b..end_b,
+                                    );
+                                    drew_any = true;
+                                }
+                            }
+                        }
+                        if drew_any {
+                            rendered_commands += 1;
+                        } else {
+                            culled_commands += 1;
+                        }
                     }
                     DrawCmd::DropShadow(c) => {
                         total_commands += 1;
@@ -1234,6 +1830,20 @@ impl GessoPipeline {
                 usage: wgpu::BufferUsages::VERTEX,
             })
         });
+        let gradient_vb = (!gradient_verts.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gesso-gradient-vb"),
+                contents: bytemuck::cast_slice(&gradient_verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+        let image_vb = (!image_verts.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gesso-image-vb"),
+                contents: bytemuck::cast_slice(&image_verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
         let area_vb = (!area_verts.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("gesso-area-vb"),
@@ -1307,6 +1917,22 @@ impl GessoPipeline {
                 BatchKind::Sdf => {
                     if let Some(vb) = &sdf_vb {
                         pass.set_pipeline(&self.sdf_pipeline);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.draw(batch.range.clone(), 0..1);
+                    }
+                }
+                BatchKind::Gradient => {
+                    if let Some(vb) = &gradient_vb {
+                        pass.set_pipeline(&self.gradient_pipeline);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.draw(batch.range.clone(), 0..1);
+                    }
+                }
+                BatchKind::Image { image_id } => {
+                    if let Some(vb) = &image_vb {
+                        let img = &self.images[image_id.0 as usize];
+                        pass.set_pipeline(&self.image_pipeline);
+                        pass.set_bind_group(0, &img.bind_group, &[]);
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.draw(batch.range.clone(), 0..1);
                     }
@@ -1509,6 +2135,101 @@ fn push_sdf_rect_verts(
         make_v(x0, y0),
         make_v(x1, y1),
         make_v(x1, y0),
+    ]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_gradient_rect_verts(
+    out: &mut Vec<GradientVertex>,
+    rect_px: [f32; 4],
+    radius: f32,
+    border_w: f32,
+    cos_a: f32,
+    sin_a: f32,
+    start_color: [f32; 4],
+    end_color: [f32; 4],
+    border_color: [f32; 4],
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let [sx, sy, sw, sh] = rect_px;
+    let half_w = sw * 0.5;
+    let half_h = sh * 0.5;
+    let pad = 1.0f32;
+    let cx = sx + half_w;
+    let cy = sy + half_h;
+    let x0 = sx - pad;
+    let y0 = sy - pad;
+    let x1 = sx + sw + pad;
+    let y1 = sy + sh + pad;
+
+    let make_v = |px: f32, py: f32| GradientVertex {
+        pos_ndc: screen_to_ndc(px, py, vp_w, vp_h),
+        local_px: [px - cx, py - cy],
+        half_size_px: [half_w, half_h],
+        shape_params: [radius, border_w, cos_a, sin_a],
+        start_color,
+        end_color,
+        border_color,
+    };
+
+    out.extend_from_slice(&[
+        make_v(x0, y0),
+        make_v(x0, y1),
+        make_v(x1, y1),
+        make_v(x0, y0),
+        make_v(x1, y1),
+        make_v(x1, y0),
+    ]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_image_rect_verts(
+    out: &mut Vec<ImageVertex>,
+    rect_px: [f32; 4],
+    uv_rect: [f32; 4],
+    radius: f32,
+    border_w: f32,
+    tint: [f32; 4],
+    border_color: [f32; 4],
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let [sx, sy, sw, sh] = rect_px;
+    let [u0, v0, u1, v1] = uv_rect;
+    let half_w = sw * 0.5;
+    let half_h = sh * 0.5;
+    let pad = 1.0f32;
+    let cx = sx + half_w;
+    let cy = sy + half_h;
+    let x0 = sx - pad;
+    let y0 = sy - pad;
+    let x1 = sx + sw + pad;
+    let y1 = sy + sh + pad;
+    let du = (u1 - u0) * (pad / sw.max(1e-4));
+    let dv = (v1 - v0) * (pad / sh.max(1e-4));
+    let pu0 = u0 - du;
+    let pv0 = v0 - dv;
+    let pu1 = u1 + du;
+    let pv1 = v1 + dv;
+
+    let make_v = |px: f32, py: f32, u: f32, v: f32| ImageVertex {
+        pos_ndc: screen_to_ndc(px, py, vp_w, vp_h),
+        uv: [u, v],
+        local_px: [px - cx, py - cy],
+        half_size_px: [half_w, half_h],
+        shape_params: [radius, border_w, 0.0, 0.0],
+        tint,
+        border_color,
+    };
+
+    out.extend_from_slice(&[
+        make_v(x0, y0, pu0, pv0),
+        make_v(x0, y1, pu0, pv1),
+        make_v(x1, y1, pu1, pv1),
+        make_v(x0, y0, pu0, pv0),
+        make_v(x1, y1, pu1, pv1),
+        make_v(x1, y0, pu1, pv0),
     ]);
 }
 

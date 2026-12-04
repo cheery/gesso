@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::camera::{Camera2D, Viewport};
 use crate::pipeline::GessoPipeline;
-use crate::scene::{FontFamily, Scene, ShaderId};
+use crate::scene::{FontFamily, ImageFilter, ImageId, Scene, ShaderId};
 use crate::text::TextEngine;
 
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -201,6 +201,36 @@ impl HeadlessRenderer {
     ) -> Result<(), String> {
         self.pipeline
             .update_shader(&self.device, shader_id, wgsl_fragment_snippet)
+    }
+
+    pub fn register_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        filter: ImageFilter,
+    ) -> Result<ImageId, String> {
+        self.pipeline
+            .register_image(&self.device, &self.queue, width, height, rgba, filter)
+    }
+
+    pub fn update_image(
+        &mut self,
+        image_id: ImageId,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        filter: ImageFilter,
+    ) -> Result<(), String> {
+        self.pipeline.update_image(
+            &self.device,
+            &self.queue,
+            image_id,
+            width,
+            height,
+            rgba,
+            filter,
+        )
     }
 
     /// Render `scene` through `camera` at `time_secs = 0.0` into an offscreen RGBA8 frame.

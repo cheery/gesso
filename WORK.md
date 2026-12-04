@@ -4,13 +4,32 @@
 
 ## Now
 
-*(Empty — all 16 queued milestones completed and verified!)*
+*(Empty — pull `WRK-018` after reviewing/committing `WRK-017`.)*
 
 ## Next
 
-*(Empty — ready for next roadmap batch.)*
+### WRK-018 — Bidirectional interactive Python spatial notebooks (`gesso.show` v2)
+- **Because:** `gesso_watch` currently hot-reloads one-way on file save; streaming canvas interactions (clicks, drags, sliders, text edits) back to a live Python process turns Gesso into a GPU-native spatial notebook framework.
+- **Postcondition:** Python scripts can register interactive widgets/callbacks with `gesso.show`, receive structured JSON-line canvas events in a persistent worker process, and push live scene/image/shader updates smoothly without restarting the Wayland window, verified by headless loopback protocol tests.
+- **Spec:** Pending (author spec 016 before pulling)
+
+### WRK-019 — Canvas-scale spatial editing: multi-select, card grouping/frames, snap guides & live-code selection/undo
+- **Because:** Working with 15–100+ cards and authoring WGSL/code inside `Micro` cards requires marquee/`Shift+Click` multi-select, cluster frames with semantic zoom, alignment guides, and text selection plus undo/redo.
+- **Postcondition:** `gesso-layout` and `gesso-window` support multi-card selection & bulk move, labeled group frames, snap-to-alignment guides, and `Shift+Arrows`/drag text selection + undo/redo inside `CodeEditor`, verified by headless state-machine tests and golden renders.
+- **Spec:** Pending (author spec 017 before pulling)
+
+### WRK-020 — 1,000+ card scale (spatial grid index + SDF instancing), Python packaging & root README
+- **Because:** Sustaining 60 FPS across 1,000+ card canvases requires sub-linear spatial indexing and instanced GPU draw submission, and clean packaging plus a visual root README makes Gesso directly installable and discoverable.
+- **Postcondition:** Spatial grid index + instanced SDF rendering pass a 1,000-card headless benchmark within 60 FPS frame budget, `python/` ships clean Python packaging metadata, and a root README documents architecture, commands, and rendered showcase visuals.
+- **Spec:** Pending (author spec 018 before pulling)
 
 ## Done
+
+### WRK-017 — Rich 2D visual primitives: GPU RGBA image/texture quads & general 2D vector paths/fills
+- **Because:** `docs/charter.md` (`## Scope Boundaries`) identifies GPU RGBA texture quads (for heatmaps, plots, and image arrays) and general 2D vector primitives (polygons, arcs/rings, dashed strokes, linear gradients) as the highest-leverage core expansion for both Rust and Python workflows.
+- **Postcondition:** Single-pass `GessoPipeline`, deterministic SVG 1.1 export, C ABI (`gesso-ffi`), and zero-dep Python API (`python/gesso/`) support `ImageId` RGBA texture quads (`Linear`/`Nearest` + live `update_image` + SDF rounded masking), arbitrary-angle `LinearGradientRect`, concave/convex ear-clipped polygons, dashed polylines, arcs, and ring sectors, verified by Rust/Python parity tests and visually inspected golden PNGs.
+- **Spec:** `specs/015-image-textures-and-rich-vector-primitives.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release` (62/62 Rust tests passed, 0 warnings, covering all SPEC-015 worked examples across Intel Arc Vulkan + Mesa `llvmpipe` plus byte-exact Rust/C ABI RGBA parity in `spec015_c_abi_image_and_vector_parity`), `python3 -m unittest discover -s python/tests -v` (10/10 Python tests passed covering `python/examples/heatmap_and_vector_showcase.py` on Auto + SoftwareFallback, SVG XML validity, and zero-third-party-import AST verification), `python3 tools/gate.py` (8/8 passed), and visual inspection of the rendered `heatmap_and_vector` PNG. Added `crates/gesso-core/src/vector.rs`, `crates/gesso-core/src/shaders/image_quad.wgsl`, `crates/gesso-core/src/shaders/gradient_rect.wgsl`, `ImageId`/`ImageFilter`/`ImageRectCmd`/`LinearGradientRectCmd`/`VectorPathCmd` in `crates/gesso-core/`, full SVG 1.1 export in `crates/gesso-core/src/svg.rs`, 7 C ABI functions in `crates/gesso-ffi/`, Python bindings in `python/gesso/`, and `python/examples/heatmap_and_vector_showcase.py`.
 
 ### WRK-016 — Taut deep operations: interactive CALL/REACT/STEP drawer, WATCH event-storm backpressure, and log search
 - **Because:** `docs/charter.md` flags `WATCH` event-storm race conditions as an open blind spot, and daily-driver Taut supervision benefits from invoking live `CALL`/`REACT`/`STEP` RPCs and filtering node logs directly from the spatial canvas.

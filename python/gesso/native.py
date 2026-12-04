@@ -23,6 +23,9 @@ ADAPTER_SOFTWARE_FALLBACK = 1
 FONT_SANS = 0
 FONT_MONO = 1
 
+IMAGE_FILTER_LINEAR = 0
+IMAGE_FILTER_NEAREST = 1
+
 _STATUS_MAP = {
     "running": 0,
     "frozen": 1,
@@ -185,6 +188,16 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.gesso_renderer_update_shader.argtypes = [c_vp, c_u32, c_cp]
     lib.gesso_renderer_update_shader.restype = c_i32
 
+    lib.gesso_renderer_register_image.argtypes = [
+        c_vp, c_u32, c_u32, c_u8p, c_sz, c_u32, ctypes.POINTER(c_u32)
+    ]
+    lib.gesso_renderer_register_image.restype = c_i32
+
+    lib.gesso_renderer_update_image.argtypes = [
+        c_vp, c_u32, c_u32, c_u32, c_u8p, c_sz, c_u32
+    ]
+    lib.gesso_renderer_update_image.restype = c_i32
+
     lib.gesso_renderer_measure_text.argtypes = [
         c_vp, c_cp, c_u32, c_f64, c_f64, ctypes.POINTER(c_f64), ctypes.POINTER(c_f64)
     ]
@@ -252,6 +265,34 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(c_f64),
     ]
     lib.gesso_scene_push_sparkline_chart.restype = c_i32
+
+    lib.gesso_scene_push_image_rect.argtypes = [
+        c_vp, c_f64, c_f64, c_f64, c_f64, c_f64, c_u32,
+        c_f32, c_f32, c_f32, c_f32, c_u32, c_f64, c_u32,
+    ]
+    lib.gesso_scene_push_image_rect.restype = c_i32
+
+    lib.gesso_scene_push_linear_gradient_rect.argtypes = [
+        c_vp, c_f64, c_f64, c_f64, c_f64, c_f64, c_u32, c_u32, c_f64, c_f64, c_u32,
+    ]
+    lib.gesso_scene_push_linear_gradient_rect.restype = c_i32
+
+    lib.gesso_scene_push_vector_path.argtypes = [
+        c_vp, ctypes.POINTER(c_f64), c_sz, c_u32, c_u32, c_f64, c_u32,
+        ctypes.POINTER(c_f64), c_sz,
+    ]
+    lib.gesso_scene_push_vector_path.restype = c_i32
+
+    lib.gesso_scene_push_arc.argtypes = [
+        c_vp, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_u32,
+        ctypes.POINTER(c_f64), c_sz,
+    ]
+    lib.gesso_scene_push_arc.restype = c_i32
+
+    lib.gesso_scene_push_ring_sector.argtypes = [
+        c_vp, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_u32, c_f64, c_u32,
+    ]
+    lib.gesso_scene_push_ring_sector.restype = c_i32
 
     lib.gesso_scene_push_clip.argtypes = [c_vp, c_f64, c_f64, c_f64, c_f64]
     lib.gesso_scene_push_clip.restype = c_i32
@@ -611,6 +652,141 @@ class Scene:
             ),
         )
 
+    def image_rect(
+        self,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        image_id: int,
+        *,
+        corner_radius: float = 0.0,
+        uv_rect: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+        tint: Color = Color(255, 255, 255, 255),
+        border_width: float = 0.0,
+        border_color: Color = TRANSPARENT,
+    ) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_image_rect(
+                self._handle(),
+                x, y, w, h, corner_radius, int(image_id),
+                uv_rect[0], uv_rect[1], uv_rect[2], uv_rect[3],
+                tint.pack_u32(), border_width, border_color.pack_u32(),
+            ),
+        )
+
+    def linear_gradient_rect(
+        self,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        *,
+        start_color: Color,
+        end_color: Color,
+        angle_deg: float = 0.0,
+        corner_radius: float = 0.0,
+        border_width: float = 0.0,
+        border_color: Color = TRANSPARENT,
+    ) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_linear_gradient_rect(
+                self._handle(),
+                x, y, w, h, corner_radius,
+                start_color.pack_u32(), end_color.pack_u32(), angle_deg,
+                border_width, border_color.pack_u32(),
+            ),
+        )
+
+    def polyline(
+        self,
+        points: Sequence[tuple[float, float]],
+        *,
+        stroke_width: float = 2.0,
+        color: Color = Color.from_hex(0x38BDF8),
+        dash_pattern: Sequence[float] = (),
+    ) -> None:
+        n = len(points)
+        flat = [float(c) for pt in points for c in pt]
+        xy_arr = (ctypes.c_double * len(flat))(*flat) if flat else None
+        dash_arr = (ctypes.c_double * len(dash_pattern))(*[float(d) for d in dash_pattern]) if dash_pattern else None
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_vector_path(
+                self._handle(),
+                xy_arr, n, 0, TRANSPARENT.pack_u32(),
+                stroke_width, color.pack_u32(), dash_arr, len(dash_pattern),
+            ),
+        )
+
+    def polygon(
+        self,
+        points: Sequence[tuple[float, float]],
+        *,
+        fill: Color = TRANSPARENT,
+        stroke_width: float = 0.0,
+        stroke_color: Color = TRANSPARENT,
+        dash_pattern: Sequence[float] = (),
+    ) -> None:
+        n = len(points)
+        flat = [float(c) for pt in points for c in pt]
+        xy_arr = (ctypes.c_double * len(flat))(*flat) if flat else None
+        dash_arr = (ctypes.c_double * len(dash_pattern))(*[float(d) for d in dash_pattern]) if dash_pattern else None
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_vector_path(
+                self._handle(),
+                xy_arr, n, 1, fill.pack_u32(),
+                stroke_width, stroke_color.pack_u32(), dash_arr, len(dash_pattern),
+            ),
+        )
+
+    def arc(
+        self,
+        cx: float,
+        cy: float,
+        radius: float,
+        start_angle_rad: float,
+        sweep_angle_rad: float,
+        *,
+        stroke_width: float = 2.0,
+        color: Color = Color.from_hex(0x38BDF8),
+        dash_pattern: Sequence[float] = (),
+    ) -> None:
+        dash_arr = (ctypes.c_double * len(dash_pattern))(*[float(d) for d in dash_pattern]) if dash_pattern else None
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_arc(
+                self._handle(),
+                cx, cy, radius, start_angle_rad, sweep_angle_rad,
+                stroke_width, color.pack_u32(), dash_arr, len(dash_pattern),
+            ),
+        )
+
+    def ring_sector(
+        self,
+        cx: float,
+        cy: float,
+        inner_radius: float,
+        outer_radius: float,
+        start_angle_rad: float,
+        sweep_angle_rad: float,
+        *,
+        fill: Color,
+        stroke_width: float = 0.0,
+        stroke_color: Color = TRANSPARENT,
+    ) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_ring_sector(
+                self._handle(),
+                cx, cy, inner_radius, outer_radius, start_angle_rad, sweep_angle_rad,
+                fill.pack_u32(), stroke_width, stroke_color.pack_u32(),
+            ),
+        )
+
     @contextmanager
     def clip(self, x: float, y: float, w: float, h: float) -> Iterator[None]:
         _check(self._lib, self._lib.gesso_scene_push_clip(self._handle(), x, y, w, h))
@@ -664,6 +840,43 @@ class Renderer:
             self._lib,
             self._lib.gesso_renderer_update_shader(
                 self._handle(), int(shader_id), wgsl_fragment.encode("utf-8")
+            ),
+        )
+
+    def register_image(
+        self,
+        width: int,
+        height: int,
+        rgba: bytes | bytearray | memoryview,
+        *,
+        filter_mode: int = IMAGE_FILTER_LINEAR,
+    ) -> int:
+        raw = bytes(rgba)
+        buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw) if raw else None
+        out_id = ctypes.c_uint32()
+        _check(
+            self._lib,
+            self._lib.gesso_renderer_register_image(
+                self._handle(), int(width), int(height), buf, len(raw), int(filter_mode), ctypes.byref(out_id)
+            ),
+        )
+        return int(out_id.value)
+
+    def update_image(
+        self,
+        image_id: int,
+        width: int,
+        height: int,
+        rgba: bytes | bytearray | memoryview,
+        *,
+        filter_mode: int = IMAGE_FILTER_LINEAR,
+    ) -> None:
+        raw = bytes(rgba)
+        buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw) if raw else None
+        _check(
+            self._lib,
+            self._lib.gesso_renderer_update_image(
+                self._handle(), int(image_id), int(width), int(height), buf, len(raw), int(filter_mode)
             ),
         )
 

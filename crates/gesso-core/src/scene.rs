@@ -1,9 +1,22 @@
 //! Unified ordered scene representation for Gesso's single-pass pipeline.
 
+use std::f64::consts::TAU;
+
 use crate::camera::WorldRect;
+use crate::vector::{tessellate_arc, tessellate_ring_sector};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ShaderId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ImageFilter {
+    #[default]
+    Linear,
+    Nearest,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontFamily {
@@ -154,12 +167,53 @@ pub struct SparklineChartCmd {
     pub series: Vec<SparklineSeries>,
 }
 
+/// GPU RGBA image / texture quad with SDF rounded corners and optional border (`SPEC-015`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageRectCmd {
+    pub rect: WorldRect,
+    pub corner_radius: f64,
+    pub image_id: ImageId,
+    /// Normalized texture UV bounds `[u0, v0, u1, v1]` (default `[0.0, 0.0, 1.0, 1.0]`).
+    pub uv_rect: [f32; 4],
+    pub tint: Color,
+    pub border_width: f64,
+    pub border_color: Color,
+}
+
+/// Arbitrary-angle linear gradient rounded rectangle (`SPEC-015`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinearGradientRectCmd {
+    pub rect: WorldRect,
+    pub corner_radius: f64,
+    pub start_color: Color,
+    pub end_color: Color,
+    /// Gradient angle in degrees (`0.0` = left-to-right, `90.0` = top-to-bottom).
+    pub angle_deg: f64,
+    pub border_width: f64,
+    pub border_color: Color,
+}
+
+/// General 2D vector polygon / polyline with ear-clipped solid fill and optional dashed stroke (`SPEC-015`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorPathCmd {
+    pub points: Vec<[f64; 2]>,
+    pub closed: bool,
+    pub fill: Color,
+    pub stroke_color: Color,
+    pub stroke_width: f64,
+    /// Arc-length dash/gap lengths in world units (empty = solid stroke).
+    pub dash_pattern: Vec<f64>,
+}
+
 /// Ordered draw commands executed in painter's order inside a single `wgpu::RenderPass`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DrawCmd {
     RoundedRect(RoundedRectCmd),
     DropShadow(DropShadowCmd),
+    LinearGradientRect(LinearGradientRectCmd),
+    ImageRect(ImageRectCmd),
     CubicBezier(CubicBezierCmd),
+    VectorPath(VectorPathCmd),
     Text(TextCmd),
     ShaderRect(ShaderRectCmd),
     SparklineChart(SparklineChartCmd),
@@ -338,6 +392,168 @@ impl Scene {
 
     pub fn push_sparkline_chart(&mut self, cmd: SparklineChartCmd) {
         self.commands.push(DrawCmd::SparklineChart(cmd));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_image_rect(
+        &mut self,
+        rect: WorldRect,
+        corner_radius: f64,
+        image_id: ImageId,
+        uv_rect: [f32; 4],
+        tint: Color,
+        border_width: f64,
+        border_color: Color,
+    ) {
+        self.commands.push(DrawCmd::ImageRect(ImageRectCmd {
+            rect,
+            corner_radius: corner_radius.max(0.0),
+            image_id,
+            uv_rect,
+            tint,
+            border_width: border_width.max(0.0),
+            border_color,
+        }));
+    }
+
+    /// Convenience helper for drawing an untinted full-UV image with optional rounded corners.
+    pub fn push_image(&mut self, rect: WorldRect, corner_radius: f64, image_id: ImageId) {
+        self.push_image_rect(
+            rect,
+            corner_radius,
+            image_id,
+            [0.0, 0.0, 1.0, 1.0],
+            Color::rgb(255, 255, 255),
+            0.0,
+            Color::TRANSPARENT,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_linear_gradient_rect(
+        &mut self,
+        rect: WorldRect,
+        corner_radius: f64,
+        start_color: Color,
+        end_color: Color,
+        angle_deg: f64,
+        border_width: f64,
+        border_color: Color,
+    ) {
+        self.commands
+            .push(DrawCmd::LinearGradientRect(LinearGradientRectCmd {
+                rect,
+                corner_radius: corner_radius.max(0.0),
+                start_color,
+                end_color,
+                angle_deg,
+                border_width: border_width.max(0.0),
+                border_color,
+            }));
+    }
+
+    pub fn push_vector_path(&mut self, cmd: VectorPathCmd) {
+        self.commands.push(DrawCmd::VectorPath(cmd));
+    }
+
+    pub fn push_polyline(
+        &mut self,
+        points: Vec<[f64; 2]>,
+        stroke_width: f64,
+        color: Color,
+        dash_pattern: Vec<f64>,
+    ) {
+        self.commands.push(DrawCmd::VectorPath(VectorPathCmd {
+            points,
+            closed: false,
+            fill: Color::TRANSPARENT,
+            stroke_color: color,
+            stroke_width: stroke_width.max(0.0),
+            dash_pattern,
+        }));
+    }
+
+    pub fn push_polygon(
+        &mut self,
+        points: Vec<[f64; 2]>,
+        fill: Color,
+        stroke_width: f64,
+        stroke_color: Color,
+        dash_pattern: Vec<f64>,
+    ) {
+        self.commands.push(DrawCmd::VectorPath(VectorPathCmd {
+            points,
+            closed: true,
+            fill,
+            stroke_color,
+            stroke_width: stroke_width.max(0.0),
+            dash_pattern,
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_arc(
+        &mut self,
+        center: [f64; 2],
+        radius: f64,
+        start_angle_rad: f64,
+        sweep_angle_rad: f64,
+        stroke_width: f64,
+        color: Color,
+        dash_pattern: Vec<f64>,
+    ) {
+        let pts = tessellate_arc(center, radius, start_angle_rad, sweep_angle_rad);
+        if pts.len() >= 2 {
+            self.push_polyline(pts, stroke_width, color, dash_pattern);
+        }
+    }
+
+    /// Push a filled/stroked donut ring sector or pie wedge (`inner_radius == 0`).
+    /// Full 360° rings are automatically split into two seamless half-rings to stay simple polygons.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_ring_sector(
+        &mut self,
+        center: [f64; 2],
+        inner_radius: f64,
+        outer_radius: f64,
+        start_angle_rad: f64,
+        sweep_angle_rad: f64,
+        fill: Color,
+        stroke_width: f64,
+        stroke_color: Color,
+    ) {
+        if sweep_angle_rad.abs() >= TAU - 1e-3 && inner_radius > 1e-6 {
+            let half = sweep_angle_rad.signum() * std::f64::consts::PI;
+            let p1 = tessellate_ring_sector(center, inner_radius, outer_radius, start_angle_rad, half);
+            let p2 = tessellate_ring_sector(
+                center,
+                inner_radius,
+                outer_radius,
+                start_angle_rad + half,
+                half,
+            );
+            if p1.len() >= 3 {
+                self.push_polygon(p1, fill, 0.0, Color::TRANSPARENT, Vec::new());
+            }
+            if p2.len() >= 3 {
+                self.push_polygon(p2, fill, 0.0, Color::TRANSPARENT, Vec::new());
+            }
+            if stroke_width > 0.0 && stroke_color.a > 0 {
+                self.push_arc(center, outer_radius, start_angle_rad, TAU, stroke_width, stroke_color, Vec::new());
+                self.push_arc(center, inner_radius, start_angle_rad, TAU, stroke_width, stroke_color, Vec::new());
+            }
+            return;
+        }
+        let poly = tessellate_ring_sector(
+            center,
+            inner_radius,
+            outer_radius,
+            start_angle_rad,
+            sweep_angle_rad,
+        );
+        if poly.len() >= 3 {
+            self.push_polygon(poly, fill, stroke_width, stroke_color, Vec::new());
+        }
     }
 
     pub fn push_clip(&mut self, rect: WorldRect) {

@@ -344,3 +344,39 @@
 - **Learned:** Accounting for both push-time ring evictions AND drain-time tail-trimming in `WatchEventQueue::total_dropped` preserves the exact conservation law `total_dropped + delivered == total_received` and surfaces an honest `storm coalesced (+N)` indicator in the `WATCH STREAM` header.
 - **Mistakes & mechanism:** First-pass golden render camera in `spec014_example_4_headless_golden_ops_drawer_and_filtered_logs` clipped the 3rd filtered log line (`ERROR lease_denied`) near the bottom of `taut::source`'s default height (caught immediately by visual PNG inspection). Mechanism: adjusted the test card's Micro height (`440.0`) and camera framing and re-inspected the PNG so every filtered severity line (`WARN`, `ERROR`, `WARN`), the `Ops` drawer, the `WATCH STREAM` storm badge, and the `REVIEW` card are unobstructed.
 - **Next:** All 16 queued milestones (`WRK-001`–`WRK-016`) are verified and complete. Ready to commit `WRK-016` and plan the next phase with Henri.
+
+## 2026-12-04 — Post-v0.1 Scope Boundaries Ratified in Charter
+
+### Decisions
+
+- **DEC-020 — Codify explicit In-Scope and Out-of-Scope boundaries in `docs/charter.md` after completing `WRK-001`–`WRK-016`**
+  - **Why:** With all 4 original charter phases and 16 milestones complete, a mature v0.1 engine risks scope creep toward becoming a browser, IDE, or 3D engine. Recording agreed post-v0.1 directions (2D image/texture quads & vector paths, bidirectional interactive Python spatial notebooks, multi-select/grouping & code selection/undo, 1,000+ card instancing/spatial index, and packaging) alongside explicit non-goals (no HTML/DOM/CSS, no full IDE/LSP, no 3D/CAD engine, no domain logic inside core crates) keeps future milestone planning aligned with Gesso's founding thesis.
+  - **Rejected:** Leaving post-v0.1 scope implicit in chat history (violates our cross-session memory rule) or creating a separate disconnected roadmap doc outside `docs/charter.md`.
+
+### Kaizen
+
+- **Learned:** Reflecting on the completed v0.1 codebase (`~25.8k` LOC across 5 crates + zero-dep Python) against `docs/origin.fi.md` made the boundary between core visual-computing capabilities and distracting non-goals immediately clear.
+- **Mistakes & mechanism:** None in this documentation update; keeping scope boundaries directly inside `docs/charter.md` ensures cold-start agents read them automatically without inflating `AGENTS.md`.
+- **Next:** Choose the next milestone batch from `docs/charter.md` (`## Scope Boundaries`) with Henri when ready to start v0.2 work.
+
+## 2026-12-04 — GPU RGBA Image Textures & Rich 2D Vector Primitives (`WRK-017`)
+
+### Decisions
+
+- **DEC-021 — Implement SDF-masked RGBA image quads (`crates/gesso-core/src/shaders/image_quad.wgsl`), arbitrary-angle linear gradient rects (`crates/gesso-core/src/shaders/gradient_rect.wgsl`), and zero-dep `f64` ear-clipping triangulation + arc-length dashing reusing `area_pipeline` and `bezier_pipeline` inside the single `wgpu::RenderPass`**
+  - **Why:** Reusing `area_pipeline` for ear-clipped concave/convex polygon fills and `bezier_pipeline` for `f64` arc-length dashed capsule strokes adds full polygon, polyline, arc, and ring-sector support with zero new crates and zero extra render passes. Dedicated `crates/gesso-core/src/shaders/image_quad.wgsl` and `crates/gesso-core/src/shaders/gradient_rect.wgsl` shaders preserve compact `SdfVertex` layouts for ordinary cards while giving uploaded RGBA textures (`Nearest` for discrete heatmaps/matrices, `Linear` for smooth fields, with in-place `queue.write_texture` updates) and linear gradients the exact same analytic SDF rounded-corner masking and optional borders.
+  - **Rejected:** Pulling `lyon` or `earcutr` crates (breaks zero-new-dependency `--offline` velocity for simple polygon triangulation), rasterizing polygons on CPU into textures (loses crisp infinite-zoom resolution and vector SVG parity), or forcing separate render passes for images.
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release`: **62/62 Rust tests passed, 0 warnings** (`18` `gesso-core`, `3` `gesso-ffi`, `18` `gesso-layout`, `18` `gesso-taut`, `5` `gesso-window`).
+- Verified all 4 worked examples from `specs/015-image-textures-and-rich-vector-primitives.md`: `2x2` `Nearest` checkerboard + rounded SDF corner clip + sub-UV crop + in-place `update_image` + invalid payload guards on both Intel Arc Vulkan and Mesa `llvmpipe`; concave L-shape ear-clipping (`4` tris, exact area `7500.0`, cutout verified empty), `[20, 20]` dashed polyline gaps, and `90°` ring-sector hole; arbitrary-angle `LinearGradientRect` color ramp + deterministic SVG 1.1 export (`<linearGradient`, `<polygon`, `<polyline`, `stroke-dasharray=`, `data-gesso-image-id=`, frustum culling); and byte-exact C ABI parity (`spec015_c_abi_image_and_vector_parity`).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **10/10 Python tests passed** (including `python/examples/heatmap_and_vector_showcase.py` on both Auto and SoftwareFallback + valid SVG XML + zero-third-party-import AST check).
+- `python3 tools/gate.py`: **8/8 gates passed**.
+- Visually inspected rendered `heatmap_and_vector` PNG: crisp `Nearest` 12x12 heatmap, smooth `Linear` 64x64 spectral field, 4-segment donut gauge with dashed orbital arc, concave 5-point star + dashed L-bracket + dashed sine waveform, and linear gradient swatches with zero artifacts.
+
+### Kaizen
+
+- **Learned:** Extrapolating image quad UVs across the `1 px` analytic-SDF anti-aliasing border pad (paired with `AddressMode::ClampToEdge`) eliminates corner fringing while preserving exact texel-to-pixel alignment for `IMAGE_FILTER_NEAREST` matrices.
+- **Mistakes & mechanism:** A non-unique `edit_file` target in `crates/gesso-core/src/pipeline.rs` initially matched two similar blocks (caught immediately from the replacement count `13` for `11` edits and deduplicated before compiling). Mechanism: always verify replacement counts on multi-edit calls and include unique surrounding match arms in `Target`.
+- **Next:** Ready to commit `WRK-017` (plus the ratified `docs/charter.md` scope boundaries), then pull `WRK-018` (bidirectional interactive Python spatial notebooks `gesso.show` v2) with `SPEC-016`.

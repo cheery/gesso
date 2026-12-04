@@ -386,6 +386,44 @@ class TestGessoPythonExamples(unittest.TestCase):
             self.assertIn("store::parquet", svg_text)
             self.assertIn("<polyline ", svg_text)
 
+    def test_spec015_example_4_heatmap_and_vector_showcase(self) -> None:
+        """Execute heatmap_and_vector_showcase.py and verify PNG textures, vectors, and SVG XML."""
+        import xml.etree.ElementTree as ET
+
+        mod = _load_example_module("heatmap_and_vector_showcase.py")
+        for sw in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                png_path, svg_path = mod.render_showcase(tmp, software=sw)
+                self.assertTrue(png_path.is_file() and svg_path.is_file())
+                w, h, rgba = _decode_png_rgba(png_path.read_bytes())
+                self.assertEqual((w, h), (1280, 720))
+
+                # Verify Nearest heatmap region has high color variance (multi-color Viridis matrix)
+                _, mat_var = _region_stats(rgba, w, 75, 215, 390, 400, step=4)
+                self.assertGreater(mat_var, 1500.0)
+                # Verify Linear spectral field region has rich color variance
+                _, spec_var = _region_stats(rgba, w, 75, 465, 390, 650, step=4)
+                self.assertGreater(spec_var, 1500.0)
+                # Verify donut center hole (640, 388) stays dark card background (not bright wedge)
+                donut_center = _pixel_at(rgba, w, 640, 388)
+                self.assertLess(donut_center[0], 45)
+                self.assertLess(donut_center[1], 55)
+                # Verify right-panel top gradient swatch left (pink) vs right (cyan)
+                grad_left = _pixel_at(rgba, w, 905, 615)
+                grad_right = _pixel_at(rgba, w, 1190, 615)
+                self.assertGreater(grad_left[0], 180)
+                self.assertGreater(grad_right[2], 180)
+
+                svg_text = svg_path.read_text(encoding="utf-8")
+                root = ET.fromstring(svg_text)
+                self.assertTrue(root.tag.endswith("svg"))
+                self.assertIn("<linearGradient ", svg_text)
+                self.assertIn("data-gesso-image-id=\"0\"", svg_text)
+                self.assertIn("data-gesso-image-id=\"1\"", svg_text)
+                self.assertIn("<polygon ", svg_text)
+                self.assertIn("<polyline ", svg_text)
+                self.assertIn("stroke-dasharray=", svg_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

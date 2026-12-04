@@ -126,6 +126,151 @@ pub fn export_scene_svg(scene: &Scene, camera: &Camera2D, viewport: Viewport) ->
                     "  <rect x=\"{sx:.2}\" y=\"{sy:.2}\" width=\"{sw:.2}\" height=\"{sh:.2}\" rx=\"{rx:.2}\"{fill_str}{stroke_str}/>"
                 );
             }
+            DrawCmd::LinearGradientRect(c) => {
+                if !c.rect.expand(c.border_width * 0.5).intersects(frustum) {
+                    continue;
+                }
+                let [sx, sy, sw, sh] = project_rect(c.rect, camera, viewport);
+                if sw <= 0.05 || sh <= 0.05 {
+                    continue;
+                }
+                grad_id_counter += 1;
+                let gid = format!("lgrad{grad_id_counter}");
+                let rad = c.angle_deg.to_radians();
+                let dx = rad.cos();
+                let dy = rad.sin();
+                let x1 = (0.5 - dx * 0.5).clamp(0.0, 1.0);
+                let y1 = (0.5 - dy * 0.5).clamp(0.0, 1.0);
+                let x2 = (0.5 + dx * 0.5).clamp(0.0, 1.0);
+                let y2 = (0.5 + dy * 0.5).clamp(0.0, 1.0);
+                let _ = writeln!(
+                    defs,
+                    "    <linearGradient id=\"{gid}\" x1=\"{x1:.4}\" y1=\"{y1:.4}\" x2=\"{x2:.4}\" y2=\"{y2:.4}\"><stop offset=\"0%\" stop-color=\"{}\"{}/><stop offset=\"100%\" stop-color=\"{}\"{}/></linearGradient>",
+                    hex_rgb(c.start_color),
+                    opacity_attr("stop-opacity", c.start_color.a),
+                    hex_rgb(c.end_color),
+                    opacity_attr("stop-opacity", c.end_color.a),
+                );
+                let rx = (c.corner_radius * camera.zoom).clamp(0.0, (sw * 0.5).min(sh * 0.5));
+                let bw = (c.border_width * camera.zoom).max(0.0);
+                let stroke_str = if bw <= 0.0 || c.border_color.a == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        " stroke=\"{}\"{} stroke-width=\"{bw:.2}\"",
+                        hex_rgb(c.border_color),
+                        opacity_attr("stroke-opacity", c.border_color.a)
+                    )
+                };
+                let _ = writeln!(
+                    body,
+                    "  <rect x=\"{sx:.2}\" y=\"{sy:.2}\" width=\"{sw:.2}\" height=\"{sh:.2}\" rx=\"{rx:.2}\" fill=\"url(#{gid})\"{stroke_str}/>"
+                );
+            }
+            DrawCmd::ImageRect(c) => {
+                if !c.rect.expand(c.border_width * 0.5).intersects(frustum) {
+                    continue;
+                }
+                let [sx, sy, sw, sh] = project_rect(c.rect, camera, viewport);
+                if sw <= 0.05 || sh <= 0.05 {
+                    continue;
+                }
+                let rx = (c.corner_radius * camera.zoom).clamp(0.0, (sw * 0.5).min(sh * 0.5));
+                let bw = (c.border_width * camera.zoom).max(0.0);
+                let stroke_str = if bw <= 0.0 || c.border_color.a == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        " stroke=\"{}\"{} stroke-width=\"{bw:.2}\"",
+                        hex_rgb(c.border_color),
+                        opacity_attr("stroke-opacity", c.border_color.a)
+                    )
+                };
+                let _ = writeln!(
+                    body,
+                    "  <rect x=\"{sx:.2}\" y=\"{sy:.2}\" width=\"{sw:.2}\" height=\"{sh:.2}\" rx=\"{rx:.2}\" fill=\"#111827\" fill-opacity=\"0.85\"{stroke_str} data-gesso-image-id=\"{}\"/>",
+                    c.image_id.0
+                );
+            }
+            DrawCmd::VectorPath(c) => {
+                if c.points.len() < 2 {
+                    continue;
+                }
+                let mut min_x = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for &p in &c.points {
+                    if p[0].is_finite() && p[1].is_finite() {
+                        min_x = min_x.min(p[0]);
+                        max_x = max_x.max(p[0]);
+                        min_y = min_y.min(p[1]);
+                        max_y = max_y.max(p[1]);
+                    }
+                }
+                if !min_x.is_finite() {
+                    continue;
+                }
+                let bounds = WorldRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+                    .expand(c.stroke_width * 0.5 + 1.0);
+                if !bounds.intersects(frustum) {
+                    continue;
+                }
+                let mut pts_attr = String::new();
+                for (i, &p) in c.points.iter().enumerate() {
+                    if !p[0].is_finite() || !p[1].is_finite() {
+                        continue;
+                    }
+                    let sp = camera.world_to_screen(p, viewport);
+                    if i > 0 {
+                        pts_attr.push(' ');
+                    }
+                    let _ = write!(pts_attr, "{:.2},{:.2}", sp[0], sp[1]);
+                }
+                if pts_attr.is_empty() {
+                    continue;
+                }
+                let tag = if c.closed { "polygon" } else { "polyline" };
+                let fill_str = if c.closed && c.fill.a > 0 {
+                    format!(
+                        " fill=\"{}\"{}",
+                        hex_rgb(c.fill),
+                        opacity_attr("fill-opacity", c.fill.a)
+                    )
+                } else {
+                    " fill=\"none\"".to_string()
+                };
+                let sw = (c.stroke_width * camera.zoom).max(0.0);
+                let stroke_str = if sw > 0.0 && c.stroke_color.a > 0 {
+                    let dash_str = if c.dash_pattern.is_empty() {
+                        String::new()
+                    } else {
+                        let vals: Vec<String> = c
+                            .dash_pattern
+                            .iter()
+                            .copied()
+                            .filter(|v| v.is_finite() && *v > 1e-6)
+                            .map(|v| format!("{:.2}", v * camera.zoom))
+                            .collect();
+                        if vals.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" stroke-dasharray=\"{}\"", vals.join(","))
+                        }
+                    };
+                    format!(
+                        " stroke=\"{}\"{} stroke-width=\"{sw:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{dash_str}",
+                        hex_rgb(c.stroke_color),
+                        opacity_attr("stroke-opacity", c.stroke_color.a)
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    body,
+                    "  <{tag} points=\"{pts_attr}\"{fill_str}{stroke_str}/>"
+                );
+            }
             DrawCmd::CubicBezier(c) => {
                 let min_x = c.p0[0].min(c.p1[0]).min(c.p2[0]).min(c.p3[0]);
                 let max_x = c.p0[0].max(c.p1[0]).max(c.p2[0]).max(c.p3[0]);

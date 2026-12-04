@@ -6,8 +6,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
 use gesso_core::{
-    AdapterPreference, Camera2D, Color, FontFamily, HeadlessRenderer, Scene, ShaderId,
-    SparklineChartCmd, SparklineSeries, Viewport, WorldRect,
+    AdapterPreference, Camera2D, Color, FontFamily, HeadlessRenderer, ImageFilter, ImageId, Scene,
+    ShaderId, SparklineChartCmd, SparklineSeries, VectorPathCmd, Viewport, WorldRect,
 };
 use gesso_layout::{
     CanvasCard, CanvasEdge, CardMetric, CardStatus, DrapeLayoutEngine, SemanticTier,
@@ -94,6 +94,14 @@ fn decode_font_family(v: u32) -> Result<FontFamily, (i32, String)> {
         0 => Ok(FontFamily::Sans),
         1 => Ok(FontFamily::Mono),
         _ => Err((GESSO_ERR_INVALID_ARG, format!("invalid font_family {v}"))),
+    }
+}
+
+fn decode_image_filter(v: u32) -> Result<ImageFilter, (i32, String)> {
+    match v {
+        0 => Ok(ImageFilter::Linear),
+        1 => Ok(ImageFilter::Nearest),
+        _ => Err((GESSO_ERR_INVALID_ARG, format!("invalid image_filter {v}"))),
     }
 }
 
@@ -200,6 +208,61 @@ pub extern "C" fn gesso_renderer_update_shader(
         let r = unsafe { &mut *renderer };
         r.inner
             .update_shader(ShaderId(shader_id), wgsl)
+            .map_err(|e| (GESSO_ERR_RUNTIME, e))?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gesso_renderer_register_image(
+    renderer: *mut GessoRenderer,
+    width: u32,
+    height: u32,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+    filter: u32,
+    out_image_id: *mut u32,
+) -> i32 {
+    ffi_guard(|| {
+        if renderer.is_null() || rgba_ptr.is_null() || out_image_id.is_null() {
+            return Err((
+                GESSO_ERR_NULL,
+                "renderer, rgba_ptr, or out_image_id is null".to_string(),
+            ));
+        }
+        let img_filter = decode_image_filter(filter)?;
+        let rgba = unsafe { slice::from_raw_parts(rgba_ptr, rgba_len) };
+        let r = unsafe { &mut *renderer };
+        let id = r
+            .inner
+            .register_image(width, height, rgba, img_filter)
+            .map_err(|e| (GESSO_ERR_RUNTIME, e))?;
+        unsafe {
+            *out_image_id = id.0;
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gesso_renderer_update_image(
+    renderer: *mut GessoRenderer,
+    image_id: u32,
+    width: u32,
+    height: u32,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+    filter: u32,
+) -> i32 {
+    ffi_guard(|| {
+        if renderer.is_null() || rgba_ptr.is_null() {
+            return Err((GESSO_ERR_NULL, "renderer or rgba_ptr is null".to_string()));
+        }
+        let img_filter = decode_image_filter(filter)?;
+        let rgba = unsafe { slice::from_raw_parts(rgba_ptr, rgba_len) };
+        let r = unsafe { &mut *renderer };
+        r.inner
+            .update_image(ImageId(image_id), width, height, rgba, img_filter)
             .map_err(|e| (GESSO_ERR_RUNTIME, e))?;
         Ok(())
     })
@@ -638,6 +701,193 @@ pub extern "C" fn gesso_scene_push_sparkline_chart(
                 grid_lines,
                 series: series_vec,
             });
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gesso_scene_push_image_rect(
+    scene: *mut GessoScene,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    corner_radius: f64,
+    image_id: u32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    tint_rgba: u32,
+    border_width: f64,
+    border_rgba: u32,
+) -> i32 {
+    ffi_guard(|| {
+        if scene.is_null() {
+            return Err((GESSO_ERR_NULL, "scene is null".to_string()));
+        }
+        unsafe { &mut *scene }.inner.push_image_rect(
+            WorldRect::new(x, y, w, h),
+            corner_radius,
+            ImageId(image_id),
+            [u0, v0, u1, v1],
+            unpack_rgba(tint_rgba),
+            border_width,
+            unpack_rgba(border_rgba),
+        );
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gesso_scene_push_linear_gradient_rect(
+    scene: *mut GessoScene,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    corner_radius: f64,
+    start_rgba: u32,
+    end_rgba: u32,
+    angle_deg: f64,
+    border_width: f64,
+    border_rgba: u32,
+) -> i32 {
+    ffi_guard(|| {
+        if scene.is_null() {
+            return Err((GESSO_ERR_NULL, "scene is null".to_string()));
+        }
+        unsafe { &mut *scene }.inner.push_linear_gradient_rect(
+            WorldRect::new(x, y, w, h),
+            corner_radius,
+            unpack_rgba(start_rgba),
+            unpack_rgba(end_rgba),
+            angle_deg,
+            border_width,
+            unpack_rgba(border_rgba),
+        );
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gesso_scene_push_vector_path(
+    scene: *mut GessoScene,
+    xy_ptr: *const f64,
+    point_count: usize,
+    closed: u32,
+    fill_rgba: u32,
+    stroke_width: f64,
+    stroke_rgba: u32,
+    dash_ptr: *const f64,
+    dash_count: usize,
+) -> i32 {
+    ffi_guard(|| {
+        if scene.is_null() {
+            return Err((GESSO_ERR_NULL, "scene is null".to_string()));
+        }
+        if point_count > 0 && xy_ptr.is_null() {
+            return Err((GESSO_ERR_NULL, "xy_ptr is null".to_string()));
+        }
+        if dash_count > 0 && dash_ptr.is_null() {
+            return Err((GESSO_ERR_NULL, "dash_ptr is null".to_string()));
+        }
+        let coords = if point_count > 0 {
+            unsafe { slice::from_raw_parts(xy_ptr, point_count * 2) }
+        } else {
+            &[]
+        };
+        let mut points = Vec::with_capacity(point_count);
+        for pair in coords.chunks_exact(2) {
+            points.push([pair[0], pair[1]]);
+        }
+        let dash_pattern = if dash_count > 0 {
+            unsafe { slice::from_raw_parts(dash_ptr, dash_count) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        unsafe { &mut *scene }.inner.push_vector_path(VectorPathCmd {
+            points,
+            closed: closed != 0,
+            fill: unpack_rgba(fill_rgba),
+            stroke_color: unpack_rgba(stroke_rgba),
+            stroke_width: stroke_width.max(0.0),
+            dash_pattern,
+        });
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gesso_scene_push_arc(
+    scene: *mut GessoScene,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    start_angle_rad: f64,
+    sweep_angle_rad: f64,
+    stroke_width: f64,
+    color_rgba: u32,
+    dash_ptr: *const f64,
+    dash_count: usize,
+) -> i32 {
+    ffi_guard(|| {
+        if scene.is_null() {
+            return Err((GESSO_ERR_NULL, "scene is null".to_string()));
+        }
+        if dash_count > 0 && dash_ptr.is_null() {
+            return Err((GESSO_ERR_NULL, "dash_ptr is null".to_string()));
+        }
+        let dash_pattern = if dash_count > 0 {
+            unsafe { slice::from_raw_parts(dash_ptr, dash_count) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        unsafe { &mut *scene }.inner.push_arc(
+            [cx, cy],
+            radius,
+            start_angle_rad,
+            sweep_angle_rad,
+            stroke_width,
+            unpack_rgba(color_rgba),
+            dash_pattern,
+        );
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gesso_scene_push_ring_sector(
+    scene: *mut GessoScene,
+    cx: f64,
+    cy: f64,
+    inner_radius: f64,
+    outer_radius: f64,
+    start_angle_rad: f64,
+    sweep_angle_rad: f64,
+    fill_rgba: u32,
+    stroke_width: f64,
+    stroke_rgba: u32,
+) -> i32 {
+    ffi_guard(|| {
+        if scene.is_null() {
+            return Err((GESSO_ERR_NULL, "scene is null".to_string()));
+        }
+        unsafe { &mut *scene }.inner.push_ring_sector(
+            [cx, cy],
+            inner_radius,
+            outer_radius,
+            start_angle_rad,
+            sweep_angle_rad,
+            unpack_rgba(fill_rgba),
+            stroke_width,
+            unpack_rgba(stroke_rgba),
+        );
         Ok(())
     })
 }
@@ -1363,6 +1613,247 @@ fn gesso_fragment(uv: vec2<f32>, _local_px: vec2<f32>, u: GessoUniforms) -> vec4
         gesso_workspace_destroy(ws);
         gesso_scene_destroy(chart_scene);
         gesso_scene_destroy(scene);
+        gesso_renderer_destroy(ffi_r);
+    }
+
+    #[test]
+    fn spec015_c_abi_image_and_vector_parity() {
+        let mut ffi_r: *mut GessoRenderer = std::ptr::null_mut();
+        assert_eq!(gesso_renderer_create(1, &mut ffi_r), GESSO_OK);
+        let mut rust_r = HeadlessRenderer::new(AdapterPreference::SoftwareFallback).unwrap();
+
+        let tex: [u8; 16] = [
+            255, 64, 32, 255, 32, 220, 128, 255, // row 0
+            56, 189, 248, 255, 248, 250, 252, 255, // row 1
+        ];
+        let mut ffi_img = 0u32;
+        assert_eq!(
+            gesso_renderer_register_image(ffi_r, 2, 2, tex.as_ptr(), tex.len(), 1, &mut ffi_img),
+            GESSO_OK
+        );
+        let rust_img = rust_r
+            .register_image(2, 2, &tex, ImageFilter::Nearest)
+            .unwrap();
+        assert_eq!(ffi_img, rust_img.0);
+
+        // Null / invalid argument checks
+        assert_eq!(
+            gesso_renderer_register_image(
+                ffi_r,
+                2,
+                2,
+                std::ptr::null(),
+                tex.len(),
+                1,
+                &mut ffi_img
+            ),
+            GESSO_ERR_NULL
+        );
+        assert_eq!(
+            gesso_renderer_register_image(ffi_r, 2, 2, tex.as_ptr(), tex.len(), 9, &mut ffi_img),
+            GESSO_ERR_INVALID_ARG
+        );
+
+        let ffi_scene = gesso_scene_create(0x0B10_20FF);
+        let mut rust_scene = Scene::new(Color::from_hex(0x0B1020));
+
+        assert_eq!(
+            gesso_scene_push_linear_gradient_rect(
+                ffi_scene,
+                -140.0,
+                -100.0,
+                280.0,
+                36.0,
+                8.0,
+                0x0EA5_E9FF,
+                0x6366_F1FF,
+                0.0,
+                1.0,
+                0x38BD_F8FF,
+            ),
+            GESSO_OK
+        );
+        rust_scene.push_linear_gradient_rect(
+            WorldRect::new(-140.0, -100.0, 280.0, 36.0),
+            8.0,
+            Color::from_hex(0x0EA5E9),
+            Color::from_hex(0x6366F1),
+            0.0,
+            1.0,
+            Color::from_hex(0x38BDF8),
+        );
+
+        assert_eq!(
+            gesso_scene_push_image_rect(
+                ffi_scene,
+                -140.0,
+                -48.0,
+                120.0,
+                120.0,
+                14.0,
+                ffi_img,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                0xFFFF_FFFF,
+                2.0,
+                0x94A3_B8FF,
+            ),
+            GESSO_OK
+        );
+        rust_scene.push_image_rect(
+            WorldRect::new(-140.0, -48.0, 120.0, 120.0),
+            14.0,
+            rust_img,
+            [0.0, 0.0, 1.0, 1.0],
+            Color::rgb(255, 255, 255),
+            2.0,
+            Color::from_hex(0x94A3B8),
+        );
+
+        let poly_xy: [f64; 12] = [
+            10.0, -40.0, 60.0, -40.0, 60.0, 0.0, 110.0, 0.0, 110.0, 40.0, 10.0, 40.0,
+        ];
+        let dash: [f64; 2] = [8.0, 5.0];
+        assert_eq!(
+            gesso_scene_push_vector_path(
+                ffi_scene,
+                poly_xy.as_ptr(),
+                6,
+                1,
+                0x22C5_5ECC,
+                2.0,
+                0xF8FA_FCFF,
+                dash.as_ptr(),
+                2,
+            ),
+            GESSO_OK
+        );
+        rust_scene.push_polygon(
+            vec![
+                [10.0, -40.0],
+                [60.0, -40.0],
+                [60.0, 0.0],
+                [110.0, 0.0],
+                [110.0, 40.0],
+                [10.0, 40.0],
+            ],
+            Color::from_hex(0x22C55E).with_alpha(0xCC),
+            2.0,
+            Color::from_hex(0xF8FAFC),
+            vec![8.0, 5.0],
+        );
+
+        assert_eq!(
+            gesso_scene_push_ring_sector(
+                ffi_scene,
+                65.0,
+                65.0,
+                20.0,
+                42.0,
+                -std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI * 1.25,
+                0xF59E_0BFF,
+                1.5,
+                0x0F17_2AFF,
+            ),
+            GESSO_OK
+        );
+        rust_scene.push_ring_sector(
+            [65.0, 65.0],
+            20.0,
+            42.0,
+            -std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI * 1.25,
+            Color::from_hex(0xF59E0B),
+            1.5,
+            Color::from_hex(0x0F172A),
+        );
+
+        assert_eq!(
+            gesso_scene_push_arc(
+                ffi_scene,
+                65.0,
+                65.0,
+                50.0,
+                0.0,
+                std::f64::consts::PI,
+                2.5,
+                0x38BD_F8FF,
+                dash.as_ptr(),
+                2,
+            ),
+            GESSO_OK
+        );
+        rust_scene.push_arc(
+            [65.0, 65.0],
+            50.0,
+            0.0,
+            std::f64::consts::PI,
+            2.5,
+            Color::from_hex(0x38BDF8),
+            vec![8.0, 5.0],
+        );
+
+        let w = 320u32;
+        let h = 240u32;
+        let mut ffi_rgba = vec![0u8; (w * h * 4) as usize];
+        assert_eq!(
+            gesso_renderer_render_rgba(
+                ffi_r,
+                ffi_scene,
+                0.0,
+                0.0,
+                1.0,
+                w,
+                h,
+                0.0,
+                ffi_rgba.as_mut_ptr(),
+                ffi_rgba.len(),
+            ),
+            GESSO_OK
+        );
+        let rust_frame = rust_r
+            .render(&rust_scene, &Camera2D::new([0.0, 0.0], 1.0), Viewport::new(w, h))
+            .unwrap();
+        assert_eq!(
+            ffi_rgba, rust_frame.rgba,
+            "FFI and native Rust renders must match byte-for-byte"
+        );
+
+        // In-place update_image parity
+        let tex2: [u8; 16] = [
+            16, 185, 129, 255, 16, 185, 129, 255, 16, 185, 129, 255, 16, 185, 129, 255,
+        ];
+        assert_eq!(
+            gesso_renderer_update_image(ffi_r, ffi_img, 2, 2, tex2.as_ptr(), tex2.len(), 1),
+            GESSO_OK
+        );
+        rust_r
+            .update_image(rust_img, 2, 2, &tex2, ImageFilter::Nearest)
+            .unwrap();
+        assert_eq!(
+            gesso_renderer_render_rgba(
+                ffi_r,
+                ffi_scene,
+                0.0,
+                0.0,
+                1.0,
+                w,
+                h,
+                0.0,
+                ffi_rgba.as_mut_ptr(),
+                ffi_rgba.len(),
+            ),
+            GESSO_OK
+        );
+        let rust_frame2 = rust_r
+            .render(&rust_scene, &Camera2D::new([0.0, 0.0], 1.0), Viewport::new(w, h))
+            .unwrap();
+        assert_eq!(ffi_rgba, rust_frame2.rgba);
+
+        gesso_scene_destroy(ffi_scene);
         gesso_renderer_destroy(ffi_r);
     }
 }

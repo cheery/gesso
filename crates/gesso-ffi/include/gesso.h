@@ -24,6 +24,10 @@ extern "C" {
 #define GESSO_FONT_SANS 0u
 #define GESSO_FONT_MONO 1u
 
+/* Image texture filter constants. */
+#define GESSO_IMAGE_FILTER_LINEAR  0u
+#define GESSO_IMAGE_FILTER_NEAREST 1u
+
 /* Card status constants. */
 #define GESSO_STATUS_RUNNING 0u
 #define GESSO_STATUS_FROZEN  1u
@@ -59,6 +63,26 @@ int32_t gesso_renderer_update_shader(
     GessoRenderer *renderer,
     uint32_t shader_id,
     const char *wgsl_fragment_utf8
+);
+
+int32_t gesso_renderer_register_image(
+    GessoRenderer *renderer,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *rgba_ptr,
+    size_t rgba_len,
+    uint32_t filter,
+    uint32_t *out_image_id
+);
+
+int32_t gesso_renderer_update_image(
+    GessoRenderer *renderer,
+    uint32_t image_id,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *rgba_ptr,
+    size_t rgba_len,
+    uint32_t filter
 );
 
 int32_t gesso_renderer_measure_text(
@@ -210,6 +234,75 @@ int32_t gesso_scene_push_sparkline_chart(
     const uint32_t *stroke_rgbas,
     const uint32_t *fill_rgbas,
     const double *stroke_widths
+);
+
+int32_t gesso_scene_push_image_rect(
+    GessoScene *scene,
+    double x,
+    double y,
+    double w,
+    double h,
+    double corner_radius,
+    uint32_t image_id,
+    float u0,
+    float v0,
+    float u1,
+    float v1,
+    uint32_t tint_rgba,
+    double border_width,
+    uint32_t border_rgba
+);
+
+int32_t gesso_scene_push_linear_gradient_rect(
+    GessoScene *scene,
+    double x,
+    double y,
+    double w,
+    double h,
+    double corner_radius,
+    uint32_t start_rgba,
+    uint32_t end_rgba,
+    double angle_deg,
+    double border_width,
+    uint32_t border_rgba
+);
+
+int32_t gesso_scene_push_vector_path(
+    GessoScene *scene,
+    const double *xy_ptr,
+    size_t point_count,
+    uint32_t closed,
+    uint32_t fill_rgba,
+    double stroke_width,
+    uint32_t stroke_rgba,
+    const double *dash_ptr,
+    size_t dash_count
+);
+
+int32_t gesso_scene_push_arc(
+    GessoScene *scene,
+    double cx,
+    double cy,
+    double radius,
+    double start_angle_rad,
+    double sweep_angle_rad,
+    double stroke_width,
+    uint32_t color_rgba,
+    const double *dash_ptr,
+    size_t dash_count
+);
+
+int32_t gesso_scene_push_ring_sector(
+    GessoScene *scene,
+    double cx,
+    double cy,
+    double inner_radius,
+    double outer_radius,
+    double start_angle_rad,
+    double sweep_angle_rad,
+    uint32_t fill_rgba,
+    double stroke_width,
+    uint32_t stroke_rgba
 );
 
 int32_t gesso_scene_push_clip(GessoScene *scene, double x, double y, double w, double h);

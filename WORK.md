@@ -4,14 +4,9 @@
 
 ## Now
 
-*(Empty — pull `WRK-019` after reviewing/committing `WRK-018`.)*
+*(Empty — pull `WRK-020` after reviewing/committing `WRK-019`.)*
 
 ## Next
-
-### WRK-019 — Canvas-scale spatial editing: multi-select, card grouping/frames, snap guides & live-code selection/undo
-- **Because:** Working with 15–100+ cards and authoring WGSL/code inside `Micro` cards requires marquee/`Shift+Click` multi-select, cluster frames with semantic zoom, alignment guides, and text selection plus undo/redo.
-- **Postcondition:** `gesso-layout` and `gesso-window` support multi-card selection & bulk move, labeled group frames, snap-to-alignment guides, and `Shift+Arrows`/drag text selection + undo/redo inside `CodeEditor`, verified by headless state-machine tests and golden renders.
-- **Spec:** Pending (author spec 017 before pulling)
 
 ### WRK-020 — 1,000+ card scale (spatial grid index + SDF instancing), Python packaging & root README
 - **Because:** Sustaining 60 FPS across 1,000+ card canvases requires sub-linear spatial indexing and instanced GPU draw submission, and clean packaging plus a visual root README makes Gesso directly installable and discoverable.
@@ -19,6 +14,12 @@
 - **Spec:** Pending (author spec 018 before pulling)
 
 ## Done
+
+### WRK-019 — Canvas-scale spatial editing: multi-select, card grouping/frames, snap guides & live-code selection/undo
+- **Because:** Working with 15–100+ cards and authoring WGSL/code inside `Micro` cards requires marquee/`Shift+Click` multi-select, cluster frames with semantic zoom, alignment guides, and text selection plus undo/redo.
+- **Postcondition:** `gesso-layout` and `gesso-window` support multi-card selection & bulk move, labeled group frames, snap-to-alignment guides, and `Shift+Arrows`/drag text selection + undo/redo inside `CodeEditor`, verified by headless state-machine tests and golden renders.
+- **Spec:** `specs/017-canvas-spatial-editing-and-code-selection-undo.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release` (70/70 Rust tests passed, 0 warnings, covering all 5 SPEC-017 worked examples: multi-select `Shift+Click` / marquee / `Ctrl+A` / rigid bulk move, labeled `CardGroup` frames with semantic zoom + header drag + optional JSON layout persistence backwards-compatible with v1 snapshots, deterministic `f64` edge & center snap alignment solver + dashed `SnapGuide` rendering, Unicode-safe multi-line `CodeSelection` + atomic-paste 128-step `CodeHistory` undo/redo triggering live WGSL recompile, and Intel Arc Vulkan + Mesa `llvmpipe` golden renders), `python3 -m unittest discover -s python/tests -v` (11/11 Python tests passed), `python3 tools/gate.py` (8/8 passed), and visual inspection of `macro_groups` and `micro_editing_selection_and_snap` PNGs. Added `crates/gesso-layout/src/edit.rs`, `CodeSelection`/`CodeHistory`/`emit_code_pane_with_selection` in `crates/gesso-layout/src/code.rs`, multi-select/group/snap/selection/undo APIs in `crates/gesso-layout/src/card.rs`, group persistence in `crates/gesso-layout/src/persist.rs`, and full interactive wiring (`Shift+Click`, `Shift+Drag` marquee, `Alt` snap bypass, `Ctrl+A`/`Ctrl+G`/`Ctrl+Shift+G`, group header drag & double-click focus, `Shift+Arrows`/drag text selection, `Ctrl+Z`/`Ctrl+Shift+Z`/`Ctrl+Y`) in `crates/gesso-window/src/lib.rs`.
 
 ### WRK-018 — Bidirectional interactive Python spatial notebooks (`gesso.show` v2)
 - **Because:** `gesso_watch` currently hot-reloads one-way on file save; streaming canvas interactions (clicks, drags, sliders, text edits) back to a live Python process turns Gesso into a GPU-native spatial notebook framework.

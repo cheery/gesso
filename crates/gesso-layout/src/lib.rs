@@ -3,6 +3,7 @@
 pub mod bridge;
 pub mod card;
 pub mod code;
+pub mod edit;
 pub mod nav;
 pub mod persist;
 pub mod zoom;
@@ -14,9 +15,16 @@ pub use card::{
     STATUS_SHADER_WGSL, SolvedCardLayout, SpatialWorkspace,
 };
 pub use code::{
-    CODE_FONT_SIZE, CODE_LINE_HEIGHT, CodeCursor, CodeLanguage, StyledSpan, TokenKind,
-    cursor_from_world_point, emit_code_pane, gutter_width, max_scroll_line, mono_char_advance,
-    tokenize_line, visible_line_count,
+    CODE_FONT_SIZE, CODE_LINE_HEIGHT, CodeCursor, CodeHistory, CodeLanguage, CodeSelection,
+    CodeSnapshot, MAX_UNDO_STEPS, StyledSpan, TokenKind, cursor_from_world_point, emit_code_pane,
+    emit_code_pane_with_selection, gutter_width, max_scroll_line, mono_char_advance, tokenize_line,
+    visible_line_count,
+};
+pub use edit::{
+    CardGroup, GROUP_ACCENT_PALETTE, GROUP_DEFAULT_PADDING, GROUP_HEADER_HEIGHT,
+    GROUP_MACRO_ZOOM_THRESHOLD, SNAP_THRESHOLD_PX, SnapAxis, SnapGuide, SnapKind, SnapResult,
+    compute_snap_for_rect, emit_marquee, emit_multi_selection_bounds, emit_snap_guides,
+    rect_from_drag_points, rect_intersects,
 };
 pub use drape_core::solver::{LayoutHistory, SolverConfig, verify_hard_invariants};
 pub use drape_core::types::{LayoutRect, LayoutResult, NodeRole, Topology, UiNode, UiTree};
@@ -25,7 +33,7 @@ pub use nav::{
     emit_search_palette,
 };
 pub use persist::{
-    CameraLayoutEntry, CardLayoutEntry, JsonValue, LAYOUT_SNAPSHOT_VERSION,
+    CameraLayoutEntry, CardGroupEntry, CardLayoutEntry, JsonValue, LAYOUT_SNAPSHOT_VERSION,
     MIN_PERSISTED_CARD_HEIGHT, MIN_PERSISTED_CARD_WIDTH, WorkspaceLayoutSnapshot,
     encode_json_string, format_json_f64, parse_json,
 };
@@ -1433,6 +1441,367 @@ fn gesso_fragment(_uv: vec2<f32>, _p: vec2<f32>, _u: GessoUniforms) -> vec4<f32>
             if dump && pref == AdapterPreference::Auto {
                 let _ = std::fs::create_dir_all("outputs/wrk014");
                 let _ = frame.write_png("outputs/wrk014/syntax_code_cards.png");
+            }
+        }
+    }
+
+    /// SPEC-017 Example 1: Multi-select (`Shift+Click`), marquee intersection, and rigid bulk move.
+    #[test]
+    fn spec017_example_1_multi_select_marquee_and_bulk_move() {
+        let mut ws = SpatialWorkspace::new();
+        ws.cards.push(CanvasCard::new("a", "Card A", "sub", WorldRect::new(0.0, 0.0, 260.0, 180.0), CardStatus::Running));
+        ws.cards.push(CanvasCard::new("b", "Card B", "sub", WorldRect::new(340.0, 0.0, 260.0, 180.0), CardStatus::Running));
+        ws.cards.push(CanvasCard::new("c", "Card C", "sub", WorldRect::new(0.0, 260.0, 260.0, 180.0), CardStatus::Frozen));
+        ws.cards.push(CanvasCard::new("d", "Card D", "sub", WorldRect::new(340.0, 260.0, 260.0, 180.0), CardStatus::Frozen));
+
+        // Shift+Click toggles a and c
+        ws.toggle_select(0);
+        ws.toggle_select(2);
+        assert_eq!(ws.selected_indices(), vec![0, 2]);
+        assert!(ws.is_card_selected(0) && ws.is_card_selected(2) && !ws.is_card_selected(1));
+
+        // Non-additive marquee across top row selects [0, 1]
+        let top_marquee = rect_from_drag_points([500.0, 100.0], [-20.0, -10.0]);
+        assert_eq!(ws.select_in_marquee(top_marquee, false), vec![0, 1]);
+
+        // Additive marquee over card d yields [0, 1, 3]
+        let d_marquee = WorldRect::new(350.0, 270.0, 80.0, 80.0);
+        assert_eq!(ws.select_in_marquee(d_marquee, true), vec![0, 1, 3]);
+
+        // Rigid bulk translate shifts a, b, d by exact (45, -30) and leaves c untouched
+        ws.translate_selected(45.0, -30.0);
+        assert_eq!(ws.cards[0].rect, WorldRect::new(45.0, -30.0, 260.0, 180.0));
+        assert_eq!(ws.cards[1].rect, WorldRect::new(385.0, -30.0, 260.0, 180.0));
+        assert_eq!(ws.cards[2].rect, WorldRect::new(0.0, 260.0, 260.0, 180.0));
+        assert_eq!(ws.cards[3].rect, WorldRect::new(385.0, 230.0, 260.0, 180.0));
+
+        // Ctrl+A selects all, clear_selection empties both fields
+        ws.select_all();
+        assert_eq!(ws.selected_indices(), vec![0, 1, 2, 3]);
+        ws.clear_selection();
+        assert!(ws.selected_indices().is_empty());
+        assert_eq!(ws.selected_card, None);
+    }
+
+    /// SPEC-017 Example 2: Labeled card group frames, header hit-test/drag, ungroup, and JSON persistence.
+    #[test]
+    fn spec017_example_2_card_groups_and_persistence_round_trip() {
+        let mut ws = SpatialWorkspace::new();
+        ws.cards.push(CanvasCard::new("a", "Ingest", "sub", WorldRect::new(-200.0, -100.0, 300.0, 220.0), CardStatus::Running));
+        ws.cards.push(CanvasCard::new("b", "Compute", "sub", WorldRect::new(160.0, -100.0, 300.0, 220.0), CardStatus::Running));
+        ws.cards.push(CanvasCard::new("c", "Sink", "sub", WorldRect::new(600.0, 200.0, 300.0, 220.0), CardStatus::Frozen));
+
+        ws.select_single(0);
+        ws.toggle_select(1);
+        let g_idx = ws
+            .group_selected(Some("Compute Cluster".into()), Some(Color::from_hex(0x38BDF8)))
+            .expect("group must be created");
+        assert_eq!(g_idx, 0);
+        let gb = ws.group_bounds(0).expect("group bounds must exist");
+        assert!(gb.x < -200.0 && gb.right() > 460.0);
+        assert!(gb.y < -100.0 - GROUP_HEADER_HEIGHT && gb.bottom() > 120.0);
+
+        // Header hit-test hits top header strip cleanly
+        let hdr = CardGroup::header_rect(gb);
+        assert_eq!(
+            ws.hit_test_group_header([hdr.x + 24.0, hdr.y + 12.0]),
+            Some(0)
+        );
+
+        // Dragging group translates both member cards rigidly and leaves `c` untouched
+        ws.translate_group(0, 120.0, 60.0);
+        assert_eq!(ws.cards[0].rect.x, -80.0);
+        assert_eq!(ws.cards[0].rect.y, -40.0);
+        assert_eq!(ws.cards[1].rect.x, 280.0);
+        assert_eq!(ws.cards[1].rect.y, -40.0);
+        assert_eq!(ws.cards[2].rect.x, 600.0);
+
+        // Export & re-import JSON snapshot preserving groups cleanly
+        let cam = Camera2D::new([100.0, 50.0], 0.75);
+        let json = ws.export_layout_json(&cam);
+        assert!(json.contains("\"groups\": ["));
+        assert!(json.contains("Compute Cluster"));
+
+        let mut ws2 = SpatialWorkspace::new();
+        ws2.cards.push(CanvasCard::new("a", "Ingest", "sub", WorldRect::new(0.0, 0.0, 300.0, 220.0), CardStatus::Running));
+        ws2.cards.push(CanvasCard::new("b", "Compute", "sub", WorldRect::new(0.0, 0.0, 300.0, 220.0), CardStatus::Running));
+        ws2.cards.push(CanvasCard::new("c", "Sink", "sub", WorldRect::new(0.0, 0.0, 300.0, 220.0), CardStatus::Frozen));
+        let restored = ws2.import_layout_json(&json).expect("import with groups must succeed");
+        assert!((restored.zoom - 0.75).abs() < 1e-9);
+        assert_eq!(ws2.groups.len(), 1);
+        assert_eq!(ws2.groups[0].title, "Compute Cluster");
+        assert_eq!(ws2.groups[0].card_ids, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(ws2.cards[0].rect.x, -80.0);
+
+        // Legacy v1 layout JSON without `"groups"` still imports cleanly
+        let legacy = r#"{"version":1,"camera":{"cx":0,"cy":0,"zoom":1},"cards":[{"id":"a","x":10,"y":20,"w":300,"h":220}]}"#;
+        ws2.import_layout_json(legacy).expect("legacy v1 JSON must stay compatible");
+        assert_eq!(ws2.cards[0].rect.x, 10.0);
+
+        // Ungroup removes selected members and prunes empty group
+        ws.select_single(0);
+        ws.toggle_select(1);
+        assert_eq!(ws.ungroup_selected(), 2);
+        assert!(ws.groups.is_empty());
+    }
+
+    /// SPEC-017 Example 3: Deterministic `f64` edge & center snap alignment solver.
+    #[test]
+    fn spec017_example_3_deterministic_snap_alignment_solver() {
+        let peer = WorldRect::new(400.0, 100.0, 320.0, 240.0); // right=720, cx=560, bottom=340, cy=220
+
+        // 1. Left & top edge snap within threshold 8.0
+        let cand_edge = WorldRect::new(404.5, 96.0, 300.0, 240.0);
+        let res = compute_snap_for_rect(cand_edge, &[peer], 8.0);
+        assert!((res.dx + 4.5).abs() < 1e-9, "expected dx=-4.5, got {}", res.dx);
+        assert!((res.dy - 4.0).abs() < 1e-9, "expected dy=+4.0, got {}", res.dy);
+        assert_eq!(res.guides.len(), 2);
+        assert!(res.guides.iter().any(|g| g.axis == SnapAxis::Vertical && g.kind == SnapKind::Edge && (g.coord - 400.0).abs() < 1e-9));
+        assert!(res.guides.iter().any(|g| g.axis == SnapAxis::Horizontal && g.kind == SnapKind::Edge && (g.coord - 100.0).abs() < 1e-9));
+
+        // 2. Horizontal center-axis snap (`cand_cx = 563.0` near `peer_cx = 560.0`)
+        let cand_center = WorldRect::new(413.0, 420.0, 300.0, 200.0);
+        let res_c = compute_snap_for_rect(cand_center, &[peer], 8.0);
+        assert!((res_c.dx + 3.0).abs() < 1e-9, "expected dx=-3.0, got {}", res_c.dx);
+        assert!((res_c.dy).abs() < 1e-9);
+        assert_eq!(res_c.guides.len(), 1);
+        assert_eq!(res_c.guides[0].axis, SnapAxis::Vertical);
+        assert_eq!(res_c.guides[0].kind, SnapKind::Center);
+        assert!((res_c.guides[0].coord - 560.0).abs() < 1e-9);
+
+        // 3. Far away (> threshold) -> zero snap, zero guides
+        let cand_far = WorldRect::new(20.0, 600.0, 300.0, 200.0);
+        let res_far = compute_snap_for_rect(cand_far, &[peer], 8.0);
+        assert_eq!(res_far.dx, 0.0);
+        assert_eq!(res_far.dy, 0.0);
+        assert!(res_far.guides.is_empty());
+    }
+
+    /// SPEC-017 Example 4: Live-code Unicode-safe multi-line selection, clipboard replacement & undo/redo.
+    #[test]
+    fn spec017_example_4_live_code_selection_and_undo_redo() {
+        let mut card = CanvasCard::new(
+            "wgsl",
+            "wgsl::edit",
+            "live WGSL",
+            WorldRect::new(0.0, 0.0, 440.0, 380.0),
+            CardStatus::Running,
+        );
+        card.set_shader_source("// αβγ shader\nlet a = 1.0;\nlet b = 2.0;\nreturn vec4(a, b, 0.5, 1.0);");
+        card.shader_dirty = false;
+
+        // Place caret at line 0 col 3 (`α`), Shift+Right 3 times -> selects exact `"αβγ"`
+        card.set_cursor(0, 3);
+        card.move_cursor_right_ext(true);
+        card.move_cursor_right_ext(true);
+        card.move_cursor_right_ext(true);
+        assert_eq!(card.selected_code_text().as_deref(), Some("αβγ"));
+        assert_eq!(card.code_copy_selection_or_all(), "αβγ");
+
+        // Extend down one line -> selects `"αβγ shader\nlet a "`
+        card.move_cursor_down_ext(true);
+        assert_eq!(card.selected_code_text().as_deref(), Some("αβγ shader\nlet a "));
+
+        // Replace multi-line selection with a multi-line paste (1 atomic undo transaction!)
+        card.edit_insert_str("omega\nlet x = ");
+        assert!(card.shader_dirty, "replacing selection must mark live WGSL dirty");
+        assert_eq!(card.code_lines[0], "// omega");
+        assert_eq!(card.code_lines[1], "let x = = 1.0;");
+        assert!(card.code_selection().is_none());
+
+        // Single undo restores exact pre-paste buffer AND selection!
+        card.shader_dirty = false;
+        assert!(card.edit_undo());
+        assert!(card.shader_dirty, "undo must mark live WGSL dirty for recompile");
+        assert_eq!(card.code_lines[0], "// αβγ shader");
+        assert_eq!(card.code_lines[1], "let a = 1.0;");
+        assert_eq!(card.selected_code_text().as_deref(), Some("αβγ shader\nlet a "));
+
+        // Single redo restores the pasted buffer cleanly
+        assert!(card.edit_redo());
+        assert_eq!(card.code_lines[0], "// omega");
+        assert_eq!(card.code_lines[1], "let x = = 1.0;");
+
+        // Ctrl+A + Backspace clears buffer, Undo restores it completely
+        card.select_all_code();
+        assert_eq!(
+            card.selected_code_text().as_deref(),
+            Some("// omega\nlet x = = 1.0;\nlet b = 2.0;\nreturn vec4(a, b, 0.5, 1.0);")
+        );
+        card.edit_backspace();
+        assert_eq!(card.code_lines, vec![String::new()]);
+        assert!(card.edit_undo());
+        assert_eq!(card.code_lines.len(), 4);
+        assert_eq!(card.code_lines[0], "// omega");
+    }
+
+    /// SPEC-017 Example 5: Headless golden renders of labeled groups (Macro + Micro), multi-select,
+    /// dashed snap guides, marquee box, and active multi-line code selection on Auto + SoftwareFallback.
+    #[test]
+    fn spec017_example_5_headless_golden_spatial_editing_and_code_selection() {
+        let mut engine = load_test_engine();
+        let vp = Viewport::new(1280, 720);
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let status_id = renderer.register_shader(STATUS_SHADER_WGSL).unwrap();
+
+            // 1. Macro cluster overview with 2 labeled CardGroup frames + multi-select + marquee
+            let mut ws_macro = SpatialWorkspace::new();
+            let specs = [
+                ("in_a", "ingest::kafka", -620.0, -240.0, CardStatus::Running),
+                ("in_b", "ingest::nats", -620.0, 60.0, CardStatus::Running),
+                ("tr_a", "proc::filter", -140.0, -240.0, CardStatus::Running),
+                ("tr_b", "proc::window", -140.0, 60.0, CardStatus::Frozen),
+                ("sk_a", "store::iceberg", 360.0, -90.0, CardStatus::Running),
+            ];
+            for (id, title, x, y, st) in specs {
+                let mut c = CanvasCard::new(id, title, "cluster node", WorldRect::new(x, y, 360.0, 230.0), st);
+                c.shader_id = Some(status_id);
+                ws_macro.cards.push(c);
+            }
+            ws_macro.edges = vec![
+                CanvasEdge { from: 0, to: 2, color: Color::from_hex(0x38BDF8), thickness: 3.0 },
+                CanvasEdge { from: 1, to: 3, color: Color::from_hex(0x38BDF8), thickness: 3.0 },
+                CanvasEdge { from: 2, to: 4, color: Color::from_hex(0x22C55E), thickness: 3.0 },
+                CanvasEdge { from: 3, to: 4, color: Color::from_hex(0x22C55E), thickness: 3.0 },
+            ];
+            ws_macro.groups.push(CardGroup::new(
+                "g_ingest",
+                "INGEST CLUSTER",
+                Color::from_hex(0x38BDF8),
+                vec!["in_a".into(), "in_b".into()],
+            ));
+            ws_macro.groups.push(CardGroup::new(
+                "g_compute",
+                "STREAM COMPUTE",
+                Color::from_hex(0xA855F7),
+                vec!["tr_a".into(), "tr_b".into(), "sk_a".into()],
+            ));
+            ws_macro.select_single(0);
+            ws_macro.toggle_select(1);
+            ws_macro.active_marquee = Some(WorldRect::new(-690.0, -320.0, 480.0, 660.0));
+
+            let cam_macro = Camera2D::new([40.0, -10.0], 0.45);
+            let mut scene_macro = Scene::new(Color::from_hex(0x0B1020));
+            ws_macro.solve_and_emit(&mut engine, &cam_macro, &mut scene_macro);
+            let f_macro = renderer.render_at_time(&scene_macro, &cam_macro, vp, 1.0).unwrap();
+            assert!(f_macro.encode_png().unwrap().starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            // 2. Micro editing view: labeled group frame + active snap guides + multi-line WGSL selection
+            let mut ws_micro = SpatialWorkspace::new();
+            let mut c0 = CanvasCard::new(
+                "shader",
+                "wgsl::harmonic",
+                "live WGSL · Shift+Arrows selection",
+                WorldRect::new(-470.0, -210.0, 440.0, 420.0),
+                CardStatus::Running,
+            );
+            c0.badges = vec!["live wgsl".into()];
+            c0.metrics = vec![
+                CardMetric::new("UNDO", "ready", Color::from_hex(0x38BDF8)),
+                CardMetric::new("SEL", "3 lines", Color::from_hex(0x22C55E)),
+            ];
+            c0.set_shader_source(LIVE_PLASMA_SHADER_WGSL);
+            c0.set_cursor(1, 4);
+            c0.move_cursor_down_ext(true);
+            c0.move_cursor_down_ext(true);
+            c0.move_cursor_end_ext(true);
+
+            let mut c1 = CanvasCard::new(
+                "peer",
+                "node::aligned",
+                "snapped top + center guide",
+                WorldRect::new(40.0, -210.0, 420.0, 420.0),
+                CardStatus::Running,
+            );
+            c1.shader_id = Some(status_id);
+            c1.badges = vec!["snapped".into()];
+            c1.metrics = vec![
+                CardMetric::new("TOP", "-210.0", Color::from_hex(0xF472B6)),
+                CardMetric::new("SNAP", "0.0 px", Color::from_hex(0x38BDF8)),
+            ];
+            c1.code_lines = vec![
+                "// Aligned with wgsl::harmonic".into(),
+                "{ \"snap_top\": -210.0, \"group\": \"SHADER LAB\" }".into(),
+            ];
+
+            ws_micro.cards = vec![c0, c1];
+            ws_micro.edges = vec![CanvasEdge {
+                from: 0,
+                to: 1,
+                color: Color::from_hex(0x38BDF8),
+                thickness: 3.0,
+            }];
+            ws_micro.groups.push(CardGroup::new(
+                "g_lab",
+                "SHADER LAB",
+                Color::from_hex(0x22C55E),
+                vec!["shader".into(), "peer".into()],
+            ));
+            ws_micro.select_single(0);
+            ws_micro.editing_code_card = Some(0);
+            let snap = ws_micro.compute_snap_for_indices(&[1], ws_micro.cards[1].rect, 1.12);
+            assert!(!snap.guides.is_empty(), "aligned peer card must produce snap guides");
+            ws_micro.active_snap_guides = snap.guides;
+
+            let _ = ws_micro.compile_dirty_shaders(&mut renderer);
+            let cam_micro = Camera2D::new([-5.0, -10.0], 1.12);
+            let mut scene_micro = Scene::new(Color::from_hex(0x0B1020));
+            ws_micro.solve_and_emit(&mut engine, &cam_micro, &mut scene_micro);
+            for c in &ws_micro.cards {
+                let s = c.last_solved().unwrap();
+                assert!(verify_hard_invariants(&s.tree, &s.result).is_empty());
+            }
+
+            let f_micro = renderer.render_at_time(&scene_micro, &cam_micro, vp, 1.1).unwrap();
+            assert!(f_micro.encode_png().unwrap().starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            // Verify pink/magenta horizontal snap guide pixels appear along top edge (`y = -210.0`)
+            let guide_screen = cam_micro.world_to_screen([-5.0, -210.0], vp);
+            let gy = guide_screen[1].clamp(4.0, (vp.height - 5) as f64) as u32;
+            let mut pink_px = 0usize;
+            for y in (gy - 3)..=(gy + 3) {
+                for x in 100..(vp.width - 100) {
+                    let [r, g, b, _] = f_micro.pixel(x, y);
+                    if r > 180 && b > 140 && g < 160 {
+                        pink_px += 1;
+                    }
+                }
+            }
+            assert!(
+                pink_px > 60,
+                "Adapter {:?}: expected pink horizontal snap guide pixels near y={gy}, got {pink_px}",
+                renderer.adapter_summary()
+            );
+
+            // Verify translucent cyan text selection highlight inside `wgsl::harmonic` CodePane
+            let cp = ws_micro.cards[0].last_solved().unwrap().code_pane_rect.unwrap();
+            let tl = cam_micro.world_to_screen([cp.x, cp.y], vp);
+            let br = cam_micro.world_to_screen([cp.right(), cp.bottom()], vp);
+            let mut sel_blue_px = 0usize;
+            for y in (tl[1].max(0.0) as u32)..(br[1].min(vp.height as f64) as u32) {
+                for x in (tl[0].max(0.0) as u32)..(br[0].min(vp.width as f64) as u32) {
+                    let [r, g, b, _] = f_micro.pixel(x, y);
+                    if b > 95 && g > 65 && b > r.saturating_add(45) {
+                        sel_blue_px += 1;
+                    }
+                }
+            }
+            assert!(
+                sel_blue_px > 1200,
+                "Adapter {:?}: expected multi-line cyan selection highlight pixels inside CodePane, got {sel_blue_px}",
+                renderer.adapter_summary()
+            );
+
+            if dump && pref == AdapterPreference::Auto {
+                let _ = std::fs::create_dir_all("outputs/wrk019");
+                let _ = f_macro.write_png("outputs/wrk019/macro_groups.png");
+                let _ = f_micro.write_png("outputs/wrk019/micro_editing_selection_and_snap.png");
             }
         }
     }

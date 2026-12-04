@@ -28,7 +28,7 @@ use gesso_core::{
 use gesso_layout::{
     CardHitZone, DrapeLayoutEngine, LayoutMode, MinimapLayout, MinimapPlacement,
     STATUS_SHADER_WGSL, SearchPalette, SemanticTier, ShaderCompiler, SpatialWorkspace,
-    emit_minimap, emit_search_palette,
+    emit_minimap, emit_search_palette, rect_from_drag_points,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -221,20 +221,28 @@ impl Default for WindowOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum DragMode {
     Pan {
         last_screen: [f64; 2],
     },
     MinimapPan,
-    MoveCard {
-        card_index: usize,
-        last_world: [f64; 2],
+    MoveCards {
+        card_indices: Vec<usize>,
+        start_world: [f64; 2],
+        start_rects: Vec<WorldRect>,
     },
     ResizeCard {
         card_index: usize,
         start_world: [f64; 2],
         start_size: [f64; 2],
+    },
+    Marquee {
+        start_world: [f64; 2],
+        additive: bool,
+    },
+    SelectCodeText {
+        card_index: usize,
     },
 }
 
@@ -388,6 +396,7 @@ pub struct InteractiveCanvasApp<H: CanvasHook = NoopHook> {
     clipboard: Clipboard,
     modifiers: ModifiersState,
     last_header_click: Option<(Instant, usize)>,
+    last_group_click: Option<(Instant, usize)>,
     display_scale: f64,
     user_ui_scale: f64,
     user_ui_scale_override: Option<f64>,
@@ -475,6 +484,7 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             clipboard: Clipboard::new(),
             modifiers: ModifiersState::empty(),
             last_header_click: None,
+            last_group_click: None,
             display_scale: 1.0,
             user_ui_scale: env_ui_scale.unwrap_or(1.25),
             user_ui_scale_override: env_ui_scale,
@@ -855,7 +865,7 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
             WindowEvent::CursorMoved { position, .. } => {
                 let new_screen = [position.x, position.y];
                 let vp = self.viewport();
-                if let Some(drag) = self.drag {
+                if let Some(drag) = self.drag.as_mut() {
                     match drag {
                         DragMode::Pan { last_screen } => {
                             self.camera_tween = None;
@@ -864,9 +874,7 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                                 new_screen[1] - last_screen[1],
                             ];
                             self.camera.pan_screen(delta);
-                            self.drag = Some(DragMode::Pan {
-                                last_screen: new_screen,
-                            });
+                            *last_screen = new_screen;
                             self.needs_redraw = true;
                         }
                         DragMode::MinimapPan => {
@@ -885,21 +893,44 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                                 self.needs_redraw = true;
                             }
                         }
-                        DragMode::MoveCard {
-                            card_index,
-                            last_world,
+                        DragMode::MoveCards {
+                            card_indices,
+                            start_world,
+                            start_rects,
                         } => {
                             let cur_world = self.camera.screen_to_world(new_screen, vp);
-                            if let Some(card) = self.workspace.cards.get_mut(card_index) {
-                                card.translate(
-                                    cur_world[0] - last_world[0],
-                                    cur_world[1] - last_world[1],
-                                );
+                            let raw_dx = cur_world[0] - start_world[0];
+                            let raw_dy = cur_world[1] - start_world[1];
+
+                            // Compute collective unsnapped bounding box so snapping stays drift-free
+                            let raw_bounds = start_rects.iter().copied().map(|r| {
+                                WorldRect::new(r.x + raw_dx, r.y + raw_dy, r.w, r.h)
+                            }).reduce(|a, b| a.union(b));
+
+                            let (snap_dx, snap_dy) = if !self.modifiers.alt_key() {
+                                if let Some(rb) = raw_bounds {
+                                    let snap = self.workspace.compute_snap_for_indices(
+                                        card_indices,
+                                        rb,
+                                        self.camera.zoom,
+                                    );
+                                    self.workspace.active_snap_guides = snap.guides;
+                                    (snap.dx, snap.dy)
+                                } else {
+                                    self.workspace.active_snap_guides.clear();
+                                    (0.0, 0.0)
+                                }
+                            } else {
+                                self.workspace.active_snap_guides.clear();
+                                (0.0, 0.0)
+                            };
+
+                            for (&idx, &orig) in card_indices.iter().zip(start_rects.iter()) {
+                                if let Some(card) = self.workspace.cards.get_mut(idx) {
+                                    card.rect.x = orig.x + raw_dx + snap_dx;
+                                    card.rect.y = orig.y + raw_dy + snap_dy;
+                                }
                             }
-                            self.drag = Some(DragMode::MoveCard {
-                                card_index,
-                                last_world: cur_world,
-                            });
                             self.layout_dirty = true;
                             self.needs_redraw = true;
                         }
@@ -909,13 +940,30 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                             start_size,
                         } => {
                             let cur_world = self.camera.screen_to_world(new_screen, vp);
-                            if let Some(card) = self.workspace.cards.get_mut(card_index) {
+                            if let Some(card) = self.workspace.cards.get_mut(*card_index) {
                                 card.resize_to(
                                     start_size[0] + (cur_world[0] - start_world[0]),
                                     start_size[1] + (cur_world[1] - start_world[1]),
                                 );
                             }
                             self.layout_dirty = true;
+                            self.needs_redraw = true;
+                        }
+                        DragMode::Marquee {
+                            start_world,
+                            additive,
+                        } => {
+                            let cur_world = self.camera.screen_to_world(new_screen, vp);
+                            let rect = rect_from_drag_points(*start_world, cur_world);
+                            self.workspace.active_marquee = Some(rect);
+                            let _ = self.workspace.select_in_marquee(rect, *additive);
+                            self.needs_redraw = true;
+                        }
+                        DragMode::SelectCodeText { card_index } => {
+                            let cur_world = self.camera.screen_to_world(new_screen, vp);
+                            if let Some(card) = self.workspace.cards.get_mut(*card_index) {
+                                let _ = card.extend_selection_to_world_point(cur_world);
+                            }
                             self.needs_redraw = true;
                         }
                     }
@@ -1002,6 +1050,7 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
 
                     let prev_selected = self.workspace.selected_card;
                     let world_pt = self.camera.screen_to_world(self.cursor_screen, vp);
+                    let shift = self.modifiers.shift_key();
                     let mut clicked_card_id: Option<String> = None;
                     if let Some(hit) = self.workspace.hit_test(world_pt) {
                         clicked_card_id = self
@@ -1009,10 +1058,10 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                             .cards
                             .get(hit.card_index)
                             .map(|c| c.id.clone());
-                        self.workspace.selected_card = Some(hit.card_index);
                         match hit.zone {
                             CardHitZone::ResizeHandle => {
                                 self.last_header_click = None;
+                                self.workspace.select_single(hit.card_index);
                                 self.workspace.editing_code_card = None;
                                 let r = self.workspace.cards[hit.card_index].rect;
                                 self.drag = Some(DragMode::ResizeCard {
@@ -1025,45 +1074,137 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                                 if !self.workspace.cards[hit.card_index].read_only_code =>
                             {
                                 self.last_header_click = None;
+                                let was_editing = self.workspace.editing_code_card == Some(hit.card_index);
+                                self.workspace.select_single(hit.card_index);
                                 self.workspace.editing_code_card = Some(hit.card_index);
-                                let _ = self.workspace.cards[hit.card_index]
-                                    .place_cursor_at_world_point(world_pt);
-                                self.drag = None;
+                                if shift && was_editing {
+                                    let _ = self.workspace.cards[hit.card_index]
+                                        .extend_selection_to_world_point(world_pt);
+                                } else {
+                                    let _ = self.workspace.cards[hit.card_index]
+                                        .place_cursor_at_world_point(world_pt);
+                                }
+                                self.drag = Some(DragMode::SelectCodeText {
+                                    card_index: hit.card_index,
+                                });
                             }
                             CardHitZone::Header => {
                                 self.workspace.editing_code_card = None;
-                                let now = Instant::now();
-                                let is_double = self
-                                    .last_header_click
-                                    .is_some_and(|(t, idx)| {
-                                        idx == hit.card_index
-                                            && now.duration_since(t) <= DOUBLE_CLICK_WINDOW
-                                    });
-                                if is_double {
+                                if shift {
                                     self.last_header_click = None;
-                                    self.drag = None;
-                                    self.focus_card(hit.card_index);
+                                    self.workspace.toggle_select(hit.card_index);
+                                    let sel = self.workspace.selected_indices();
+                                    if sel.contains(&hit.card_index) {
+                                        let rects = sel.iter().map(|&i| self.workspace.cards[i].rect).collect();
+                                        self.drag = Some(DragMode::MoveCards {
+                                            card_indices: sel,
+                                            start_world: world_pt,
+                                            start_rects: rects,
+                                        });
+                                    } else {
+                                        self.drag = None;
+                                    }
                                 } else {
-                                    self.last_header_click = Some((now, hit.card_index));
-                                    self.drag = Some(DragMode::MoveCard {
-                                        card_index: hit.card_index,
-                                        last_world: world_pt,
-                                    });
+                                    if !self.workspace.is_card_selected(hit.card_index) {
+                                        self.workspace.select_single(hit.card_index);
+                                    } else {
+                                        self.workspace.selected_card = Some(hit.card_index);
+                                    }
+                                    let now = Instant::now();
+                                    let is_double = self
+                                        .last_header_click
+                                        .is_some_and(|(t, idx)| {
+                                            idx == hit.card_index
+                                                && now.duration_since(t) <= DOUBLE_CLICK_WINDOW
+                                        });
+                                    if is_double {
+                                        self.last_header_click = None;
+                                        self.drag = None;
+                                        self.focus_card(hit.card_index);
+                                    } else {
+                                        self.last_header_click = Some((now, hit.card_index));
+                                        let sel = self.workspace.selected_indices();
+                                        let rects = sel.iter().map(|&i| self.workspace.cards[i].rect).collect();
+                                        self.drag = Some(DragMode::MoveCards {
+                                            card_indices: sel,
+                                            start_world: world_pt,
+                                            start_rects: rects,
+                                        });
+                                    }
                                 }
                             }
                             CardHitZone::CodePane | CardHitZone::Body => {
                                 self.last_header_click = None;
                                 self.workspace.editing_code_card = None;
-                                self.drag = Some(DragMode::MoveCard {
-                                    card_index: hit.card_index,
-                                    last_world: world_pt,
-                                });
+                                if shift {
+                                    self.workspace.toggle_select(hit.card_index);
+                                } else if !self.workspace.is_card_selected(hit.card_index) {
+                                    self.workspace.select_single(hit.card_index);
+                                } else {
+                                    self.workspace.selected_card = Some(hit.card_index);
+                                }
+                                let sel = self.workspace.selected_indices();
+                                if sel.contains(&hit.card_index) {
+                                    let rects = sel.iter().map(|&i| self.workspace.cards[i].rect).collect();
+                                    self.drag = Some(DragMode::MoveCards {
+                                        card_indices: sel,
+                                        start_world: world_pt,
+                                        start_rects: rects,
+                                    });
+                                } else {
+                                    self.drag = None;
+                                }
                             }
                         }
+                    } else if let Some(group_idx) = self.workspace.hit_test_group_header(world_pt) {
+                        self.last_header_click = None;
+                        self.workspace.editing_code_card = None;
+                        let now = Instant::now();
+                        let is_double = self.last_group_click.is_some_and(|(t, idx)| {
+                            idx == group_idx && now.duration_since(t) <= DOUBLE_CLICK_WINDOW
+                        });
+                        if is_double {
+                            self.last_group_click = None;
+                            self.drag = None;
+                            if let Some(gb) = self.workspace.group_bounds(group_idx) {
+                                let target = Camera2D::fit_bounds(gb, vp, 48.0, 1.4);
+                                self.start_camera_tween(target, 0.25);
+                            }
+                        } else {
+                            self.last_group_click = Some((now, group_idx));
+                            let members = self.workspace.group_member_indices(group_idx);
+                            self.workspace.selected_cards = members.clone();
+                            self.workspace.selected_card = members.last().copied();
+                            let rects = members
+                                .iter()
+                                .map(|&i| self.workspace.cards[i].rect)
+                                .collect();
+                            self.drag = Some(DragMode::MoveCards {
+                                card_indices: members,
+                                start_world: world_pt,
+                                start_rects: rects,
+                            });
+                        }
+                    } else if shift {
+                        self.last_header_click = None;
+                        self.last_group_click = None;
+                        self.camera_tween = None;
+                        self.workspace.editing_code_card = None;
+                        let additive = self.modifiers.control_key() || self.modifiers.super_key();
+                        if !additive {
+                            self.workspace.clear_selection();
+                        }
+                        self.workspace.active_marquee =
+                            Some(WorldRect::new(world_pt[0], world_pt[1], 0.0, 0.0));
+                        self.drag = Some(DragMode::Marquee {
+                            start_world: world_pt,
+                            additive,
+                        });
                     } else {
                         self.last_header_click = None;
+                        self.last_group_click = None;
                         self.camera_tween = None;
-                        self.workspace.selected_card = None;
+                        self.workspace.clear_selection();
                         self.workspace.editing_code_card = None;
                         self.drag = Some(DragMode::Pan {
                             last_screen: self.cursor_screen,
@@ -1100,24 +1241,32 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                 }
                 (_, ElementState::Released) => {
                     self.hook.on_pointer_release();
-                    if let Some(drag) = self.drag {
+                    self.workspace.active_snap_guides.clear();
+                    self.workspace.active_marquee = None;
+                    if let Some(drag) = self.drag.take() {
                         match drag {
-                            DragMode::MoveCard { card_index, .. } => {
-                                if let Some(c) = self.workspace.cards.get(card_index) {
-                                    self.hook.on_card_transformed(&c.id, c.rect, false);
+                            DragMode::MoveCards { card_indices, .. } => {
+                                for idx in card_indices {
+                                    if let Some(c) = self.workspace.cards.get(idx) {
+                                        self.hook.on_card_transformed(&c.id, c.rect, false);
+                                    }
                                 }
                                 self.save_layout_if_configured();
+                                self.needs_redraw = true;
                             }
                             DragMode::ResizeCard { card_index, .. } => {
                                 if let Some(c) = self.workspace.cards.get(card_index) {
                                     self.hook.on_card_transformed(&c.id, c.rect, true);
                                 }
                                 self.save_layout_if_configured();
+                                self.needs_redraw = true;
+                            }
+                            DragMode::Marquee { .. } => {
+                                self.needs_redraw = true;
                             }
                             _ => {}
                         }
                     }
-                    self.drag = None;
                 }
                 _ => {}
             },
@@ -1275,17 +1424,33 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     if let Some(card) = self.workspace.cards.get_mut(idx) {
                         if ctrl {
                             match logical_key.as_ref() {
+                                Key::Character("a") | Key::Character("A") => {
+                                    card.select_all_code();
+                                    handled = true;
+                                }
+                                Key::Character("z") | Key::Character("Z") => {
+                                    edited = if shift {
+                                        card.edit_redo()
+                                    } else {
+                                        card.edit_undo()
+                                    };
+                                    handled = true;
+                                }
+                                Key::Character("y") | Key::Character("Y") => {
+                                    edited = card.edit_redo();
+                                    handled = true;
+                                }
                                 Key::Character("c") | Key::Character("C") => {
                                     let clip = if shift {
                                         card.code_copy_line()
                                     } else {
-                                        card.code_copy_all()
+                                        card.code_copy_selection_or_all()
                                     };
                                     self.clipboard.set_text(clip);
                                     handled = true;
                                 }
                                 Key::Character("x") | Key::Character("X") => {
-                                    let cut = card.edit_cut_line();
+                                    let cut = card.edit_cut_selection_or_line();
                                     self.clipboard.set_text(cut);
                                     edited = true;
                                     handled = true;
@@ -1302,35 +1467,35 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                         } else {
                             match &logical_key {
                                 Key::Named(NamedKey::ArrowLeft) => {
-                                    card.move_cursor_left();
+                                    card.move_cursor_left_ext(shift);
                                     handled = true;
                                 }
                                 Key::Named(NamedKey::ArrowRight) => {
-                                    card.move_cursor_right();
+                                    card.move_cursor_right_ext(shift);
                                     handled = true;
                                 }
                                 Key::Named(NamedKey::ArrowUp) => {
-                                    card.move_cursor_up();
+                                    card.move_cursor_up_ext(shift);
                                     handled = true;
                                 }
                                 Key::Named(NamedKey::ArrowDown) => {
-                                    card.move_cursor_down();
+                                    card.move_cursor_down_ext(shift);
                                     handled = true;
                                 }
                                 Key::Named(NamedKey::Home) => {
-                                    card.move_cursor_home();
+                                    card.move_cursor_home_ext(shift);
                                     handled = true;
                                 }
                                 Key::Named(NamedKey::End) => {
-                                    card.move_cursor_end();
+                                    card.move_cursor_end_ext(shift);
                                     handled = true;
                                 }
                                 Key::Named(NamedKey::PageUp) => {
-                                    card.move_cursor_page(-1);
+                                    card.move_cursor_page_ext(-1, shift);
                                     handled = true;
                                 }
                                 Key::Named(NamedKey::PageDown) => {
-                                    card.move_cursor_page(1);
+                                    card.move_cursor_page_ext(1, shift);
                                     handled = true;
                                 }
                                 Key::Named(NamedKey::Backspace) => {
@@ -1380,6 +1545,31 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     if handled {
                         self.needs_redraw = true;
                         return;
+                    }
+                }
+
+                // Canvas multi-select & card grouping shortcuts (`Ctrl+A`, `Ctrl+G`, `Ctrl+Shift+G`)
+                if self.modifiers.control_key() || self.modifiers.super_key() {
+                    let shift = self.modifiers.shift_key();
+                    match logical_key.as_ref() {
+                        Key::Character("a") | Key::Character("A") => {
+                            self.workspace.select_all();
+                            self.needs_redraw = true;
+                            return;
+                        }
+                        Key::Character("g") | Key::Character("G") => {
+                            if shift {
+                                if self.workspace.ungroup_selected() > 0 {
+                                    self.save_layout_if_configured();
+                                    self.needs_redraw = true;
+                                }
+                            } else if self.workspace.group_selected(None, None).is_some() {
+                                self.save_layout_if_configured();
+                                self.needs_redraw = true;
+                            }
+                            return;
+                        }
+                        _ => {}
                     }
                 }
 

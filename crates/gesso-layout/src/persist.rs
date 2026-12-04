@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use gesso_core::{Camera2D, WorldRect};
+use gesso_core::{Camera2D, Color, WorldRect};
 
 use crate::card::SpatialWorkspace;
+use crate::edit::{CardGroup, GROUP_DEFAULT_PADDING};
 
 pub const LAYOUT_SNAPSHOT_VERSION: u32 = 1;
 pub const MIN_PERSISTED_CARD_WIDTH: f64 = 180.0;
@@ -33,10 +34,20 @@ pub struct CardLayoutEntry {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct CardGroupEntry {
+    pub id: String,
+    pub title: String,
+    pub accent_hex: String,
+    pub card_ids: Vec<String>,
+    pub padding: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceLayoutSnapshot {
     pub version: u32,
     pub camera: CameraLayoutEntry,
     pub cards: Vec<CardLayoutEntry>,
+    pub groups: Vec<CardGroupEntry>,
 }
 
 impl WorkspaceLayoutSnapshot {
@@ -52,6 +63,17 @@ impl WorkspaceLayoutSnapshot {
                 h: c.rect.h.max(MIN_PERSISTED_CARD_HEIGHT),
             })
             .collect();
+        let groups = workspace
+            .groups
+            .iter()
+            .map(|g| CardGroupEntry {
+                id: g.id.clone(),
+                title: g.title.clone(),
+                accent_hex: format!("#{:02X}{:02X}{:02X}", g.accent.r, g.accent.g, g.accent.b),
+                card_ids: g.card_ids.clone(),
+                padding: g.padding,
+            })
+            .collect();
         Self {
             version: LAYOUT_SNAPSHOT_VERSION,
             camera: CameraLayoutEntry {
@@ -60,12 +82,13 @@ impl WorkspaceLayoutSnapshot {
                 zoom: camera.zoom.clamp(Camera2D::MIN_ZOOM, Camera2D::MAX_ZOOM),
             },
             cards,
+            groups,
         }
     }
 
     /// Encode this snapshot as formatted UTF-8 JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(256 + self.cards.len() * 96);
+        let mut out = String::with_capacity(256 + self.cards.len() * 96 + self.groups.len() * 128);
         let _ = writeln!(out, "{{");
         let _ = writeln!(out, "  \"version\": {},", self.version);
         let _ = writeln!(
@@ -89,7 +112,27 @@ impl WorkspaceLayoutSnapshot {
                 comma,
             );
         }
-        let _ = writeln!(out, "  ]");
+        if self.groups.is_empty() {
+            let _ = writeln!(out, "  ]");
+        } else {
+            let _ = writeln!(out, "  ],");
+            let _ = writeln!(out, "  \"groups\": [");
+            for (i, g) in self.groups.iter().enumerate() {
+                let comma = if i + 1 < self.groups.len() { "," } else { "" };
+                let ids: Vec<String> = g.card_ids.iter().map(|s| encode_json_string(s)).collect();
+                let _ = writeln!(
+                    out,
+                    "    {{ \"id\": {}, \"title\": {}, \"accent\": {}, \"padding\": {}, \"card_ids\": [{}] }}{}",
+                    encode_json_string(&g.id),
+                    encode_json_string(&g.title),
+                    encode_json_string(&g.accent_hex),
+                    format_json_f64(g.padding),
+                    ids.join(", "),
+                    comma,
+                );
+            }
+            let _ = writeln!(out, "  ]");
+        }
         out.push_str("}\n");
         out
     }
@@ -164,10 +207,56 @@ impl WorkspaceLayoutSnapshot {
             });
         }
 
+        let mut groups = Vec::new();
+        if let Some(groups_arr) = obj.get("groups").and_then(JsonValue::as_array) {
+            for (idx, item) in groups_arr.iter().enumerate() {
+                let g_obj = item
+                    .as_object()
+                    .ok_or_else(|| format!("groups[{idx}] must be a JSON object"))?;
+                let id = g_obj
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("group")
+                    .to_string();
+                let title = g_obj
+                    .get("title")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or(&id)
+                    .to_string();
+                let accent_hex = g_obj
+                    .get("accent")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("#38BDF8")
+                    .to_string();
+                let padding = g_obj
+                    .get("padding")
+                    .and_then(JsonValue::as_f64)
+                    .unwrap_or(GROUP_DEFAULT_PADDING)
+                    .max(8.0);
+                let card_ids = g_obj
+                    .get("card_ids")
+                    .and_then(JsonValue::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                groups.push(CardGroupEntry {
+                    id,
+                    title,
+                    accent_hex,
+                    card_ids,
+                    padding,
+                });
+            }
+        }
+
         Ok(Self {
             version,
             camera,
             cards,
+            groups,
         })
     }
 
@@ -206,6 +295,25 @@ impl WorkspaceLayoutSnapshot {
                     saved.h.max(MIN_PERSISTED_CARD_HEIGHT),
                 );
             }
+        }
+
+        if !self.groups.is_empty() {
+            workspace.groups = self
+                .groups
+                .iter()
+                .map(|g| {
+                    let accent = parse_hex_rgb(&g.accent_hex)
+                        .unwrap_or_else(|| Color::from_hex(0x38BDF8));
+                    let mut group = CardGroup::new(
+                        g.id.clone(),
+                        g.title.clone(),
+                        accent,
+                        g.card_ids.clone(),
+                    );
+                    group.padding = g.padding.max(8.0);
+                    group
+                })
+                .collect();
         }
 
         Ok(Camera2D::new(
@@ -254,6 +362,23 @@ impl WorkspaceLayoutSnapshot {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read layout file {}: {e}", path.display()))?;
         Self::from_json(&raw)
+    }
+}
+
+fn parse_hex_rgb(s: &str) -> Option<Color> {
+    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if hex.len() == 6 {
+        u32::from_str_radix(hex, 16).ok().map(Color::from_hex)
+    } else if hex.len() == 8 {
+        let v = u32::from_str_radix(hex, 16).ok()?;
+        Some(Color::rgba(
+            ((v >> 24) & 0xFF) as u8,
+            ((v >> 16) & 0xFF) as u8,
+            ((v >> 8) & 0xFF) as u8,
+            (v & 0xFF) as u8,
+        ))
+    } else {
+        None
     }
 }
 

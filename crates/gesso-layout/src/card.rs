@@ -10,8 +10,13 @@ use gesso_core::{
 
 use crate::bridge::{DrapeLayoutEngine, ShaderCompiler, TextMeasurer};
 use crate::code::{
-    CodeCursor, CodeLanguage, char_to_byte_idx, cursor_from_world_point, emit_code_pane,
-    max_scroll_line, visible_line_count,
+    CodeCursor, CodeHistory, CodeLanguage, CodeSelection, CodeSnapshot, char_to_byte_idx,
+    cursor_from_world_point, emit_code_pane_with_selection, max_scroll_line, visible_line_count,
+};
+use crate::edit::{
+    CardGroup, GROUP_ACCENT_PALETTE, SNAP_THRESHOLD_PX, SnapGuide, SnapResult,
+    compute_snap_for_rect, emit_marquee, emit_multi_selection_bounds, emit_snap_guides,
+    rect_intersects,
 };
 use crate::zoom::{SemanticTier, SemanticZoomConfig, SemanticZoomTracker};
 
@@ -139,6 +144,8 @@ pub struct CanvasCard {
     pub code_language: CodeLanguage,
     /// Optional explicit caret position (`None` defaults to end-of-buffer for backwards compatibility).
     pub code_cursor: Option<CodeCursor>,
+    /// Optional text selection anchor (`Some(a)` with `a != cursor()` selects text in `CodePane`).
+    pub code_selection_anchor: Option<CodeCursor>,
     /// Top visible 0-based line index inside the `Micro` `CodePane`.
     pub code_scroll_line: usize,
     pub read_only_code: bool,
@@ -149,6 +156,7 @@ pub struct CanvasCard {
     pub shader_dirty: bool,
     /// Inline WGSL validation error surfaced inside the card without crashing.
     pub shader_error: Option<String>,
+    code_history: CodeHistory,
     owns_shader: bool,
     zoom_tracker: SemanticZoomTracker,
     macro_history: LayoutHistory,
@@ -183,12 +191,14 @@ impl CanvasCard {
             code_lines: vec![String::new()],
             code_language: CodeLanguage::Auto,
             code_cursor: None,
+            code_selection_anchor: None,
             code_scroll_line: 0,
             read_only_code: false,
             shader_id: None,
             live_shader_editor: false,
             shader_dirty: false,
             shader_error: None,
+            code_history: CodeHistory::default(),
             owns_shader: false,
             zoom_tracker: SemanticZoomTracker::new(SemanticZoomConfig::default()),
             macro_history: LayoutHistory::new(4),
@@ -242,9 +252,14 @@ impl CanvasCard {
         }
     }
 
-    /// Explicitly move the caret to `(line, col)` (clamped to valid Unicode character bounds)
-    /// and scroll so the caret remains visible.
+    /// Explicitly move the caret to `(line, col)` (clamped to valid Unicode character bounds),
+    /// clear any active selection, and scroll so the caret remains visible.
     pub fn set_cursor(&mut self, line: usize, col: usize) {
+        self.code_selection_anchor = None;
+        self.set_cursor_keeping_anchor(line, col);
+    }
+
+    fn set_cursor_keeping_anchor(&mut self, line: usize, col: usize) {
         if self.code_lines.is_empty() {
             self.code_lines.push(String::new());
         }
@@ -254,21 +269,105 @@ impl CanvasCard {
         self.ensure_cursor_visible();
     }
 
-    /// Move caret left by one Unicode character, wrapping to the end of the previous line at col 0.
-    pub fn move_cursor_left(&mut self) {
-        let cur = self.cursor();
-        if cur.col > 0 {
-            self.set_cursor(cur.line, cur.col - 1);
-        } else if cur.line > 0 {
-            let prev_len = self.code_lines[cur.line - 1].chars().count();
-            self.set_cursor(cur.line - 1, prev_len);
+    fn move_to_with_selection(&mut self, line: usize, col: usize, extend_selection: bool) {
+        if extend_selection {
+            if self.code_selection_anchor.is_none() {
+                self.code_selection_anchor = Some(self.cursor());
+            }
+            self.set_cursor_keeping_anchor(line, col);
         } else {
-            self.set_cursor(0, 0);
+            self.set_cursor(line, col);
         }
     }
 
-    /// Move caret right by one Unicode character, wrapping to the start of the next line at EOL.
-    pub fn move_cursor_right(&mut self) {
+    /// Active non-empty text selection inside `code_lines`, if any.
+    pub fn code_selection(&self) -> Option<CodeSelection> {
+        let raw_anchor = self.code_selection_anchor?;
+        if self.code_lines.is_empty() {
+            return None;
+        }
+        let al = raw_anchor.line.min(self.code_lines.len() - 1);
+        let ac = raw_anchor.col.min(self.code_lines[al].chars().count());
+        let sel = CodeSelection {
+            anchor: CodeCursor { line: al, col: ac },
+            head: self.cursor(),
+        };
+        if sel.is_empty() { None } else { Some(sel) }
+    }
+
+    /// Clear any active text selection while keeping the caret position.
+    pub fn clear_code_selection(&mut self) {
+        self.code_selection_anchor = None;
+    }
+
+    /// Select the entire code buffer (`Ctrl+A`).
+    pub fn select_all_code(&mut self) {
+        if self.code_lines.is_empty() {
+            self.code_lines.push(String::new());
+        }
+        let last_line = self.code_lines.len() - 1;
+        let last_col = self.code_lines[last_line].chars().count();
+        self.code_selection_anchor = Some(CodeCursor { line: 0, col: 0 });
+        self.set_cursor_keeping_anchor(last_line, last_col);
+    }
+
+    /// Extract the exact currently selected Unicode substring, or `None` if no text is selected.
+    pub fn selected_code_text(&self) -> Option<String> {
+        let sel = self.code_selection()?;
+        let (start, end) = sel.ordered();
+        if start.line == end.line {
+            let line = &self.code_lines[start.line];
+            let b0 = char_to_byte_idx(line, start.col);
+            let b1 = char_to_byte_idx(line, end.col);
+            return Some(line[b0..b1].to_string());
+        }
+        let mut out = String::new();
+        let first = &self.code_lines[start.line];
+        out.push_str(&first[char_to_byte_idx(first, start.col)..]);
+        for mid in (start.line + 1)..end.line {
+            out.push('\n');
+            out.push_str(&self.code_lines[mid]);
+        }
+        out.push('\n');
+        let last = &self.code_lines[end.line];
+        out.push_str(&last[..char_to_byte_idx(last, end.col)]);
+        Some(out)
+    }
+
+    /// Move caret left by one Unicode character (optionally extending selection).
+    pub fn move_cursor_left_ext(&mut self, extend_selection: bool) {
+        if !extend_selection {
+            if let Some(sel) = self.code_selection() {
+                let (start, _) = sel.ordered();
+                self.set_cursor(start.line, start.col);
+                return;
+            }
+        }
+        let cur = self.cursor();
+        if cur.col > 0 {
+            self.move_to_with_selection(cur.line, cur.col - 1, extend_selection);
+        } else if cur.line > 0 {
+            let prev_len = self.code_lines[cur.line - 1].chars().count();
+            self.move_to_with_selection(cur.line - 1, prev_len, extend_selection);
+        } else {
+            self.move_to_with_selection(0, 0, extend_selection);
+        }
+    }
+
+    /// Move caret left by one Unicode character, wrapping to the end of the previous line at col 0.
+    pub fn move_cursor_left(&mut self) {
+        self.move_cursor_left_ext(false);
+    }
+
+    /// Move caret right by one Unicode character (optionally extending selection).
+    pub fn move_cursor_right_ext(&mut self, extend_selection: bool) {
+        if !extend_selection {
+            if let Some(sel) = self.code_selection() {
+                let (_, end) = sel.ordered();
+                self.set_cursor(end.line, end.col);
+                return;
+            }
+        }
         let cur = self.cursor();
         let line_len = self
             .code_lines
@@ -276,48 +375,73 @@ impl CanvasCard {
             .map(|l| l.chars().count())
             .unwrap_or(0);
         if cur.col < line_len {
-            self.set_cursor(cur.line, cur.col + 1);
+            self.move_to_with_selection(cur.line, cur.col + 1, extend_selection);
         } else if cur.line + 1 < self.code_lines.len() {
-            self.set_cursor(cur.line + 1, 0);
+            self.move_to_with_selection(cur.line + 1, 0, extend_selection);
         } else {
-            self.set_cursor(cur.line, line_len);
+            self.move_to_with_selection(cur.line, line_len, extend_selection);
         }
+    }
+
+    /// Move caret right by one Unicode character, wrapping to the start of the next line at EOL.
+    pub fn move_cursor_right(&mut self) {
+        self.move_cursor_right_ext(false);
+    }
+
+    /// Move caret up one line (optionally extending selection).
+    pub fn move_cursor_up_ext(&mut self, extend_selection: bool) {
+        let cur = self.cursor();
+        let target_line = cur.line.saturating_sub(1);
+        self.move_to_with_selection(target_line, cur.col, extend_selection);
     }
 
     /// Move caret up one line, clamping column to the target line's character length.
     pub fn move_cursor_up(&mut self) {
+        self.move_cursor_up_ext(false);
+    }
+
+    /// Move caret down one line (optionally extending selection).
+    pub fn move_cursor_down_ext(&mut self, extend_selection: bool) {
         let cur = self.cursor();
-        let target_line = cur.line.saturating_sub(1);
-        self.set_cursor(target_line, cur.col);
+        let max_line = self.code_lines.len().saturating_sub(1);
+        let target_line = (cur.line + 1).min(max_line);
+        self.move_to_with_selection(target_line, cur.col, extend_selection);
     }
 
     /// Move caret down one line, clamping column to the target line's character length.
     pub fn move_cursor_down(&mut self) {
+        self.move_cursor_down_ext(false);
+    }
+
+    /// Move caret to column 0 of the current line (optionally extending selection).
+    pub fn move_cursor_home_ext(&mut self, extend_selection: bool) {
         let cur = self.cursor();
-        let max_line = self.code_lines.len().saturating_sub(1);
-        let target_line = (cur.line + 1).min(max_line);
-        self.set_cursor(target_line, cur.col);
+        self.move_to_with_selection(cur.line, 0, extend_selection);
     }
 
     /// Move caret to column 0 of the current line.
     pub fn move_cursor_home(&mut self) {
-        let cur = self.cursor();
-        self.set_cursor(cur.line, 0);
+        self.move_cursor_home_ext(false);
     }
 
-    /// Move caret to the end of the current line.
-    pub fn move_cursor_end(&mut self) {
+    /// Move caret to the end of the current line (optionally extending selection).
+    pub fn move_cursor_end_ext(&mut self, extend_selection: bool) {
         let cur = self.cursor();
         let len = self
             .code_lines
             .get(cur.line)
             .map(|l| l.chars().count())
             .unwrap_or(0);
-        self.set_cursor(cur.line, len);
+        self.move_to_with_selection(cur.line, len, extend_selection);
     }
 
-    /// Move caret up or down by one visible page of lines.
-    pub fn move_cursor_page(&mut self, pages: isize) {
+    /// Move caret to the end of the current line.
+    pub fn move_cursor_end(&mut self) {
+        self.move_cursor_end_ext(false);
+    }
+
+    /// Move caret up or down by one visible page of lines (optionally extending selection).
+    pub fn move_cursor_page_ext(&mut self, pages: isize, extend_selection: bool) {
         let vis = self
             .last_solved
             .as_ref()
@@ -328,14 +452,28 @@ impl CanvasCard {
         let cur = self.cursor();
         let max_line = self.code_lines.len().saturating_sub(1) as isize;
         let target = (cur.line as isize + pages * vis).clamp(0, max_line) as usize;
-        self.set_cursor(target, cur.col);
+        self.move_to_with_selection(target, cur.col, extend_selection);
     }
 
-    /// Place the caret at the character position under `world_pt` inside the solved `CodePane`.
+    /// Move caret up or down by one visible page of lines.
+    pub fn move_cursor_page(&mut self, pages: isize) {
+        self.move_cursor_page_ext(pages, false);
+    }
+
+    /// Place the caret at the character position under `world_pt` inside the solved `CodePane`,
+    /// clearing any active selection.
     pub fn place_cursor_at_world_point(&mut self, world_pt: [f64; 2]) -> Option<CodeCursor> {
         let pane = self.last_solved.as_ref()?.code_pane_rect?;
         let cursor = cursor_from_world_point(pane, world_pt, &self.code_lines, self.code_scroll_line);
         self.set_cursor(cursor.line, cursor.col);
+        Some(cursor)
+    }
+
+    /// Extend the active text selection (during mouse drag or `Shift+Click`) to `world_pt`.
+    pub fn extend_selection_to_world_point(&mut self, world_pt: [f64; 2]) -> Option<CodeCursor> {
+        let pane = self.last_solved.as_ref()?.code_pane_rect?;
+        let cursor = cursor_from_world_point(pane, world_pt, &self.code_lines, self.code_scroll_line);
+        self.move_to_with_selection(cursor.line, cursor.col, true);
         Some(cursor)
     }
 
@@ -373,6 +511,97 @@ impl CanvasCard {
         }
     }
 
+    fn code_snapshot(&self) -> CodeSnapshot {
+        CodeSnapshot {
+            lines: self.code_lines.clone(),
+            cursor: self.cursor(),
+            selection_anchor: self.code_selection_anchor,
+        }
+    }
+
+    fn record_undo_snapshot(&mut self) {
+        let snap = self.code_snapshot();
+        self.code_history.push_undo(snap);
+    }
+
+    fn restore_code_snapshot(&mut self, snap: CodeSnapshot) {
+        self.code_lines = if snap.lines.is_empty() {
+            vec![String::new()]
+        } else {
+            snap.lines
+        };
+        self.code_selection_anchor = snap.selection_anchor;
+        self.set_cursor_keeping_anchor(snap.cursor.line, snap.cursor.col);
+        if self.live_shader_editor {
+            self.shader_dirty = true;
+        }
+    }
+
+    /// Undo the most recent code edit (`Ctrl+Z`). Returns `true` if a state was restored.
+    pub fn edit_undo(&mut self) -> bool {
+        let cur = self.code_snapshot();
+        let Some(prev) = self.code_history.undo(cur) else {
+            return false;
+        };
+        self.restore_code_snapshot(prev);
+        true
+    }
+
+    /// Redo the most recently undone code edit (`Ctrl+Shift+Z` / `Ctrl+Y`).
+    pub fn edit_redo(&mut self) -> bool {
+        let cur = self.code_snapshot();
+        let Some(next) = self.code_history.redo(cur) else {
+            return false;
+        };
+        self.restore_code_snapshot(next);
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.code_history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.code_history.can_redo()
+    }
+
+    fn delete_selection_inner(&mut self) -> bool {
+        let Some(sel) = self.code_selection() else {
+            return false;
+        };
+        let (start, end) = sel.ordered();
+        if start.line == end.line {
+            let line = &mut self.code_lines[start.line];
+            let b0 = char_to_byte_idx(line, start.col);
+            let b1 = char_to_byte_idx(line, end.col);
+            line.replace_range(b0..b1, "");
+        } else {
+            let prefix_end = char_to_byte_idx(&self.code_lines[start.line], start.col);
+            let suffix_start = char_to_byte_idx(&self.code_lines[end.line], end.col);
+            let suffix = self.code_lines[end.line][suffix_start..].to_string();
+            self.code_lines[start.line].truncate(prefix_end);
+            self.code_lines[start.line].push_str(&suffix);
+            self.code_lines.drain((start.line + 1)..=end.line);
+        }
+        self.code_selection_anchor = None;
+        self.code_cursor = Some(start);
+        self.ensure_cursor_visible();
+        true
+    }
+
+    /// Delete the currently selected text as a single undoable step.
+    pub fn delete_selected_code(&mut self) -> bool {
+        if self.code_selection().is_none() {
+            return false;
+        }
+        self.record_undo_snapshot();
+        let changed = self.delete_selection_inner();
+        if changed && self.live_shader_editor {
+            self.shader_dirty = true;
+        }
+        changed
+    }
+
     /// Copy the current caret line (for `Ctrl+Shift+C` / `Ctrl+X`).
     pub fn code_copy_line(&self) -> String {
         let cur = self.cursor();
@@ -382,9 +611,15 @@ impl CanvasCard {
             .unwrap_or_default()
     }
 
-    /// Copy the entire code buffer joined by `\n` (for `Ctrl+C`).
+    /// Copy the entire code buffer joined by `\n` (for `Ctrl+C` when nothing is selected).
     pub fn code_copy_all(&self) -> String {
         self.code_lines.join("\n")
+    }
+
+    /// Copy the active text selection if non-empty, otherwise copy the entire buffer (`Ctrl+C`).
+    pub fn code_copy_selection_or_all(&self) -> String {
+        self.selected_code_text()
+            .unwrap_or_else(|| self.code_copy_all())
     }
 
     /// Cut (copy & remove) the current caret line.
@@ -393,6 +628,7 @@ impl CanvasCard {
             self.code_lines.push(String::new());
             return String::new();
         }
+        self.record_undo_snapshot();
         let cur = self.cursor();
         let removed = if self.code_lines.len() == 1 {
             std::mem::take(&mut self.code_lines[0])
@@ -407,8 +643,16 @@ impl CanvasCard {
         removed
     }
 
-    /// Insert a printable character at the current caret position.
-    pub fn edit_insert_char(&mut self, ch: char) {
+    /// Cut the active text selection if non-empty, otherwise cut the current line (`Ctrl+X`).
+    pub fn edit_cut_selection_or_line(&mut self) -> String {
+        if let Some(sel_text) = self.selected_code_text() {
+            self.delete_selected_code();
+            return sel_text;
+        }
+        self.edit_cut_line()
+    }
+
+    fn insert_char_raw(&mut self, ch: char) {
         if self.code_lines.is_empty() {
             self.code_lines.push(String::new());
         }
@@ -419,32 +663,9 @@ impl CanvasCard {
             line: cur.line,
             col: cur.col + 1,
         });
-        self.ensure_cursor_visible();
-        if self.live_shader_editor {
-            self.shader_dirty = true;
-        }
     }
 
-    /// Insert a string (e.g. tab spaces or pasted multi-line snippet) at the current caret position.
-    pub fn edit_insert_str(&mut self, s: &str) {
-        for ch in s.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            if ch == '\n' {
-                self.edit_newline();
-            } else if ch == '\t' {
-                for _ in 0..4 {
-                    self.edit_insert_char(' ');
-                }
-            } else if !ch.is_control() {
-                self.edit_insert_char(ch);
-            }
-        }
-    }
-
-    /// Split the current line at the caret position and move the caret to column 0 of the new line.
-    pub fn edit_newline(&mut self) {
+    fn insert_newline_raw(&mut self) {
         if self.code_lines.is_empty() {
             self.code_lines.push(String::new());
         }
@@ -456,20 +677,75 @@ impl CanvasCard {
             line: cur.line + 1,
             col: 0,
         });
+    }
+
+    /// Insert a printable character at the current caret position (replacing any active selection).
+    pub fn edit_insert_char(&mut self, ch: char) {
+        self.record_undo_snapshot();
+        let _ = self.delete_selection_inner();
+        self.insert_char_raw(ch);
         self.ensure_cursor_visible();
         if self.live_shader_editor {
             self.shader_dirty = true;
         }
     }
 
-    /// Delete the character immediately before the caret (or join with the previous line at col 0).
+    /// Insert a string (e.g. tab spaces or pasted multi-line snippet) as one atomic undoable edit,
+    /// replacing any active selection first.
+    pub fn edit_insert_str(&mut self, s: &str) {
+        if s.is_empty() && self.code_selection().is_none() {
+            return;
+        }
+        self.record_undo_snapshot();
+        let _ = self.delete_selection_inner();
+        for ch in s.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' {
+                self.insert_newline_raw();
+            } else if ch == '\t' {
+                for _ in 0..4 {
+                    self.insert_char_raw(' ');
+                }
+            } else if !ch.is_control() {
+                self.insert_char_raw(ch);
+            }
+        }
+        self.ensure_cursor_visible();
+        if self.live_shader_editor {
+            self.shader_dirty = true;
+        }
+    }
+
+    /// Split the current line at the caret position (replacing any active selection).
+    pub fn edit_newline(&mut self) {
+        self.record_undo_snapshot();
+        let _ = self.delete_selection_inner();
+        self.insert_newline_raw();
+        self.ensure_cursor_visible();
+        if self.live_shader_editor {
+            self.shader_dirty = true;
+        }
+    }
+
+    /// Delete the active selection, or the character immediately before the caret.
     pub fn edit_backspace(&mut self) {
         if self.code_lines.is_empty() {
             self.code_lines.push(String::new());
             self.code_cursor = Some(CodeCursor::default());
             return;
         }
+        if self.code_selection().is_some() {
+            self.delete_selected_code();
+            return;
+        }
         let cur = self.cursor();
+        if cur.line == 0 && cur.col == 0 {
+            self.code_cursor = Some(CodeCursor::default());
+            return;
+        }
+        self.record_undo_snapshot();
         if cur.col > 0 {
             let start = char_to_byte_idx(&self.code_lines[cur.line], cur.col - 1);
             let end = char_to_byte_idx(&self.code_lines[cur.line], cur.col);
@@ -486,8 +762,6 @@ impl CanvasCard {
                 line: cur.line - 1,
                 col: prev_len,
             });
-        } else {
-            self.code_cursor = Some(CodeCursor::default());
         }
         self.ensure_cursor_visible();
         if self.live_shader_editor {
@@ -495,14 +769,22 @@ impl CanvasCard {
         }
     }
 
-    /// Delete the character at the caret (or join the next line when at EOL).
+    /// Delete the active selection, or the character at the caret (or join the next line at EOL).
     pub fn edit_delete(&mut self) {
         if self.code_lines.is_empty() {
             self.code_lines.push(String::new());
             return;
         }
+        if self.code_selection().is_some() {
+            self.delete_selected_code();
+            return;
+        }
         let cur = self.cursor();
         let line_len = self.code_lines[cur.line].chars().count();
+        if cur.col >= line_len && cur.line + 1 >= self.code_lines.len() {
+            return;
+        }
+        self.record_undo_snapshot();
         if cur.col < line_len {
             let start = char_to_byte_idx(&self.code_lines[cur.line], cur.col);
             let end = char_to_byte_idx(&self.code_lines[cur.line], cur.col + 1);
@@ -1509,12 +1791,13 @@ impl CanvasCard {
                     let lang = self
                         .code_language
                         .resolve(self.live_shader_editor, &self.code_lines);
-                    emit_code_pane(
+                    emit_code_pane_with_selection(
                         scene,
                         r,
                         &self.code_lines,
                         lang,
                         self.cursor(),
+                        self.code_selection(),
                         self.code_scroll_line,
                         is_editing_code,
                         self.live_shader_editor && self.shader_error.is_some(),
@@ -1568,12 +1851,22 @@ pub struct CanvasEdge {
     pub thickness: f64,
 }
 
-/// Multi-card spatial workspace coordinating `drape-core` layout, edges, and hit-testing.
+/// Multi-card spatial workspace coordinating `drape-core` layout, edges, multi-select,
+/// labeled group frames, snap guides, and hit-testing.
 pub struct SpatialWorkspace {
     pub cards: Vec<CanvasCard>,
     pub edges: Vec<CanvasEdge>,
+    pub groups: Vec<CardGroup>,
+    /// Primary focused card index (kept in sync with `selected_cards` for backwards compatibility).
     pub selected_card: Option<usize>,
+    /// Full set of selected card indices (supports `Shift+Click` and marquee multi-select).
+    pub selected_cards: Vec<usize>,
     pub editing_code_card: Option<usize>,
+    /// Active drag-snap alignment guides emitted on top of cards while dragging.
+    pub active_snap_guides: Vec<SnapGuide>,
+    /// Active world-space marquee selection rectangle while `Shift+Drag`ging empty canvas.
+    pub active_marquee: Option<WorldRect>,
+    last_camera_zoom: f64,
 }
 
 impl Default for SpatialWorkspace {
@@ -1587,9 +1880,246 @@ impl SpatialWorkspace {
         Self {
             cards: Vec::new(),
             edges: Vec::new(),
+            groups: Vec::new(),
             selected_card: None,
+            selected_cards: Vec::new(),
             editing_code_card: None,
+            active_snap_guides: Vec::new(),
+            active_marquee: None,
+            last_camera_zoom: 1.0,
         }
+    }
+
+    // --- Multi-Card Selection & Bulk Operations (SPEC-017) ---
+
+    /// Return `true` if `idx` is part of the active selection (single or multi).
+    pub fn is_card_selected(&self, idx: usize) -> bool {
+        self.selected_card == Some(idx) || self.selected_cards.contains(&idx)
+    }
+
+    /// Normalized sorted & deduplicated list of currently selected valid card indices.
+    pub fn selected_indices(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .selected_cards
+            .iter()
+            .copied()
+            .filter(|&i| i < self.cards.len())
+            .collect();
+        if let Some(p) = self.selected_card {
+            if p < self.cards.len() && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Select a single card, replacing any prior multi-selection.
+    pub fn select_single(&mut self, idx: usize) {
+        if idx < self.cards.len() {
+            self.selected_card = Some(idx);
+            self.selected_cards.clear();
+            self.selected_cards.push(idx);
+        }
+    }
+
+    /// Toggle `idx` in/out of the active selection (`Shift+Click`).
+    pub fn toggle_select(&mut self, idx: usize) {
+        if idx >= self.cards.len() {
+            return;
+        }
+        let mut current = self.selected_indices();
+        if let Some(pos) = current.iter().position(|&i| i == idx) {
+            current.remove(pos);
+            self.selected_cards = current;
+            self.selected_card = self.selected_cards.last().copied();
+        } else {
+            current.push(idx);
+            current.sort_unstable();
+            self.selected_cards = current;
+            self.selected_card = Some(idx);
+        }
+    }
+
+    /// Clear all selected cards.
+    pub fn clear_selection(&mut self) {
+        self.selected_card = None;
+        self.selected_cards.clear();
+    }
+
+    /// Select every card in the workspace (`Ctrl+A`).
+    pub fn select_all(&mut self) {
+        self.selected_cards = (0..self.cards.len()).collect();
+        self.selected_card = self.selected_cards.last().copied();
+    }
+
+    /// Select all cards whose `rect` intersects `marquee` (merging if `additive` is `true`).
+    pub fn select_in_marquee(&mut self, marquee: WorldRect, additive: bool) -> Vec<usize> {
+        let mut next = if additive {
+            self.selected_indices()
+        } else {
+            Vec::new()
+        };
+        for (idx, card) in self.cards.iter().enumerate() {
+            if rect_intersects(card.rect, marquee) && !next.contains(&idx) {
+                next.push(idx);
+            }
+        }
+        next.sort_unstable();
+        self.selected_cards = next.clone();
+        self.selected_card = self.selected_cards.last().copied();
+        next
+    }
+
+    /// Tight union bounding box of the currently selected cards, or `None` if nothing is selected.
+    pub fn selected_bounds(&self) -> Option<WorldRect> {
+        let indices = self.selected_indices();
+        self.bounds_for_indices(&indices)
+    }
+
+    /// Tight union bounding box for an arbitrary slice of card indices.
+    pub fn bounds_for_indices(&self, indices: &[usize]) -> Option<WorldRect> {
+        let mut iter = indices.iter().filter_map(|&i| self.cards.get(i));
+        let first = iter.next()?.rect;
+        Some(iter.fold(first, |acc, c| acc.union(c.rect)))
+    }
+
+    /// Translate all currently selected cards rigidly by `(dx, dy)`.
+    pub fn translate_selected(&mut self, dx: f64, dy: f64) {
+        let indices = self.selected_indices();
+        self.translate_indices(&indices, dx, dy);
+    }
+
+    /// Translate a specific set of card indices rigidly by `(dx, dy)`.
+    pub fn translate_indices(&mut self, indices: &[usize], dx: f64, dy: f64) {
+        for &idx in indices {
+            if let Some(card) = self.cards.get_mut(idx) {
+                card.translate(dx, dy);
+            }
+        }
+    }
+
+    // --- Labeled Card Groups (SPEC-017) ---
+
+    /// Group all currently selected cards into a labeled `CardGroup` frame (`Ctrl+G`).
+    /// Returns the new group's index, or `None` if no cards are selected.
+    pub fn group_selected(
+        &mut self,
+        title: Option<String>,
+        accent: Option<Color>,
+    ) -> Option<usize> {
+        let indices = self.selected_indices();
+        if indices.is_empty() {
+            return None;
+        }
+        let card_ids: Vec<String> = indices
+            .iter()
+            .filter_map(|&i| self.cards.get(i).map(|c| c.id.clone()))
+            .collect();
+        // Remove these cards from any prior groups so membership stays flat & unambiguous
+        for g in &mut self.groups {
+            g.card_ids.retain(|id| !card_ids.contains(id));
+        }
+        self.groups.retain(|g| !g.card_ids.is_empty());
+
+        let num = self.groups.len() + 1;
+        let id = format!("group_{num}");
+        let resolved_title = title.unwrap_or_else(|| format!("Group {num}"));
+        let resolved_accent = accent.unwrap_or_else(|| {
+            Color::from_hex(GROUP_ACCENT_PALETTE[(num - 1) % GROUP_ACCENT_PALETTE.len()])
+        });
+        self.groups
+            .push(CardGroup::new(id, resolved_title, resolved_accent, card_ids));
+        Some(self.groups.len() - 1)
+    }
+
+    /// Remove currently selected cards from any group frames (deleting empty frames; `Ctrl+Shift+G`).
+    /// Returns the number of card memberships removed.
+    pub fn ungroup_selected(&mut self) -> usize {
+        let selected_ids: Vec<String> = self
+            .selected_indices()
+            .iter()
+            .filter_map(|&i| self.cards.get(i).map(|c| c.id.clone()))
+            .collect();
+        if selected_ids.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        for g in &mut self.groups {
+            let before = g.card_ids.len();
+            g.card_ids.retain(|id| !selected_ids.contains(id));
+            removed += before - g.card_ids.len();
+        }
+        self.groups.retain(|g| !g.card_ids.is_empty());
+        removed
+    }
+
+    /// Return all card indices belonging to `groups[group_index]`.
+    pub fn group_member_indices(&self, group_index: usize) -> Vec<usize> {
+        let Some(group) = self.groups.get(group_index) else {
+            return Vec::new();
+        };
+        self.cards
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| {
+                if group.card_ids.iter().any(|id| id == &c.id) {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Return the fitted world bounds for `groups[group_index]`.
+    pub fn group_bounds(&self, group_index: usize) -> Option<WorldRect> {
+        self.groups.get(group_index)?.compute_bounds(&self.cards)
+    }
+
+    /// Translate every member card inside `groups[group_index]` by `(dx, dy)`.
+    pub fn translate_group(&mut self, group_index: usize, dx: f64, dy: f64) {
+        let members = self.group_member_indices(group_index);
+        self.translate_indices(&members, dx, dy);
+    }
+
+    /// Hit-test group headers in reverse order (front-most group wins).
+    pub fn hit_test_group_header(&self, world_pt: [f64; 2]) -> Option<usize> {
+        for (idx, group) in self.groups.iter().enumerate().rev() {
+            if let Some(bounds) = group.compute_bounds(&self.cards) {
+                let hdr = CardGroup::header_rect(bounds);
+                if rect_contains(hdr, world_pt) {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    // --- Snap Alignment Engine (SPEC-017) ---
+
+    /// Compute alignment snaps for a moving bounding box (`moving_indices` excluded from peers).
+    pub fn compute_snap_for_indices(
+        &self,
+        moving_indices: &[usize],
+        candidate_bounds: WorldRect,
+        camera_zoom: f64,
+    ) -> SnapResult {
+        let peers: Vec<WorldRect> = self
+            .cards
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                if moving_indices.contains(&i) {
+                    None
+                } else {
+                    Some(c.rect)
+                }
+            })
+            .collect();
+        let threshold_world = (SNAP_THRESHOLD_PX / camera_zoom.max(0.1)).clamp(2.0, 48.0);
+        compute_snap_for_rect(candidate_bounds, &peers, threshold_world)
     }
 
     /// Solve all cards via `drape-core` and emit the entire spatial canvas into `scene`.
@@ -1621,6 +2151,7 @@ impl SpatialWorkspace {
 
     /// Re-solve `drape-core` layouts for all cards and return total solve time in microseconds.
     pub fn solve_all(&mut self, engine: &mut DrapeLayoutEngine, camera: &Camera2D) -> f64 {
+        self.last_camera_zoom = camera.zoom;
         let mut total_us = 0.0;
         for card in &mut self.cards {
             let solved = card.solve(engine, camera);
@@ -1629,9 +2160,19 @@ impl SpatialWorkspace {
         total_us
     }
 
-    /// Emit already-solved card layouts and edges into `scene` without re-running `drape-core`.
+    /// Emit already-solved group frames, edges, cards, multi-selection bounds, snap guides,
+    /// and marquee overlay into `scene` without re-running `drape-core`.
     pub fn emit_cached(&self, scene: &mut Scene) {
-        // Draw directed Bezier graph edges behind cards (source port dot + analytic arrowhead)
+        // 1. Draw labeled group frames strictly behind edges and cards
+        let selected_set = self.selected_indices();
+        for group in &self.groups {
+            let highlighted = self.cards.iter().enumerate().any(|(i, c)| {
+                selected_set.contains(&i) && group.card_ids.iter().any(|id| id == &c.id)
+            });
+            group.emit_to_scene(&self.cards, self.last_camera_zoom, highlighted, scene);
+        }
+
+        // 2. Draw directed Bezier graph edges behind cards (source port dot + analytic arrowhead)
         for edge in &self.edges {
             let (Some(src), Some(dst)) = (self.cards.get(edge.from), self.cards.get(edge.to))
             else {
@@ -1647,13 +2188,26 @@ impl SpatialWorkspace {
             scene.push_circle(p0, 4.5, edge.color, 1.5, Color::from_hex(0x0F172A));
         }
 
-        // Draw cards in z-order
+        // 3. Draw cards in z-order
         for (idx, card) in self.cards.iter().enumerate() {
             card.emit_to_scene(
                 scene,
-                self.selected_card == Some(idx),
+                self.is_card_selected(idx),
                 self.editing_code_card == Some(idx),
             );
+        }
+
+        // 4. Multi-card dashed selection bounds pill when 2+ cards are selected
+        if selected_set.len() >= 2 {
+            if let Some(bounds) = self.bounds_for_indices(&selected_set) {
+                emit_multi_selection_bounds(scene, bounds, selected_set.len(), self.last_camera_zoom);
+            }
+        }
+
+        // 5. Active drag snap alignment guides and marquee selection rectangle on top
+        emit_snap_guides(scene, &self.active_snap_guides, self.last_camera_zoom);
+        if let Some(marquee) = self.active_marquee {
+            emit_marquee(scene, marquee, self.last_camera_zoom);
         }
     }
 

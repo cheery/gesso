@@ -164,10 +164,126 @@ pub struct StyledSpan {
 }
 
 /// Unicode character-indexed caret position inside `CanvasCard::code_lines`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct CodeCursor {
     pub line: usize,
     pub col: usize,
+}
+
+/// Inclusive-start / exclusive-end Unicode character selection inside `CanvasCard::code_lines`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeSelection {
+    pub anchor: CodeCursor,
+    pub head: CodeCursor,
+}
+
+impl CodeSelection {
+    /// Return `(start, end)` ordered so `start <= end`.
+    #[inline]
+    pub fn ordered(self) -> (CodeCursor, CodeCursor) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.head
+    }
+
+    /// Return the selected `[col_start, col_end)` range on `line_idx`, or `None` if not covered.
+    pub fn line_col_span(self, line_idx: usize, line_char_len: usize) -> Option<(usize, usize)> {
+        if self.is_empty() {
+            return None;
+        }
+        let (start, end) = self.ordered();
+        if line_idx < start.line || line_idx > end.line {
+            return None;
+        }
+        let c0 = if line_idx == start.line {
+            start.col.min(line_char_len)
+        } else {
+            0
+        };
+        let c1 = if line_idx == end.line {
+            end.col.min(line_char_len)
+        } else {
+            line_char_len
+        };
+        Some((c0, c1))
+    }
+}
+
+/// Maximum number of snapshots kept in `CodeHistory` undo/redo stacks.
+pub const MAX_UNDO_STEPS: usize = 128;
+
+/// Immutable editor buffer + caret + selection snapshot for undo/redo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeSnapshot {
+    pub lines: Vec<String>,
+    pub cursor: CodeCursor,
+    pub selection_anchor: Option<CodeCursor>,
+}
+
+/// Bounded undo/redo stack for a `CanvasCard`'s live code buffer (`SPEC-017`).
+#[derive(Debug, Clone, Default)]
+pub struct CodeHistory {
+    undo: Vec<CodeSnapshot>,
+    redo: Vec<CodeSnapshot>,
+}
+
+impl CodeHistory {
+    pub fn push_undo(&mut self, snap: CodeSnapshot) {
+        if self.undo.last().is_some_and(|prev| prev == &snap) {
+            return;
+        }
+        if self.undo.len() >= MAX_UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        self.undo.push(snap);
+        self.redo.clear();
+    }
+
+    pub fn undo(&mut self, current: CodeSnapshot) -> Option<CodeSnapshot> {
+        let prev = self.undo.pop()?;
+        if self.redo.len() >= MAX_UNDO_STEPS {
+            self.redo.remove(0);
+        }
+        self.redo.push(current);
+        Some(prev)
+    }
+
+    pub fn redo(&mut self, current: CodeSnapshot) -> Option<CodeSnapshot> {
+        let next = self.redo.pop()?;
+        if self.undo.len() >= MAX_UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        self.undo.push(current);
+        Some(next)
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
 }
 
 /// Map a world-space click point inside `pane_rect` to the nearest valid `(line, col)` caret.
@@ -738,6 +854,32 @@ pub fn emit_code_pane(
     is_editing: bool,
     has_shader_error: bool,
 ) {
+    emit_code_pane_with_selection(
+        scene,
+        pane_rect,
+        lines,
+        lang,
+        cursor,
+        None,
+        scroll_line,
+        is_editing,
+        has_shader_error,
+    );
+}
+
+/// Emit a syntax-highlighted, scrollable, caret- and selection-aware `Micro` code pane into `scene`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_code_pane_with_selection(
+    scene: &mut Scene,
+    pane_rect: WorldRect,
+    lines: &[String],
+    lang: CodeLanguage,
+    cursor: CodeCursor,
+    selection: Option<CodeSelection>,
+    scroll_line: usize,
+    is_editing: bool,
+    has_shader_error: bool,
+) {
     let pane_border = if has_shader_error {
         Color::from_hex(0xF87171)
     } else if is_editing {
@@ -802,6 +944,35 @@ pub fn emit_code_pane(
             ),
             Color::rgba(56, 189, 248, 22),
         );
+    }
+
+    // 2b. Multi-line text selection highlight rectangles behind syntax-colored tokens
+    if let Some(sel) = selection.filter(|s| !s.is_empty()) {
+        let (_, sel_end) = sel.ordered();
+        for (vis_idx, li) in (top_line..end_line).enumerate() {
+            let line_len = lines[li].chars().count();
+            let Some((c0, c1)) = sel.line_col_span(li, line_len) else {
+                continue;
+            };
+            let row_y = pane_rect.y + CODE_PAD_TOP + vis_idx as f64 * CODE_LINE_HEIGHT;
+            if row_y > pane_rect.bottom() {
+                break;
+            }
+            let x0 = text_x + (c0 as f64) * adv;
+            // Include a small visual newline width when selection continues to the next line
+            let trailing_nl = if li < sel_end.line { adv * 0.65 } else { 0.0 };
+            let width = ((c1.saturating_sub(c0) as f64) * adv + trailing_nl).max(2.0);
+            let max_w = (pane_rect.right() - x0 - 4.0).max(0.0);
+            if max_w > 0.5 {
+                scene.push_rounded_rect(
+                    WorldRect::new(x0, row_y - 1.5, width.min(max_w), CODE_LINE_HEIGHT - 0.5),
+                    2.5,
+                    Color::rgba(56, 189, 248, 88),
+                    0.0,
+                    Color::TRANSPARENT,
+                );
+            }
+        }
     }
 
     // 3. Line numbers and syntax-colored token spans

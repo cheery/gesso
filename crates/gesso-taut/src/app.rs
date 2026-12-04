@@ -1,9 +1,9 @@
 //! Interactive `CanvasHook` driving live `SOCK_SEQPACKET` Taut daemons or offline demo replay
 //! with full clickable workbench actions (`Pin`/`Unpin`, `INSPECT`, `SNAPSHOTS`/`RESTORE`,
-//! `TX`, `DIFF`/`RELOAD`, `FAULTS`, `REVIEWS`, `ANDON`).
+//! `TX`, `DIFF`/`RELOAD`, `FAULTS`, `REVIEWS`, `ANDON`, `OPS` `CALL`/`REACT`/`STEP`, and
+//! `Micro` log search/severity filtering).
 
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gesso_core::{Camera2D, Scene, ShaderId, Viewport};
@@ -11,23 +11,32 @@ use gesso_layout::SpatialWorkspace;
 use gesso_window::CanvasHook;
 
 use crate::client::TautSocketClient;
-use crate::mapper::{EdgeMeta, sync_snapshot_to_workspace_full};
+use crate::mapper::{EdgeMeta, LogFilter, sync_snapshot_to_workspace_with_filter};
 use crate::overlay::{
-    ActiveDrawer, WorkbenchAction, WorkbenchUiState, compute_workbench_layout, emit_taut_workbench,
-    hit_test_workbench, point_hits_overlay_panel,
+    ActiveDrawer, OpsInputFocus, OpsMode, WorkbenchAction, WorkbenchUiState,
+    compute_workbench_layout, emit_taut_workbench, hit_test_workbench, point_hits_overlay_panel,
 };
 use crate::protocol::{TautEvent, TautSnapshot, TautSnapshotEntry, demo_diamond_snapshot, parse_status};
 use crate::telemetry::TelemetryHistory;
+use crate::watch_queue::{
+    DEFAULT_WATCH_QUEUE_CAPACITY, MAX_WATCH_DRAIN_PER_TICK, WatchEventQueue, WatchQueueStats,
+};
 
 /// Lightweight live `STATUS` telemetry sample interval (1 Hz keeps laptop CPU quiet).
 const LIVE_TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Minimum interval between full live snapshot refreshes under `WATCH` event storms (`<= 5 Hz`).
+pub const MIN_LIVE_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+
 pub enum TautBackend {
     Live {
         client: TautSocketClient,
-        watch_rx: Option<mpsc::Receiver<TautEvent>>,
+        watch_queue: Option<WatchEventQueue>,
         canvas_path: Option<PathBuf>,
         last_telemetry_sample: Instant,
+        last_live_refresh: Instant,
+        pending_refresh: bool,
+        live_refresh_count: u64,
     },
     OfflineDemo {
         seq_counter: u64,
@@ -57,18 +66,27 @@ impl TautCanvasHook {
         client: TautSocketClient,
         canvas_path: Option<PathBuf>,
     ) -> Result<(Self, SpatialWorkspace), String> {
-        let watch_rx = client.spawn_watch().ok();
+        Self::live_with_watch_capacity(client, canvas_path, DEFAULT_WATCH_QUEUE_CAPACITY)
+    }
+
+    pub fn live_with_watch_capacity(
+        client: TautSocketClient,
+        canvas_path: Option<PathBuf>,
+        watch_capacity: usize,
+    ) -> Result<(Self, SpatialWorkspace), String> {
+        let watch_queue = client.spawn_watch_bounded(watch_capacity).ok();
         let snapshot = client.fetch_snapshot_with_canvas(Vec::new(), canvas_path.as_deref())?;
         let mut telemetry = TelemetryHistory::default();
         telemetry.record_snapshot(&snapshot);
         let ui_state = WorkbenchUiState::default();
         let mut ws = SpatialWorkspace::new();
-        let edges = sync_snapshot_to_workspace_full(
+        let edges = sync_snapshot_to_workspace_with_filter(
             &snapshot,
             &mut ws,
             None,
             ui_state.micro_pane_mode,
             Some(&telemetry),
+            Some(&ui_state.log_filter),
         );
         let msg = format!(
             "LIVE {} ({})",
@@ -80,13 +98,19 @@ impl TautCanvasHook {
             .and_then(|i| ws.cards.get(i))
             .map(|c| c.id.clone());
         let cards_clone = ws.cards.clone();
+        let now = Instant::now();
         Ok((
             Self {
                 backend: TautBackend::Live {
                     client,
-                    watch_rx,
+                    watch_queue,
                     canvas_path,
-                    last_telemetry_sample: Instant::now(),
+                    last_telemetry_sample: now,
+                    last_live_refresh: now
+                        .checked_sub(MIN_LIVE_REFRESH_INTERVAL)
+                        .unwrap_or(now),
+                    pending_refresh: false,
+                    live_refresh_count: 0,
                 },
                 snapshot,
                 telemetry,
@@ -105,12 +129,13 @@ impl TautCanvasHook {
         let telemetry = TelemetryHistory::seeded_for_demo(&snapshot);
         let ui_state = WorkbenchUiState::default();
         let mut ws = SpatialWorkspace::new();
-        let edges = sync_snapshot_to_workspace_full(
+        let edges = sync_snapshot_to_workspace_with_filter(
             &snapshot,
             &mut ws,
             None,
             ui_state.micro_pane_mode,
             Some(&telemetry),
+            Some(&ui_state.log_filter),
         );
         let selected_node_cache = ws
             .selected_card
@@ -129,7 +154,7 @@ impl TautCanvasHook {
                 telemetry,
                 edges,
                 ui_state,
-                last_action_msg: "DEMO | Click controls or P/I/S/T/D/F/A/X/!".to_string(),
+                last_action_msg: "DEMO | Click controls or P/I/S/T/D/O/L/G/A/X/!".to_string(),
                 selected_node_cache,
                 workspace_ref_for_overlay: cards_clone,
             },
@@ -157,6 +182,32 @@ impl TautCanvasHook {
         &self.last_action_msg
     }
 
+    pub fn live_refresh_count(&self) -> u64 {
+        match &self.backend {
+            TautBackend::Live {
+                live_refresh_count, ..
+            } => *live_refresh_count,
+            TautBackend::OfflineDemo { .. } => 0,
+        }
+    }
+
+    pub fn watch_queue_stats(&self) -> Option<WatchQueueStats> {
+        match &self.backend {
+            TautBackend::Live {
+                watch_queue: Some(q),
+                ..
+            } => Some(q.stats()),
+            _ => None,
+        }
+    }
+
+    fn selected_or_first_node(&self) -> String {
+        self.selected_node_cache
+            .clone()
+            .or_else(|| self.snapshot.status.nodes.first().map(|n| n.node.clone()))
+            .unwrap_or_else(|| "source".to_string())
+    }
+
     fn sync_workspace_cache(&mut self, workspace: &SpatialWorkspace) {
         self.workspace_ref_for_overlay = workspace.cards.clone();
         self.selected_node_cache = workspace
@@ -166,12 +217,13 @@ impl TautCanvasHook {
     }
 
     fn resync_workspace(&mut self, workspace: &mut SpatialWorkspace, status_shader: ShaderId) {
-        self.edges = sync_snapshot_to_workspace_full(
+        self.edges = sync_snapshot_to_workspace_with_filter(
             &self.snapshot,
             workspace,
             Some(status_shader),
             self.ui_state.micro_pane_mode,
             Some(&self.telemetry),
+            Some(&self.ui_state.log_filter),
         );
         self.sync_workspace_cache(workspace);
     }
@@ -181,13 +233,20 @@ impl TautCanvasHook {
             client,
             canvas_path,
             last_telemetry_sample,
+            last_live_refresh,
+            pending_refresh,
+            live_refresh_count,
             ..
         } = &mut self.backend
         {
             let events = self.snapshot.recent_events.clone();
+            let now = Instant::now();
+            *last_live_refresh = now;
+            *pending_refresh = false;
             match client.fetch_snapshot_with_canvas(events, canvas_path.as_deref()) {
                 Ok(snap) => {
-                    *last_telemetry_sample = Instant::now();
+                    *last_telemetry_sample = now;
+                    *live_refresh_count = live_refresh_count.saturating_add(1);
                     self.snapshot = snap;
                     self.telemetry.record_snapshot(&self.snapshot);
                     self.resync_workspace(workspace, status_shader);
@@ -730,6 +789,7 @@ impl TautCanvasHook {
                 true
             }
             WorkbenchAction::ToggleDiffDrawer => {
+                self.ui_state.ops_focus = OpsInputFocus::None;
                 self.ui_state.active_drawer = if self.ui_state.active_drawer == ActiveDrawer::Diff {
                     ActiveDrawer::None
                 } else {
@@ -741,6 +801,7 @@ impl TautCanvasHook {
                 true
             }
             WorkbenchAction::ToggleSnapshotsDrawer => {
+                self.ui_state.ops_focus = OpsInputFocus::None;
                 self.ui_state.active_drawer =
                     if self.ui_state.active_drawer == ActiveDrawer::Snapshots {
                         ActiveDrawer::None
@@ -750,6 +811,7 @@ impl TautCanvasHook {
                 true
             }
             WorkbenchAction::ToggleFaultsDrawer => {
+                self.ui_state.ops_focus = OpsInputFocus::None;
                 self.ui_state.active_drawer = if self.ui_state.active_drawer == ActiveDrawer::Faults
                 {
                     ActiveDrawer::None
@@ -758,8 +820,243 @@ impl TautCanvasHook {
                 };
                 true
             }
+            WorkbenchAction::ToggleOpsDrawer => {
+                if self.ui_state.active_drawer == ActiveDrawer::Ops {
+                    self.ui_state.active_drawer = ActiveDrawer::None;
+                    self.ui_state.ops_focus = OpsInputFocus::None;
+                } else {
+                    self.ui_state.active_drawer = ActiveDrawer::Ops;
+                }
+                true
+            }
+            WorkbenchAction::SetOpsMode(mode) => {
+                let node = self.selected_or_first_node();
+                let prev_default = self.ui_state.ops_mode.default_payload(&node);
+                self.ui_state.ops_mode = mode;
+                if self.ui_state.ops_payload.trim().is_empty()
+                    || self.ui_state.ops_payload == prev_default
+                {
+                    self.ui_state.ops_payload = mode.default_payload(&node);
+                }
+                self.last_action_msg = format!("Ops mode: {}", mode.label());
+                true
+            }
+            WorkbenchAction::FocusOpsPayload => {
+                self.ui_state.active_drawer = ActiveDrawer::Ops;
+                self.ui_state.ops_focus = if self.ui_state.ops_focus == OpsInputFocus::OpsPayload {
+                    OpsInputFocus::None
+                } else {
+                    OpsInputFocus::OpsPayload
+                };
+                true
+            }
+            WorkbenchAction::FocusLogQuery => {
+                self.ui_state.active_drawer = ActiveDrawer::Ops;
+                self.ui_state.ops_focus = if self.ui_state.ops_focus == OpsInputFocus::LogQuery {
+                    OpsInputFocus::None
+                } else {
+                    OpsInputFocus::LogQuery
+                };
+                true
+            }
+            WorkbenchAction::CycleOpsPreset => {
+                let node = self.selected_or_first_node();
+                let presets: Vec<String> = match self.ui_state.ops_mode {
+                    OpsMode::Call => vec![
+                        "status".to_string(),
+                        "ping".to_string(),
+                        "emit x=42".to_string(),
+                        "metrics".to_string(),
+                    ],
+                    OpsMode::React => vec![
+                        format!("0,0 until=10 {node}.x=42"),
+                        format!("0,0 until=25 {node}.x=100"),
+                        format!("10,0 until=50 {node}.x=7"),
+                    ],
+                    OpsMode::StepCommit => vec![
+                        "checkpoint".to_string(),
+                        "migrate".to_string(),
+                        "recompute".to_string(),
+                    ],
+                    OpsMode::StepDryRun => vec![
+                        "dry-check".to_string(),
+                        "validate".to_string(),
+                        "simulate".to_string(),
+                    ],
+                };
+                let next_idx = presets
+                    .iter()
+                    .position(|p| p == &self.ui_state.ops_payload)
+                    .map(|i| (i + 1) % presets.len())
+                    .unwrap_or(0);
+                self.ui_state.ops_payload = presets[next_idx].clone();
+                self.last_action_msg = format!("Ops preset: {}", self.ui_state.ops_payload);
+                true
+            }
+            WorkbenchAction::ExecuteOps => {
+                let node = self.selected_or_first_node();
+                let mode = self.ui_state.ops_mode;
+                let payload = {
+                    let trimmed = self.ui_state.ops_payload.trim();
+                    if trimmed.is_empty() {
+                        mode.default_payload(&node)
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
+                let cmd_summary = match mode {
+                    OpsMode::Call => format!("CALL {node} {payload}"),
+                    OpsMode::React => format!("REACT {payload}"),
+                    OpsMode::StepCommit => format!("STEP {node} commit=true {payload}"),
+                    OpsMode::StepDryRun => format!("STEP {node} commit=false {payload}"),
+                };
+                self.ui_state.ops_last_command = Some(cmd_summary);
+                match &mut self.backend {
+                    TautBackend::Live { client, .. } => {
+                        let res = match mode {
+                            OpsMode::Call => client.call_node(&node, &payload),
+                            OpsMode::React => client.react(&payload),
+                            OpsMode::StepCommit => client.step_node(&node, &payload, true),
+                            OpsMode::StepDryRun => client.step_node(&node, &payload, false),
+                        };
+                        match res {
+                            Ok(reply) => {
+                                self.ui_state.ops_last_ok = !reply.starts_with("ERR ");
+                                self.ui_state.ops_last_reply =
+                                    reply.lines().map(ToOwned::to_owned).collect();
+                                self.last_action_msg =
+                                    reply.lines().next().unwrap_or("OK").to_string();
+                                self.refresh_live(workspace, status_shader);
+                            }
+                            Err(e) => {
+                                self.ui_state.ops_last_ok = false;
+                                self.ui_state.ops_last_reply = vec![e.clone()];
+                                self.last_action_msg = e;
+                            }
+                        }
+                    }
+                    TautBackend::OfflineDemo {
+                        seq_counter,
+                        next_snap_num,
+                        ..
+                    } => {
+                        let seq = *seq_counter;
+                        *seq_counter += 1;
+                        let (reply_lines, ev, log_line, pulse) = match mode {
+                            OpsMode::Call => (
+                                vec![
+                                    "OK call".to_string(),
+                                    format!("node: {node}"),
+                                    format!("echo: {payload}"),
+                                    "elapsed_ms: 1.4".to_string(),
+                                ],
+                                TautEvent {
+                                    seq,
+                                    event: "call_ok".into(),
+                                    node: Some(node.clone()),
+                                    from: None,
+                                    to: None,
+                                    detail: Some(payload.clone()),
+                                },
+                                format!("[ops] OK CALL {node}: {payload}"),
+                                false,
+                            ),
+                            OpsMode::React => (
+                                vec![
+                                    "OK reacted".to_string(),
+                                    format!("spec: {payload}"),
+                                    "waves: 3".to_string(),
+                                    "fired: source, left, right, sink".to_string(),
+                                ],
+                                TautEvent {
+                                    seq,
+                                    event: "reactor_reaction".into(),
+                                    node: None,
+                                    from: Some(node.clone()),
+                                    to: Some("sink".into()),
+                                    detail: Some(payload.clone()),
+                                },
+                                format!("[ops] INFO REACT {payload} -> 3 waves"),
+                                true,
+                            ),
+                            OpsMode::StepCommit => {
+                                let snap_id = format!("snap-{:03}", *next_snap_num);
+                                *next_snap_num += 1;
+                                (
+                                    vec![
+                                        "OK step_committed".to_string(),
+                                        format!("node: {node}"),
+                                        format!("commit_snap: {snap_id}"),
+                                        format!("payload: {payload}"),
+                                    ],
+                                    TautEvent {
+                                        seq,
+                                        event: "step_committed".into(),
+                                        node: Some(node.clone()),
+                                        from: None,
+                                        to: None,
+                                        detail: Some(snap_id.clone()),
+                                    },
+                                    format!("[ops] OK STEP commit=true ({snap_id}): {payload}"),
+                                    false,
+                                )
+                            }
+                            OpsMode::StepDryRun => (
+                                vec![
+                                    "OK step_rolled_back".to_string(),
+                                    format!("node: {node}"),
+                                    "commit: false (dry-run restored)".to_string(),
+                                    format!("payload: {payload}"),
+                                ],
+                                TautEvent {
+                                    seq,
+                                    event: "step_rolled_back".into(),
+                                    node: Some(node.clone()),
+                                    from: None,
+                                    to: None,
+                                    detail: Some(payload.clone()),
+                                },
+                                format!("[ops] WARN STEP dry-run rolled back: {payload}"),
+                                false,
+                            ),
+                        };
+                        self.snapshot
+                            .logs
+                            .entry(node.clone())
+                            .or_default()
+                            .push(log_line);
+                        self.push_event(ev);
+                        if pulse {
+                            self.telemetry.record_demo_pulse(&self.snapshot, seq);
+                        }
+                        self.ui_state.ops_last_ok = true;
+                        let first_line = reply_lines
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "OK".to_string());
+                        self.ui_state.ops_last_reply = reply_lines;
+                        self.resync_workspace(workspace, status_shader);
+                        self.last_action_msg = format!("{} -> {first_line}", mode.label());
+                    }
+                }
+                true
+            }
+            WorkbenchAction::CycleLogSeverity => {
+                self.ui_state.log_filter.severity = self.ui_state.log_filter.severity.next();
+                self.resync_workspace(workspace, status_shader);
+                self.last_action_msg =
+                    format!("Log filter: {}", self.ui_state.log_filter.badge_summary());
+                true
+            }
+            WorkbenchAction::ClearLogFilter => {
+                self.ui_state.log_filter = LogFilter::default();
+                self.resync_workspace(workspace, status_shader);
+                self.last_action_msg = "Log filter cleared".to_string();
+                true
+            }
             WorkbenchAction::CloseDrawer => {
                 self.ui_state.active_drawer = ActiveDrawer::None;
+                self.ui_state.ops_focus = OpsInputFocus::None;
                 true
             }
             WorkbenchAction::ApplyReload => {
@@ -895,20 +1192,51 @@ impl CanvasHook for TautCanvasHook {
     fn on_tick(&mut self, workspace: &mut SpatialWorkspace, status_shader: ShaderId) -> bool {
         self.sync_workspace_cache(workspace);
 
-        let mut got_events = Vec::new();
+        let mut drained_batch = None;
         if let TautBackend::Live {
-            watch_rx: Some(rx), ..
+            watch_queue: Some(queue),
+            ..
         } = &self.backend
         {
-            while let Ok(ev) = rx.try_recv() {
-                got_events.push(ev);
+            let batch = queue.drain_batch(MAX_WATCH_DRAIN_PER_TICK);
+            if !batch.events.is_empty()
+                || batch.needs_refresh
+                || batch.total_dropped != self.ui_state.watch_dropped_total
+            {
+                drained_batch = Some(batch);
             }
         }
-        if !got_events.is_empty() {
-            for ev in got_events {
+
+        let mut changed = false;
+        if let Some(batch) = drained_batch {
+            self.ui_state.watch_dropped_total = batch.total_dropped;
+            for ev in batch.events {
                 self.push_event(ev);
+                changed = true;
             }
-            return self.refresh_live(workspace, status_shader);
+            if batch.needs_refresh {
+                if let TautBackend::Live {
+                    pending_refresh, ..
+                } = &mut self.backend
+                {
+                    *pending_refresh = true;
+                }
+            }
+        }
+
+        let should_refresh_now = matches!(
+            &self.backend,
+            TautBackend::Live {
+                pending_refresh: true,
+                last_live_refresh,
+                ..
+            } if last_live_refresh.elapsed() >= MIN_LIVE_REFRESH_INTERVAL
+        );
+        if should_refresh_now {
+            return self.refresh_live(workspace, status_shader) || changed;
+        }
+        if changed {
+            return true;
         }
         self.refresh_live_telemetry(workspace, status_shader)
     }
@@ -962,14 +1290,18 @@ impl CanvasHook for TautCanvasHook {
         ) {
             return self.dispatch_action(action, workspace, status_shader);
         }
-        point_hits_overlay_panel(
+        let hits_panel = point_hits_overlay_panel(
             screen_pt,
             viewport,
             ui_scale,
             &self.snapshot,
             self.selected_node_cache.as_deref(),
             &self.ui_state,
-        )
+        );
+        if !hits_panel && self.ui_state.ops_focus != OpsInputFocus::None {
+            self.ui_state.ops_focus = OpsInputFocus::None;
+        }
+        hits_panel
     }
 
     fn on_select_card(
@@ -1026,6 +1358,15 @@ impl CanvasHook for TautCanvasHook {
             }
             "e" | "E" => {
                 self.dispatch_action(WorkbenchAction::ToggleFaultsDrawer, workspace, status_shader)
+            }
+            "o" | "O" => {
+                self.dispatch_action(WorkbenchAction::ToggleOpsDrawer, workspace, status_shader)
+            }
+            "l" | "L" => {
+                self.dispatch_action(WorkbenchAction::CycleLogSeverity, workspace, status_shader)
+            }
+            "g" | "G" => {
+                self.dispatch_action(WorkbenchAction::FocusLogQuery, workspace, status_shader)
             }
             "t" | "T" => {
                 let Some(node_name) = selected_node else {
@@ -1128,8 +1469,101 @@ impl CanvasHook for TautCanvasHook {
         Some(self.last_action_msg.clone())
     }
 
+    fn wants_text_input(&self) -> bool {
+        self.ui_state.ops_focus != OpsInputFocus::None
+    }
+
+    fn on_text_input(
+        &mut self,
+        special: Option<&str>,
+        text: Option<&str>,
+        workspace: &mut SpatialWorkspace,
+        status_shader: ShaderId,
+    ) -> bool {
+        let focus = self.ui_state.ops_focus;
+        if focus == OpsInputFocus::None {
+            return false;
+        }
+        if let Some(sp) = special {
+            match sp {
+                "Escape" => {
+                    self.ui_state.ops_focus = OpsInputFocus::None;
+                    return true;
+                }
+                "Enter" => {
+                    self.ui_state.ops_focus = OpsInputFocus::None;
+                    if focus == OpsInputFocus::OpsPayload {
+                        return self.dispatch_action(
+                            WorkbenchAction::ExecuteOps,
+                            workspace,
+                            status_shader,
+                        );
+                    }
+                    return true;
+                }
+                "Backspace" => {
+                    match focus {
+                        OpsInputFocus::OpsPayload => {
+                            self.ui_state.ops_payload.pop();
+                        }
+                        OpsInputFocus::LogQuery => {
+                            self.ui_state.log_filter.query.pop();
+                            self.resync_workspace(workspace, status_shader);
+                            self.last_action_msg = format!(
+                                "Log filter: {}",
+                                self.ui_state.log_filter.badge_summary()
+                            );
+                        }
+                        OpsInputFocus::None => {}
+                    }
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+        if let Some(s) = text {
+            let mut appended = false;
+            for ch in s.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                match focus {
+                    OpsInputFocus::OpsPayload => {
+                        if self.ui_state.ops_payload.chars().count() < 120 {
+                            self.ui_state.ops_payload.push(ch);
+                            appended = true;
+                        }
+                    }
+                    OpsInputFocus::LogQuery => {
+                        if self.ui_state.log_filter.query.chars().count() < 64 {
+                            self.ui_state.log_filter.query.push(ch);
+                            appended = true;
+                        }
+                    }
+                    OpsInputFocus::None => {}
+                }
+            }
+            if appended && focus == OpsInputFocus::LogQuery {
+                self.resync_workspace(workspace, status_shader);
+                self.last_action_msg =
+                    format!("Log filter: {}", self.ui_state.log_filter.badge_summary());
+            }
+            return appended;
+        }
+        false
+    }
+
     fn needs_periodic_tick(&self) -> bool {
-        matches!(self.backend, TautBackend::Live { watch_rx: Some(_), .. })
+        matches!(
+            self.backend,
+            TautBackend::Live {
+                watch_queue: Some(_),
+                ..
+            } | TautBackend::Live {
+                pending_refresh: true,
+                ..
+            }
+        )
     }
 
     fn minimap_placement(

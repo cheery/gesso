@@ -6,17 +6,19 @@ pub mod mapper;
 pub mod overlay;
 pub mod protocol;
 pub mod telemetry;
+pub mod watch_queue;
 
-pub use app::{TautBackend, TautCanvasHook};
+pub use app::{MIN_LIVE_REFRESH_INTERVAL, TautBackend, TautCanvasHook};
 pub use client::{TautSocketClient, default_socket_path, named_socket_path};
 pub use mapper::{
-    EdgeMeta, MicroPaneMode, sync_snapshot_to_workspace, sync_snapshot_to_workspace_full,
+    EdgeMeta, LogFilter, LogSeverityFilter, MicroPaneMode, sync_snapshot_to_workspace,
+    sync_snapshot_to_workspace_full, sync_snapshot_to_workspace_with_filter,
     sync_snapshot_to_workspace_with_mode,
 };
 pub use overlay::{
-    ActiveDrawer, OverlayButton, OverlayScreenLayout, WorkbenchAction, WorkbenchUiState,
-    compute_overlay_layout, compute_workbench_layout, emit_taut_overlays, emit_taut_workbench,
-    hit_test_workbench, point_hits_overlay_panel,
+    ActiveDrawer, OpsInputFocus, OpsMode, OverlayButton, OverlayScreenLayout, WorkbenchAction,
+    WorkbenchUiState, compute_overlay_layout, compute_workbench_layout, emit_taut_overlays,
+    emit_taut_workbench, hit_test_workbench, point_hits_overlay_panel,
 };
 pub use protocol::{
     TautAndonState, TautDiffReport, TautEvent, TautFaultEntry, TautGraphNode, TautNodeDiff,
@@ -26,6 +28,10 @@ pub use protocol::{
     parse_review_detail, parse_reviews, parse_snapshots, parse_status,
 };
 pub use telemetry::{DEFAULT_HISTORY_CAP, NodeTelemetryBuffer, TelemetryHistory};
+pub use watch_queue::{
+    DEFAULT_WATCH_QUEUE_CAPACITY, MAX_WATCH_DRAIN_PER_TICK, WatchDrainBatch, WatchEventQueue,
+    WatchQueueStats,
+};
 
 #[cfg(test)]
 mod tests {
@@ -706,11 +712,13 @@ warning: [WARN] grants host write access to /etc";
                 ActiveDrawer::Diff,
                 ActiveDrawer::Snapshots,
                 ActiveDrawer::Faults,
+                ActiveDrawer::Ops,
             ] {
                 let ui = WorkbenchUiState {
                     active_drawer: drawer,
                     micro_pane_mode: MicroPaneMode::Combined,
                     hovered_action: None,
+                    ..Default::default()
                 };
                 let l = compute_workbench_layout(vp, scale, &snap, Some("source"), &ui);
 
@@ -935,6 +943,7 @@ warning: [WARN] grants host write access to /etc";
                 active_drawer: ActiveDrawer::None,
                 micro_pane_mode: MicroPaneMode::Inspect,
                 hovered_action: None,
+                ..Default::default()
             };
             emit_taut_workbench(
                 &mut scene_micro,
@@ -964,6 +973,7 @@ warning: [WARN] grants host write access to /etc";
                 active_drawer: ActiveDrawer::Diff,
                 micro_pane_mode: MicroPaneMode::Combined,
                 hovered_action: Some(WorkbenchAction::ApproveReview(1)),
+                ..Default::default()
             };
             let mut scene_diff = Scene::new(Color::from_hex(0x0B1020));
             ws_meso.solve_and_emit(&mut engine, &cam_meso, &mut scene_diff);
@@ -1004,6 +1014,7 @@ warning: [WARN] grants host write access to /etc";
                 active_drawer: ActiveDrawer::Snapshots,
                 micro_pane_mode: MicroPaneMode::Combined,
                 hovered_action: None,
+                ..Default::default()
             };
             let mut scene_snaps = Scene::new(Color::from_hex(0x0B1020));
             ws_meso.emit_cached(&mut scene_snaps);
@@ -1261,6 +1272,579 @@ warning: [WARN] grants host write access to /etc";
             let frame = renderer.render_at_time(&scene, &fit_cam, vp, 0.8).unwrap();
             let _ = std::fs::create_dir_all("outputs/wrk012");
             let _ = frame.write_png("outputs/wrk012/taut_with_minimap.png");
+        }
+    }
+
+    /// SPEC-014 Example 1: Bounded `WatchEventQueue` ring invariants + 2,500-packet real kernel
+    /// `AF_UNIX` `SOCK_SEQPACKET` storm stress test with refresh coalescing.
+    #[test]
+    fn spec014_example_1_bounded_watch_queue_and_seqpacket_storm() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        // Part 1: Deterministic unit ring-queue invariants (capacity = 64, push 2000)
+        let q = WatchEventQueue::new(64);
+        for seq in 1..=2000u64 {
+            q.push(TautEvent {
+                seq,
+                event: "reactor_reaction".into(),
+                node: Some("source".into()),
+                from: None,
+                to: None,
+                detail: None,
+            });
+        }
+        let stats = q.stats();
+        assert_eq!(stats.capacity, 64);
+        assert_eq!(stats.current_len, 64);
+        assert_eq!(stats.high_water_mark, 64);
+        assert_eq!(stats.total_received, 2000);
+        assert_eq!(stats.total_dropped, 1936);
+
+        let batch = q.drain_batch(32);
+        assert!(batch.needs_refresh);
+        assert_eq!(batch.total_dropped, 1968);
+        assert_eq!(
+            batch.total_dropped + batch.events.len() as u64,
+            batch.total_received
+        );
+        assert_eq!(batch.events.len(), 32);
+        assert_eq!(batch.events.first().unwrap().seq, 1969);
+        assert_eq!(batch.events.last().unwrap().seq, 2000);
+        for w in batch.events.windows(2) {
+            assert_eq!(w[0].seq + 1, w[1].seq);
+        }
+        assert_eq!(q.stats().current_len, 0);
+
+        // Part 2: Real kernel AF_UNIX SOCK_SEQPACKET 2,500-event storm into TautCanvasHook
+        let (sock_path, listener) = bind_test_seqpacket("spec014_storm");
+        let start_storm = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let start_storm_srv = Arc::clone(&start_storm);
+        let stop_server_srv = Arc::clone(&stop_server);
+
+        let server = thread::spawn(move || {
+            let mut storm_handle: Option<thread::JoinHandle<()>> = None;
+            loop {
+                if stop_server_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
+                if ready <= 0 {
+                    continue;
+                }
+                let cfd = unsafe {
+                    libc::accept4(
+                        listener.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                if cfd < 0 {
+                    continue;
+                }
+                let conn = unsafe { OwnedFd::from_raw_fd(cfd) };
+                let mut buf = [0u8; 4096];
+                let n = unsafe {
+                    libc::recv(
+                        conn.as_raw_fd(),
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                        0,
+                    )
+                };
+                if n <= 0 {
+                    continue;
+                }
+                let cmd = String::from_utf8_lossy(&buf[..n as usize]).to_string();
+                if cmd == "WATCH" {
+                    let ack = b"OK watching";
+                    unsafe {
+                        libc::send(
+                            conn.as_raw_fd(),
+                            ack.as_ptr().cast::<libc::c_void>(),
+                            ack.len(),
+                            libc::MSG_NOSIGNAL,
+                        );
+                    }
+                    let start_flag = Arc::clone(&start_storm_srv);
+                    storm_handle = Some(thread::spawn(move || {
+                        while !start_flag.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        for seq in 1..=2500u64 {
+                            let pkt = format!(
+                                "seq: {seq}\nevent: reactor_reaction\nfrom: source\nto: left"
+                            );
+                            let rc = unsafe {
+                                libc::send(
+                                    conn.as_raw_fd(),
+                                    pkt.as_ptr().cast::<libc::c_void>(),
+                                    pkt.len(),
+                                    libc::MSG_NOSIGNAL,
+                                )
+                            };
+                            if rc < 0 {
+                                break;
+                            }
+                        }
+                        // Keep socket open briefly so reader finishes draining kernel buffer
+                        thread::sleep(Duration::from_millis(30));
+                        drop(conn);
+                    }));
+                    continue;
+                }
+                let reply = match cmd.as_str() {
+                    "STATUS" => "backend: cgroup-v2\nandon: clear\nwip: 1/2\nfaults: 0\npending_reviews: 0\n\nnode: source\nstate: running\npid: 7001\npinned: true\nleases: 0".to_string(),
+                    "GRAPH" => "node: source\nlevel: 0\ngc_root: true\ngc_reachable: true\ndeclared_pulls: none\nactive_pulls: none\ninbound_leases: 0".to_string(),
+                    "REVIEWS" => "reviews: 0\npending: 0".to_string(),
+                    "ANDON" => "andon: clear".to_string(),
+                    "FAULTS" => "faults: 0".to_string(),
+                    "LOGS source" => "node: source\nlines: 1\n\n[ok] storm test ready".to_string(),
+                    "INSPECT source" => "node: source\nstate: running\nsandbox: landlock\nseccomp: baseline\nallow_tcp: false".to_string(),
+                    "SNAPSHOTS source" => "snapshots: 0\nnode: source".to_string(),
+                    other => format!("ERR unknown {other}"),
+                };
+                unsafe {
+                    libc::send(
+                        conn.as_raw_fd(),
+                        reply.as_ptr().cast::<libc::c_void>(),
+                        reply.len(),
+                        libc::MSG_NOSIGNAL,
+                    );
+                }
+            }
+            if let Some(h) = storm_handle {
+                let _ = h.join();
+            }
+        });
+
+        let client = TautSocketClient::new(&sock_path);
+        let (mut hook, mut ws) = TautCanvasHook::live_with_watch_capacity(client, None, 128)
+            .expect("live_with_watch_capacity must connect");
+        assert_eq!(hook.live_refresh_count(), 0);
+
+        // Release the 2,500-packet WATCH storm and tick the UI hook repeatedly
+        start_storm.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut max_drain_tick = Duration::ZERO;
+        while Instant::now() < deadline {
+            let prev_refreshes = hook.live_refresh_count();
+            let t0 = Instant::now();
+            let _ = hook.on_tick(&mut ws, ShaderId(0));
+            let dt = t0.elapsed();
+            if hook.live_refresh_count() == prev_refreshes {
+                max_drain_tick = max_drain_tick.max(dt);
+            }
+            if let Some(st) = hook.watch_queue_stats() {
+                if st.total_received >= 2500 && st.current_len == 0 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let final_stats = hook.watch_queue_stats().expect("bounded watch queue active");
+        assert_eq!(final_stats.total_received, 2500);
+        assert!(
+            final_stats.high_water_mark <= 128,
+            "queue exceeded bound 128: {}",
+            final_stats.high_water_mark
+        );
+        assert!(
+            hook.live_refresh_count() <= 2,
+            "refresh coalescing failed under 2500-event storm: {} refreshes",
+            hook.live_refresh_count()
+        );
+        assert!(
+            max_drain_tick < Duration::from_millis(5),
+            "on_tick drain exceeded 5ms: {max_drain_tick:?}"
+        );
+        assert_eq!(
+            hook.snapshot().recent_events.last().map(|e| e.seq),
+            Some(2500),
+            "newest event seq=2500 must survive coalescing"
+        );
+
+        stop_server.store(true, Ordering::Release);
+        drop(hook);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    /// SPEC-014 Example 2: Live `AF_UNIX` `SOCK_SEQPACKET` loopback & offline `CALL`/`REACT`/`STEP`
+    /// RPC execution + `ActiveDrawer::Ops` zero-overlap check across `ui_scale`.
+    #[test]
+    fn spec014_example_2_call_react_step_loopback_and_offline_ops_drawer() {
+        // Part 1: Real AF_UNIX SOCK_SEQPACKET loopback verifying exact wire payloads
+        let (sock_path, listener) = bind_test_seqpacket("spec014_ops");
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let cfd = unsafe {
+                    libc::accept4(
+                        listener.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                if cfd < 0 {
+                    break;
+                }
+                let conn = unsafe { OwnedFd::from_raw_fd(cfd) };
+                let mut buf = [0u8; 4096];
+                let n = unsafe {
+                    libc::recv(
+                        conn.as_raw_fd(),
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                        0,
+                    )
+                };
+                if n <= 0 {
+                    continue;
+                }
+                let cmd = String::from_utf8_lossy(&buf[..n as usize]).to_string();
+                let reply = match cmd.as_str() {
+                    "CALL source\nping" => "OK call\nnode: source\npong: true".to_string(),
+                    "REACT 0,0 until=10 source.x=42" => {
+                        "OK reacted\nwaves: 2\nfired: source, left".to_string()
+                    }
+                    "STEP left commit=true\nmigrate" => {
+                        "OK step_committed\nnode: left\ncommit_snap: snap-020".to_string()
+                    }
+                    "STEP left commit=false\ndry" => {
+                        "OK step_rolled_back\nnode: left\ncommit: false".to_string()
+                    }
+                    other => format!("ERR unexpected: {other:?}"),
+                };
+                unsafe {
+                    libc::send(
+                        conn.as_raw_fd(),
+                        reply.as_ptr().cast::<libc::c_void>(),
+                        reply.len(),
+                        libc::MSG_NOSIGNAL,
+                    );
+                }
+            }
+        });
+
+        let client = TautSocketClient::new(&sock_path);
+        let call_r = client.call_node("source", "ping").expect("CALL loopback");
+        assert!(call_r.contains("pong: true"), "got {call_r}");
+        let react_r = client
+            .react("0,0 until=10 source.x=42")
+            .expect("REACT loopback");
+        assert!(react_r.contains("waves: 2"), "got {react_r}");
+        let step_c = client
+            .step_node("left", "migrate", true)
+            .expect("STEP commit loopback");
+        assert!(step_c.contains("snap-020"), "got {step_c}");
+        let step_d = client
+            .step_node("left", "dry", false)
+            .expect("STEP dry loopback");
+        assert!(step_d.contains("step_rolled_back"), "got {step_d}");
+
+        let _ = server.join();
+        let _ = std::fs::remove_file(&sock_path);
+
+        // Part 2: Offline Ops drawer end-to-end state machine + keyboard text input
+        let (mut hook, mut ws) = TautCanvasHook::offline_demo();
+        let vp = Viewport::new(1280, 720);
+        let shader = ShaderId(0);
+
+        assert!(hook.on_key("o", &mut ws, shader));
+        assert_eq!(hook.ui_state().active_drawer, ActiveDrawer::Ops);
+
+        // Type into OpsPayload and execute via Enter
+        assert!(hook.dispatch_action(WorkbenchAction::FocusOpsPayload, &mut ws, shader));
+        assert!(hook.wants_text_input());
+        // Clear default "status" and type "ping"
+        for _ in 0..8 {
+            assert!(hook.on_text_input(Some("Backspace"), None, &mut ws, shader));
+        }
+        assert!(hook.on_text_input(None, Some("ping"), &mut ws, shader));
+        assert_eq!(hook.ui_state().ops_payload, "ping");
+        assert!(hook.on_text_input(Some("Enter"), None, &mut ws, shader));
+        assert!(!hook.wants_text_input());
+        assert!(hook.ui_state().ops_last_ok);
+        assert!(
+            hook.ui_state()
+                .ops_last_reply
+                .iter()
+                .any(|l| l.contains("echo: ping"))
+        );
+        assert_eq!(
+            hook.snapshot().recent_events.last().unwrap().event,
+            "call_ok"
+        );
+
+        // Execute React, StepCommit, StepDryRun via actions
+        for (mode, expected_ev) in [
+            (OpsMode::React, "reactor_reaction"),
+            (OpsMode::StepCommit, "step_committed"),
+            (OpsMode::StepDryRun, "step_rolled_back"),
+        ] {
+            assert!(hook.dispatch_action(WorkbenchAction::SetOpsMode(mode), &mut ws, shader));
+            assert!(hook.dispatch_action(WorkbenchAction::ExecuteOps, &mut ws, shader));
+            assert_eq!(
+                hook.snapshot().recent_events.last().unwrap().event,
+                expected_ev
+            );
+            assert!(hook.ui_state().ops_last_ok);
+            assert!(!hook.ui_state().ops_last_reply.is_empty());
+        }
+
+        // Verify zero button overlap across ui_scale in [1.0, 1.5, 2.0, 2.5] with Ops drawer open
+        for scale in [1.0, 1.5, 2.0, 2.5] {
+            let l = compute_workbench_layout(vp, scale, hook.snapshot(), Some("source"), hook.ui_state());
+            assert!(l.drawer.is_some());
+            for (i, a) in l.buttons.iter().enumerate() {
+                for (j, b) in l.buttons.iter().enumerate() {
+                    if i < j {
+                        assert!(
+                            !rects_overlap(a.rect, b.rect),
+                            "Ops drawer button overlap at scale={scale}: '{}' vs '{}'",
+                            a.label,
+                            b.label
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// SPEC-014 Example 3: `Micro` log severity + substring filtering with 0 `drape-core` violations.
+    #[test]
+    fn spec014_example_3_micro_log_severity_and_substring_filtering() {
+        let mut engine = load_drape_engine();
+        let sample_lines = vec![
+            "[00:01] INFO booted landlock ABI 8".to_string(),
+            "[00:02] OK pull_granted lease #11".to_string(),
+            "[00:03] WARN rss 15.1M / 16.0M".to_string(),
+            "[00:04] WARN retry backoff 250ms".to_string(),
+            "[00:05] ERROR lease_denied for right".to_string(),
+            "[00:06] ANDON: cgroup memory.max exceeded".to_string(),
+        ];
+
+        // All
+        let f_all = LogFilter {
+            query: String::new(),
+            severity: LogSeverityFilter::All,
+        };
+        let (all_out, all_total) = f_all.filter_lines(&sample_lines);
+        assert_eq!(all_total, 6);
+        assert_eq!(all_out.len(), 6);
+
+        // WarnPlus
+        let f_warn = LogFilter {
+            query: String::new(),
+            severity: LogSeverityFilter::WarnPlus,
+        };
+        let (warn_out, warn_total) = f_warn.filter_lines(&sample_lines);
+        assert_eq!(warn_total, 6);
+        assert_eq!(warn_out.len(), 4);
+        assert!(warn_out.iter().all(|l| !l.contains("INFO") && !l.contains("OK ")));
+
+        // ErrorOnly
+        let f_err = LogFilter {
+            query: String::new(),
+            severity: LogSeverityFilter::ErrorOnly,
+        };
+        let (err_out, err_total) = f_err.filter_lines(&sample_lines);
+        assert_eq!(err_total, 6);
+        assert_eq!(err_out.len(), 2);
+        assert!(err_out[0].contains("lease_denied"));
+        assert!(err_out[1].contains("ANDON"));
+
+        // Case-insensitive substring + ErrorOnly
+        let f_lease = LogFilter {
+            query: "LEASE".to_string(),
+            severity: LogSeverityFilter::ErrorOnly,
+        };
+        let (lease_out, lease_total) = f_lease.filter_lines(&sample_lines);
+        assert_eq!(lease_total, 6);
+        assert_eq!(lease_out, vec!["[00:05] ERROR lease_denied for right"]);
+
+        // Sync into SpatialWorkspace & verify Micro header + non-matching diagnostic + 0 Drape violations
+        let mut snap = demo_diamond_snapshot(false);
+        snap.logs.insert("source".to_string(), sample_lines);
+        let mut ws = SpatialWorkspace::new();
+        let _ = sync_snapshot_to_workspace_with_filter(
+            &snap,
+            &mut ws,
+            None,
+            MicroPaneMode::Logs,
+            None,
+            Some(&f_lease),
+        );
+        let src_card = ws.cards.iter().find(|c| c.id == "source").unwrap();
+        assert_eq!(src_card.code_language, gesso_layout::CodeLanguage::Log);
+        assert!(src_card.code_lines[0].contains("(1/6)"));
+        assert!(src_card.code_lines[1].contains("lease_denied"));
+
+        let f_none = LogFilter {
+            query: "does_not_exist_xyz".to_string(),
+            severity: LogSeverityFilter::All,
+        };
+        let _ = sync_snapshot_to_workspace_with_filter(
+            &snap,
+            &mut ws,
+            None,
+            MicroPaneMode::Logs,
+            None,
+            Some(&f_none),
+        );
+        let src_empty = ws.cards.iter().find(|c| c.id == "source").unwrap();
+        assert!(
+            src_empty
+                .code_lines
+                .iter()
+                .any(|l| l.contains("(0/6 matching lines)")),
+            "expected explicit 0/6 diagnostic, got {:?}",
+            src_empty.code_lines
+        );
+
+        let cam = Camera2D::new([-450.0, 0.0], 1.4);
+        let _ = ws.solve_all(&mut engine, &cam);
+        for card in &ws.cards {
+            let solved = card.last_solved().unwrap();
+            assert!(verify_hard_invariants(&solved.tree, &solved.result).is_empty());
+        }
+    }
+
+    /// SPEC-014 Example 4: Headless golden render of `ActiveDrawer::Ops` + filtered `Micro` logs
+    /// on both `AdapterPreference::Auto` and `AdapterPreference::SoftwareFallback`.
+    #[test]
+    fn spec014_example_4_headless_golden_ops_drawer_and_filtered_logs() {
+        let mut engine = load_drape_engine();
+        let vp = Viewport::new(1280, 720);
+        let ui_scale = 1.25;
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let shader_id = renderer.register_shader(STATUS_SHADER_WGSL).unwrap();
+
+            let mut snap = demo_diamond_snapshot(false);
+            snap.logs.insert(
+                "source".to_string(),
+                vec![
+                    "[00:01] INFO landlock ABI 8 + seccomp armed".to_string(),
+                    "[00:02] OK react(0,0) -> emit x=42".to_string(),
+                    "[00:03] WARN rss 14.8M / 16.0M approaching cap".to_string(),
+                    "[00:04] ERROR lease_denied timeout on right".to_string(),
+                    "[00:05] WARN retry backoff 250ms succeeded".to_string(),
+                ],
+            );
+            let hist = TelemetryHistory::seeded_for_demo(&snap);
+
+            let ui = WorkbenchUiState {
+                active_drawer: ActiveDrawer::Ops,
+                micro_pane_mode: MicroPaneMode::Logs,
+                hovered_action: Some(WorkbenchAction::ExecuteOps),
+                ops_mode: OpsMode::React,
+                ops_payload: "0,0 until=10 source.x=42".to_string(),
+                ops_focus: OpsInputFocus::OpsPayload,
+                ops_last_command: Some("REACT 0,0 until=10 source.x=42".to_string()),
+                ops_last_reply: vec![
+                    "OK reacted".to_string(),
+                    "spec: 0,0 until=10 source.x=42".to_string(),
+                    "waves: 3".to_string(),
+                    "fired: source, left, right, sink".to_string(),
+                ],
+                ops_last_ok: true,
+                log_filter: LogFilter {
+                    query: String::new(),
+                    severity: LogSeverityFilter::WarnPlus,
+                },
+                watch_dropped_total: 412,
+            };
+
+            let mut ws = SpatialWorkspace::new();
+            let edges = sync_snapshot_to_workspace_with_filter(
+                &snap,
+                &mut ws,
+                Some(shader_id),
+                ui.micro_pane_mode,
+                Some(&hist),
+                Some(&ui.log_filter),
+            );
+            // Give `source` card slightly taller Micro inspection height so all filtered log lines
+            // (header + WARN + ERROR + WARN) render clearly between toolbar and WATCH stream.
+            if let Some(src) = ws.cards.iter_mut().find(|c| c.id == "source") {
+                src.rect.h = 440.0;
+            }
+            let cam = Camera2D::new([-215.0, 62.0], 1.14);
+            let mut scene = Scene::new(Color::from_hex(0x0B1020));
+            ws.solve_and_emit(&mut engine, &cam, &mut scene);
+            for card in &ws.cards {
+                let solved = card.last_solved().unwrap();
+                assert!(verify_hard_invariants(&solved.tree, &solved.result).is_empty());
+            }
+            assert_eq!(ws.cards[0].last_solved().unwrap().tier, SemanticTier::Micro);
+            assert!(ws.cards[0].code_lines[0].contains("(3/5)"));
+
+            emit_taut_workbench(
+                &mut scene,
+                &ws,
+                &snap,
+                &edges,
+                &cam,
+                vp,
+                0.9,
+                ui_scale,
+                Some("source"),
+                &ui,
+            );
+
+            let layout = compute_workbench_layout(vp, ui_scale, &snap, Some("source"), &ui);
+            let dr = layout.drawer.expect("Ops drawer must be present");
+            for (i, a) in layout.buttons.iter().enumerate() {
+                for (j, b) in layout.buttons.iter().enumerate() {
+                    if i < j {
+                        assert!(!rects_overlap(a.rect, b.rect));
+                    }
+                }
+            }
+
+            let frame = renderer.render_at_time(&scene, &cam, vp, 0.9).unwrap();
+            assert!(frame
+                .encode_png()
+                .unwrap()
+                .starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            // Confirm Ops drawer rendered distinct cyan/emerald border & control pixels
+            let mut accent_px = 0usize;
+            for y in (dr[1] as u32)..((dr[1] + dr[3]) as u32).min(vp.height) {
+                for x in (dr[0] as u32)..((dr[0] + dr[2]) as u32).min(vp.width) {
+                    let [r, g, b, _] = frame.pixel(x, y);
+                    if (b > 130 && g > 110 && r < 140) || (g > 140 && r < 110) {
+                        accent_px += 1;
+                    }
+                }
+            }
+            assert!(
+                accent_px > 400,
+                "expected accent pixels inside Ops drawer, got {accent_px}"
+            );
+
+            if dump && pref == AdapterPreference::Auto {
+                let _ = std::fs::create_dir_all("outputs/wrk016");
+                let _ = frame.write_png("outputs/wrk016/taut_ops_and_log_filter.png");
+            }
         }
     }
 }

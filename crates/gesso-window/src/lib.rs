@@ -56,6 +56,24 @@ pub trait CanvasHook {
         false
     }
 
+    /// Return `true` while an overlay text input (e.g. Taut Ops payload or Log search) has focus
+    /// so `gesso-window` routes typing, `Backspace`, `Enter`, and `Esc` directly to the hook.
+    fn wants_text_input(&self) -> bool {
+        false
+    }
+
+    /// Handle text-input events when `wants_text_input()` is `true`.
+    /// `special` is `Some("Escape" | "Enter" | "Backspace")` or `None` for printable `text`.
+    fn on_text_input(
+        &mut self,
+        _special: Option<&str>,
+        _text: Option<&str>,
+        _workspace: &mut SpatialWorkspace,
+        _status_shader: ShaderId,
+    ) -> bool {
+        false
+    }
+
     /// Track pointer hover over clickable overlay buttons or card controls.
     /// Return `true` if hover highlight changed and needs a redraw.
     fn on_pointer_move(
@@ -1110,6 +1128,28 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     }
                     self.needs_redraw = true;
                     return;
+                }
+
+                // Route typing/Backspace/Enter/Esc into hook overlay input (e.g. Taut Ops/Log filter) when focused
+                if self.hook.wants_text_input() {
+                    let special = match &logical_key {
+                        Key::Named(NamedKey::Escape) => Some("Escape"),
+                        Key::Named(NamedKey::Enter) => Some("Enter"),
+                        Key::Named(NamedKey::Backspace) => Some("Backspace"),
+                        _ => None,
+                    };
+                    if let Some(gpu) = &self.gpu {
+                        if self.hook.on_text_input(
+                            special,
+                            text.as_deref(),
+                            &mut self.workspace,
+                            gpu.status_shader,
+                        ) {
+                            self.layout_dirty = true;
+                            self.needs_redraw = true;
+                            return;
+                        }
+                    }
                 }
 
                 if logical_key == Key::Named(NamedKey::Escape) {

@@ -4,16 +4,19 @@
 
 ## Now
 
-*(Empty — ready to pull `WRK-016` into `## Now` next.)*
+*(Empty — all 16 queued milestones completed and verified!)*
 
 ## Next
+
+*(Empty — ready for next roadmap batch.)*
+
+## Done
 
 ### WRK-016 — Taut deep operations: interactive CALL/REACT/STEP drawer, WATCH event-storm backpressure, and log search
 - **Because:** `docs/charter.md` flags `WATCH` event-storm race conditions as an open blind spot, and daily-driver Taut supervision benefits from invoking live `CALL`/`REACT`/`STEP` RPCs and filtering node logs directly from the spatial canvas.
 - **Postcondition:** `gesso-taut` handles bursty `WATCH` streams via bounded coalescing queues with zero UI stalls, exposes an interactive `CALL`/`REACT`/`STEP` action drawer in `gesso_taut`, and supports live substring/severity filtering in `Micro` log panes, verified by loopback storm stress tests and golden renders.
-- **Spec:** Planned SPEC-014 (written before implementation)
-
-## Done
+- **Spec:** `specs/014-taut-deep-ops-watch-backpressure-and-log-search.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release` (58/58 Rust tests passed, 0 warnings, covering all 4 SPEC-014 worked examples including bounded ring invariants, a 2,500-packet real kernel `AF_UNIX` `SOCK_SEQPACKET` `WATCH` storm with `high_water_mark <= 128`, `< 5 ms` drain ticks, and `<= 2` coalesced refreshes, live loopback `CALL`/`REACT`/`STEP` RPC verification, `Micro` severity+substring filtering with 0 `drape-core` violations, and headless Intel Arc + Mesa `llvmpipe` golden renders), `python3 -m unittest discover -s python/tests -v` (9/9 Python tests passed), `python3 tools/gate.py` (8/8 passed), and visual inspection of the rendered `taut_ops_and_log_filter` PNG. Added `crates/gesso-taut/src/watch_queue.rs`, `TautSocketClient::{call_node, react, step_node, spawn_watch_bounded}`, `CanvasHook::{wants_text_input, on_text_input}` in `crates/gesso-window/src/lib.rs`, `ActiveDrawer::Ops` (`O`) + `Log:All/Warn+/Err` (`L`) + log query focus (`G`) in `crates/gesso-taut/src/overlay.rs` and `crates/gesso-taut/src/app.rs`, and `LogFilter`/`LogSeverityFilter` (`CodeLanguage::Log`) in `crates/gesso-taut/src/mapper.rs`.
 
 ### WRK-015 — Live-reloading interactive Python canvas runner and SVG/PNG snapshot export
 - **Because:** Python users can currently only render offline PNGs (`python/examples/`); an interactive Wayland live-reload runner (`gesso-watch` / `gesso.show`) plus vector SVG & HiDPI PNG export turns Gesso into a live spatial notebook and diagram tool for Python workflows.

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gesso_core::{Color, ShaderId, WorldRect};
-use gesso_layout::{CanvasCard, CanvasEdge, CardMetric, CardStatus, SpatialWorkspace};
+use gesso_layout::{CanvasCard, CanvasEdge, CardMetric, CardStatus, CodeLanguage, SpatialWorkspace};
 
 use crate::protocol::{TautGraphNode, TautNodeStatus, TautSnapshot};
 use crate::telemetry::TelemetryHistory;
@@ -73,6 +73,106 @@ pub fn sync_snapshot_to_workspace_with_mode(
     sync_snapshot_to_workspace_full(snapshot, workspace, status_shader, pane_mode, None)
 }
 
+/// Severity threshold for live filtering in `Micro` node log panes (`SPEC-014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogSeverityFilter {
+    #[default]
+    All,
+    WarnPlus,
+    ErrorOnly,
+}
+
+impl LogSeverityFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::WarnPlus,
+            Self::WarnPlus => Self::ErrorOnly,
+            Self::ErrorOnly => Self::All,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::WarnPlus => "Warn+",
+            Self::ErrorOnly => "Err",
+        }
+    }
+}
+
+/// Live substring + severity filter applied to `Micro` log panes across Taut cards.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogFilter {
+    pub query: String,
+    pub severity: LogSeverityFilter,
+}
+
+impl LogFilter {
+    pub fn is_active(&self) -> bool {
+        self.severity != LogSeverityFilter::All || !self.query.trim().is_empty()
+    }
+
+    pub fn matches(&self, line: &str) -> bool {
+        let upper = line.to_ascii_uppercase();
+        let sev_ok = match self.severity {
+            LogSeverityFilter::All => true,
+            LogSeverityFilter::WarnPlus => is_error_line(&upper) || is_warn_line(&upper),
+            LogSeverityFilter::ErrorOnly => is_error_line(&upper),
+        };
+        if !sev_ok {
+            return false;
+        }
+        let q = self.query.trim();
+        if q.is_empty() {
+            return true;
+        }
+        upper.contains(&q.to_ascii_uppercase())
+    }
+
+    /// Filter `lines` and return `(matching_lines, total_input_lines)`.
+    pub fn filter_lines(&self, lines: &[String]) -> (Vec<String>, usize) {
+        let total = lines.len();
+        if !self.is_active() {
+            return (lines.to_vec(), total);
+        }
+        let matched = lines
+            .iter()
+            .filter(|l| self.matches(l))
+            .cloned()
+            .collect();
+        (matched, total)
+    }
+
+    pub fn badge_summary(&self) -> String {
+        let q = self.query.trim();
+        if q.is_empty() {
+            self.severity.short_label().to_string()
+        } else {
+            format!("{} \"{}\"", self.severity.short_label(), q)
+        }
+    }
+}
+
+fn is_error_line(upper: &str) -> bool {
+    upper.contains("ERROR")
+        || upper.contains("ERR:")
+        || upper.contains("[ERR")
+        || upper.contains("FATAL")
+        || upper.contains("FAULT")
+        || upper.contains("ANDON")
+        || upper.contains("DENIED")
+        || upper.contains("FAIL")
+        || upper.contains("[HIGH]")
+        || upper.contains("REJECTED")
+}
+
+fn is_warn_line(upper: &str) -> bool {
+    upper.contains("WARN")
+        || upper.contains("RETRY")
+        || upper.contains("STALE")
+        || upper.contains("FROZEN")
+}
+
 /// Apply `snapshot` + optional `TelemetryHistory` sparklines into `workspace`.
 pub fn sync_snapshot_to_workspace_full(
     snapshot: &TautSnapshot,
@@ -80,6 +180,25 @@ pub fn sync_snapshot_to_workspace_full(
     status_shader: Option<ShaderId>,
     pane_mode: MicroPaneMode,
     telemetry: Option<&TelemetryHistory>,
+) -> Vec<EdgeMeta> {
+    sync_snapshot_to_workspace_with_filter(
+        snapshot,
+        workspace,
+        status_shader,
+        pane_mode,
+        telemetry,
+        None,
+    )
+}
+
+/// Apply `snapshot` + optional `TelemetryHistory` + optional `LogFilter` into `workspace`.
+pub fn sync_snapshot_to_workspace_with_filter(
+    snapshot: &TautSnapshot,
+    workspace: &mut SpatialWorkspace,
+    status_shader: Option<ShaderId>,
+    pane_mode: MicroPaneMode,
+    telemetry: Option<&TelemetryHistory>,
+    log_filter: Option<&LogFilter>,
 ) -> Vec<EdgeMeta> {
     // Preserve existing user-positioned WorldRects by node id
     let prev_rects: HashMap<String, WorldRect> = workspace
@@ -139,6 +258,7 @@ pub fn sync_snapshot_to_workspace_full(
             );
             card.shader_id = status_shader;
             card.read_only_code = true;
+            card.code_language = CodeLanguage::Log;
 
             // ExtraBadge(0) is a clickable PIN / PINNED pill in Meso & Micro card headers!
             let is_pinned = st.is_some_and(|s| s.pinned) || g.gc_root;
@@ -200,8 +320,27 @@ pub fn sync_snapshot_to_workspace_full(
                 )]
             };
 
+            let active_filter = log_filter.filter(|f| f.is_active());
+            let display_logs: Vec<String> = if let Some(filter) = active_filter {
+                let (matched, total) = filter.filter_lines(&log_lines);
+                let mut out = Vec::with_capacity(matched.len() + 2);
+                out.push(format!(
+                    "=== LOG FILTER [{}] ({}/{total}) ===",
+                    filter.badge_summary(),
+                    matched.len()
+                ));
+                if matched.is_empty() {
+                    out.push(format!("(0/{total} matching lines)"));
+                } else {
+                    out.extend(matched);
+                }
+                out
+            } else {
+                log_lines
+            };
+
             card.code_lines = match pane_mode {
-                MicroPaneMode::Logs => log_lines,
+                MicroPaneMode::Logs => display_logs,
                 MicroPaneMode::Inspect => {
                     if let Some(info) = insp {
                         info.format_micro_lines(false)
@@ -217,9 +356,15 @@ pub fn sync_snapshot_to_workspace_full(
                     if let Some(info) = insp {
                         lines.extend(info.format_micro_lines(true));
                     }
-                    let tail_start = log_lines.len().saturating_sub(3);
-                    for l in &log_lines[tail_start..] {
-                        lines.push(l.clone());
+                    if active_filter.is_some() {
+                        for l in display_logs.iter().take(5) {
+                            lines.push(l.clone());
+                        }
+                    } else {
+                        let tail_start = display_logs.len().saturating_sub(3);
+                        for l in &display_logs[tail_start..] {
+                            lines.push(l.clone());
+                        }
                     }
                     if lines.is_empty() {
                         lines.push("idle".to_string());

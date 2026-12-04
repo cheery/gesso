@@ -322,3 +322,25 @@
 - **Learned:** Recording a lightweight Python dict mirror alongside the `ctypes` C ABI calls inside `gesso.Workspace` and `gesso.Scene` avoids inventing a second DSL for `gesso_watch` / `gesso.show`: the exact same Python script works for headless PNG/SVG rendering AND interactive live-reloading Wayland windows.
 - **Mistakes & mechanism:** First-pass `python/examples/live_spatial_notebook.py` passed `ADAPTER_AUTO` positionally to `Renderer()` (which takes `software: bool = False`) and omitted shader IDs during offline `--export-dir` rendering (leaving `wgsl::wave` without its shader banner in the exported PNG, spotted immediately on visual inspection). Mechanism: fixed `Renderer()` call, added optional `status_shader_id`/`wave_shader_id` kwargs to `build()`, and added end-to-end subprocess verification in `test_spec013_example_4_svg_export_and_live_notebook_evaluator`.
 - **Next:** Ready to commit `WRK-015`, then pull `WRK-016` (Taut deep operations: interactive `CALL`/`REACT`/`STEP` drawer, `WATCH` event-storm backpressure, and `Micro` log search) as the final queued milestone with `SPEC-014`.
+
+## 2026-12-04 — Taut Deep Ops (`CALL`/`REACT`/`STEP`), `WATCH` Storm Backpressure & `Micro` Log Search (`WRK-016`)
+
+### Decisions
+
+- **DEC-019 — Replace unbounded `WATCH` `mpsc::channel` with a bounded coalescing ring queue (`WatchEventQueue`) + `200 ms` refresh rate-limiter, expose `ActiveDrawer::Ops` with `CanvasHook` keyboard-focus routing, and apply lexical severity + substring `LogFilter` inside `Micro` `CodeLanguage::Log` panes**
+  - **Why:** Dropping the oldest queued `TautEvent`s inside a bounded `VecDeque` (`DEFAULT_WATCH_QUEUE_CAPACITY = 256`, `MAX_WATCH_DRAIN_PER_TICK = 64`) while folding all incoming events into a single `needs_refresh` dirty bit guarantees `O(1)` non-blocking socket ingestion and `O(capacity)` memory under 10,000+ event storms, while throttling live `fetch_snapshot` refreshes to `MIN_LIVE_REFRESH_INTERVAL = 200 ms` (`<= 5 Hz`) prevents UI stalls without delaying single interactive events. Adding two optional default no-op methods (`wants_text_input` / `on_text_input`) to `CanvasHook` lets `gesso-taut`'s `Ops` payload and log-search inputs capture typing cleanly without teaching `gesso-window` anything about Taut. Applying `LogFilter` inside `sync_snapshot_to_workspace_with_filter` reuses `WRK-014`'s `CodeLanguage::Log` syntax highlighter and `drape-core` layout pipeline directly.
+  - **Rejected:** Bounded `sync_channel` that blocks the `WATCH` reader thread on full buffers (would cause kernel `SOCK_SEQPACKET` buffer backpressure and stall the daemon), spawning a separate floating OS modal window for `CALL`/`REACT`/`STEP` (breaks Gesso's unified single-pass canvas invariant), or regex crate dependencies for log search (breaks zero-new-dependency `--offline` builds).
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release`: **58/58 Rust tests passed, 0 warnings** (`15` `gesso-core`, `2` `gesso-ffi`, `18` `gesso-layout`, `18` `gesso-taut`, `5` `gesso-window`).
+- Verified all 4 worked examples from `specs/014-taut-deep-ops-watch-backpressure-and-log-search.md`: bounded queue accounting (`total_dropped + delivered == total_received`), real kernel `AF_UNIX` `SOCK_SEQPACKET` 2,500-packet storm (`high_water_mark <= 128`, `< 5 ms` drain ticks, `<= 2` coalesced refreshes, newest event `#2500` preserved), live `CALL`/`REACT`/`STEP` loopback wire commands + offline Ops state machine + zero button overlap across `ui_scale in [1.0, 2.5]`, `Micro` severity+substring filtering with 0 `drape-core` violations, and headless Intel Arc + Mesa `llvmpipe` golden renders.
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **9/9 Python tests passed**.
+- `python3 tools/gate.py`: **8/8 gates passed**.
+- Visually inspected rendered `taut_ops_and_log_filter` PNG.
+
+### Kaizen
+
+- **Learned:** Accounting for both push-time ring evictions AND drain-time tail-trimming in `WatchEventQueue::total_dropped` preserves the exact conservation law `total_dropped + delivered == total_received` and surfaces an honest `storm coalesced (+N)` indicator in the `WATCH STREAM` header.
+- **Mistakes & mechanism:** First-pass golden render camera in `spec014_example_4_headless_golden_ops_drawer_and_filtered_logs` clipped the 3rd filtered log line (`ERROR lease_denied`) near the bottom of `taut::source`'s default height (caught immediately by visual PNG inspection). Mechanism: adjusted the test card's Micro height (`440.0`) and camera framing and re-inspected the PNG so every filtered severity line (`WARN`, `ERROR`, `WARN`), the `Ops` drawer, the `WATCH STREAM` storm badge, and the `REVIEW` card are unobstructed.
+- **Next:** All 16 queued milestones (`WRK-001`–`WRK-016`) are verified and complete. Ready to commit `WRK-016` and plan the next phase with Henri.

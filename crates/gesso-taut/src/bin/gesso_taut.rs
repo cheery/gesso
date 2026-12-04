@@ -105,7 +105,7 @@ fn main() {
                      Click card PIN pill or toolbar/drawer/review/ANDON buttons directly!\n  \
                      F: fit all | M: toggle minimap | / or Ctrl+K: search cards | 1/2/3: Macro/Meso/Micro | R: reset\n  \
                      ,/. or F1/F2 or [/]: UI scale | 0: reset UI scale | H: GNN/Heuristic | Space: pause | Esc: quit\n  \
-                     P: pin/unpin | I: Inspect/Logs | S: Snapshots | T/B: TX begin-commit/rollback | D: Diff | E: Faults | A/X: review | !: ANDON | W: watch"
+                     P: pin/unpin | I: Inspect/Logs | S: Snapshots | T/B: TX begin-commit/rollback | D: Diff | E: Faults | O: Ops (CALL/REACT/STEP) | L: log severity | G: log search | A/X: review | !: ANDON | W: watch"
                 );
                 return;
             }

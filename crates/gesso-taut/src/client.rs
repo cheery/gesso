@@ -183,6 +183,39 @@ impl TautSocketClient {
         parse_diff(&raw)
     }
 
+    /// Invoke `CALL <node>` with `card` payload text and return the daemon reply.
+    pub fn call_node(&self, node: &str, card: &str) -> Result<String, String> {
+        let trimmed = card.trim();
+        let cmd = if trimmed.is_empty() {
+            format!("CALL {node}")
+        } else {
+            format!("CALL {node}\n{trimmed}")
+        };
+        self.send_command(&cmd)
+    }
+
+    /// Invoke `REACT <spec>` deterministic multi-node reactor wave.
+    pub fn react(&self, spec: &str) -> Result<String, String> {
+        let trimmed = spec.trim();
+        let cmd = if trimmed.is_empty() {
+            "REACT 0,0".to_string()
+        } else {
+            format!("REACT {trimmed}")
+        };
+        self.send_command(&cmd)
+    }
+
+    /// Invoke `STEP <node> commit=<bool>` with automatic snapshot/rollback semantics.
+    pub fn step_node(&self, node: &str, card: &str, commit_on_ok: bool) -> Result<String, String> {
+        let trimmed = card.trim();
+        let cmd = if trimmed.is_empty() {
+            format!("STEP {node} commit={commit_on_ok}")
+        } else {
+            format!("STEP {node} commit={commit_on_ok}\n{trimmed}")
+        };
+        self.send_command(&cmd)
+    }
+
     /// Fetch a coherent workbench snapshot (`STATUS`, `GRAPH`, `REVIEWS`, `ANDON`, `FAULTS`,
     /// per-node `LOGS`/`INSPECT`/`SNAPSHOTS`, and optional pending reload `REVIEW`/`DIFF`).
     pub fn fetch_snapshot(&self, recent_events: Vec<TautEvent>) -> Result<TautSnapshot, String> {
@@ -278,6 +311,34 @@ impl TautSocketClient {
             logs,
             recent_events,
         })
+    }
+
+    /// Spawn a zero-polling background thread subscribed to Taut's live `WATCH` event stream,
+    /// feeding a bounded coalescing `WatchEventQueue` (`SPEC-014`) with zero UI-stall risk.
+    pub fn spawn_watch_bounded(
+        &self,
+        capacity: usize,
+    ) -> Result<crate::watch_queue::WatchEventQueue, String> {
+        let fd = connect_seqpacket(&self.sock_path)
+            .map_err(|e| format!("WATCH connect {}: {e}", self.sock_path.display()))?;
+        send_packet(&fd, "WATCH").map_err(|e| format!("send WATCH: {e}"))?;
+        let ack = recv_packet(&fd)
+            .map_err(|e| format!("recv WATCH ack: {e}"))?
+            .ok_or_else(|| "EOF waiting for WATCH ack".to_string())?;
+        if !ack.starts_with("OK") {
+            return Err(format!("WATCH rejected: {ack}"));
+        }
+
+        let queue = crate::watch_queue::WatchEventQueue::new(capacity);
+        let q_clone = queue.clone();
+        thread::spawn(move || {
+            while let Ok(Some(packet)) = recv_packet(&fd) {
+                if let Some(ev) = parse_event(&packet) {
+                    q_clone.push(ev);
+                }
+            }
+        });
+        Ok(queue)
     }
 
     /// Spawn a zero-polling background thread subscribed to Taut's live `WATCH` event stream.

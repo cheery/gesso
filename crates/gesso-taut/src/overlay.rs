@@ -6,7 +6,7 @@ use gesso_core::{Camera2D, Color, FontFamily, Scene, Viewport, WorldRect, eval_c
 use gesso_layout::SpatialWorkspace;
 use gesso_window::hud_bar_screen_rect;
 
-use crate::mapper::{EdgeMeta, MicroPaneMode};
+use crate::mapper::{EdgeMeta, LogFilter, MicroPaneMode};
 use crate::protocol::TautSnapshot;
 
 /// Mutually exclusive center-right workbench drawer so panels never overlap each other.
@@ -17,14 +17,80 @@ pub enum ActiveDrawer {
     Diff,
     Snapshots,
     Faults,
+    Ops,
+}
+
+/// RPC verb selected inside the `ActiveDrawer::Ops` action drawer (`SPEC-014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpsMode {
+    #[default]
+    Call,
+    React,
+    StepCommit,
+    StepDryRun,
+}
+
+impl OpsMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Call => "CALL",
+            Self::React => "REACT",
+            Self::StepCommit => "STEP",
+            Self::StepDryRun => "STEP dry",
+        }
+    }
+
+    pub fn default_payload(self, node: &str) -> String {
+        match self {
+            Self::Call => "status".to_string(),
+            Self::React => format!("0,0 until=10 {node}.x=42"),
+            Self::StepCommit => "checkpoint".to_string(),
+            Self::StepDryRun => "dry-check".to_string(),
+        }
+    }
+}
+
+/// Which inline text input inside the Taut workbench currently captures typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpsInputFocus {
+    #[default]
+    None,
+    OpsPayload,
+    LogQuery,
 }
 
 /// Interactive UI state owned by `TautCanvasHook` and passed to layout/rendering/hit-testing.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct WorkbenchUiState {
     pub active_drawer: ActiveDrawer,
     pub micro_pane_mode: MicroPaneMode,
     pub hovered_action: Option<WorkbenchAction>,
+    pub ops_mode: OpsMode,
+    pub ops_payload: String,
+    pub ops_focus: OpsInputFocus,
+    pub ops_last_command: Option<String>,
+    pub ops_last_reply: Vec<String>,
+    pub ops_last_ok: bool,
+    pub log_filter: LogFilter,
+    pub watch_dropped_total: u64,
+}
+
+impl Default for WorkbenchUiState {
+    fn default() -> Self {
+        Self {
+            active_drawer: ActiveDrawer::None,
+            micro_pane_mode: MicroPaneMode::Combined,
+            hovered_action: None,
+            ops_mode: OpsMode::Call,
+            ops_payload: "status".to_string(),
+            ops_focus: OpsInputFocus::None,
+            ops_last_command: None,
+            ops_last_reply: Vec::new(),
+            ops_last_ok: true,
+            log_filter: LogFilter::default(),
+            watch_dropped_total: 0,
+        }
+    }
 }
 
 /// Typed action triggered by clicking a screen-pinned overlay button or a card header pill.
@@ -44,6 +110,14 @@ pub enum WorkbenchAction {
     ToggleDiffDrawer,
     ToggleSnapshotsDrawer,
     ToggleFaultsDrawer,
+    ToggleOpsDrawer,
+    SetOpsMode(OpsMode),
+    FocusOpsPayload,
+    FocusLogQuery,
+    CycleOpsPreset,
+    ExecuteOps,
+    CycleLogSeverity,
+    ClearLogFilter,
     CloseDrawer,
     ApplyReload,
     UndoReload,
@@ -367,6 +441,38 @@ fn build_toolbar_buttons(
         text_color: Color::from_hex(0xF8FAFC),
     });
 
+    let ops_label = "Ops".to_string();
+    specs.push(BtnSpec {
+        pref_w: pref_btn_w(&ops_label, s),
+        label: ops_label,
+        action: WorkbenchAction::ToggleOpsDrawer,
+        bg: if ui.active_drawer == ActiveDrawer::Ops {
+            Color::rgba(3, 105, 161, 235)
+        } else {
+            Color::rgba(30, 41, 59, 230)
+        },
+        border: Color::from_hex(0x38BDF8),
+        text_color: Color::from_hex(0xE0F2FE),
+    });
+
+    let log_label = format!("Log:{}", ui.log_filter.severity.short_label());
+    specs.push(BtnSpec {
+        pref_w: pref_btn_w(&log_label, s),
+        label: log_label,
+        action: WorkbenchAction::CycleLogSeverity,
+        bg: if ui.log_filter.is_active() {
+            Color::rgba(124, 45, 18, 225)
+        } else {
+            Color::rgba(30, 41, 59, 230)
+        },
+        border: if ui.log_filter.is_active() {
+            Color::from_hex(0xFBBF24)
+        } else {
+            Color::from_hex(0x64748B)
+        },
+        text_color: Color::from_hex(0xF8FAFC),
+    });
+
     let andon_label = if snapshot.andon.halted {
         "CLEAR ANDON".to_string()
     } else {
@@ -630,6 +736,150 @@ fn build_drawer_buttons(
                 footer_specs,
             );
         }
+        ActiveDrawer::Ops => {
+            let row_h = (24.0 * s).min(dr[3] * 0.16).max(15.0);
+            let row_gap = 6.0 * s;
+            let row1_y = dr[1] + 32.0 * s;
+            let bottom_limit = dr[1] + dr[3] - 6.0 * s;
+
+            // Row 1: RPC mode pills (`CALL`, `REACT`, `STEP`, `STEP dry`) + `Preset`
+            if row1_y + row_h <= bottom_limit {
+                let mut mode_specs = Vec::new();
+                for m in [
+                    OpsMode::Call,
+                    OpsMode::React,
+                    OpsMode::StepCommit,
+                    OpsMode::StepDryRun,
+                ] {
+                    let active = ui.ops_mode == m;
+                    mode_specs.push(BtnSpec {
+                        pref_w: pref_btn_w(m.label(), s),
+                        label: m.label().to_string(),
+                        action: WorkbenchAction::SetOpsMode(m),
+                        bg: if active {
+                            Color::rgba(3, 105, 161, 235)
+                        } else {
+                            Color::rgba(30, 41, 59, 220)
+                        },
+                        border: if active {
+                            Color::from_hex(0x38BDF8)
+                        } else {
+                            Color::from_hex(0x475569)
+                        },
+                        text_color: Color::from_hex(0xF8FAFC),
+                    });
+                }
+                mode_specs.push(BtnSpec {
+                    pref_w: pref_btn_w("Preset", s),
+                    label: "Preset".to_string(),
+                    action: WorkbenchAction::CycleOpsPreset,
+                    bg: Color::rgba(49, 46, 129, 215),
+                    border: Color::from_hex(0x818CF8),
+                    text_color: Color::from_hex(0xE0E7FF),
+                });
+                layout_button_row(
+                    out,
+                    dr[0] + pad,
+                    row1_y,
+                    (dr[2] - pad * 2.0).max(40.0),
+                    row_h,
+                    6.0 * s,
+                    mode_specs,
+                );
+            }
+
+            // Row 2: Clickable Ops payload box + Run button
+            let row2_y = row1_y + row_h + row_gap;
+            if row2_y + row_h <= bottom_limit {
+                let focused = ui.ops_focus == OpsInputFocus::OpsPayload;
+                let run_label = format!("Run {}", ui.ops_mode.label());
+                let run_w = pref_btn_w(&run_label, s).min(dr[2] * 0.30);
+                let input_w = (dr[2] - pad * 2.0 - run_w - 6.0 * s).max(60.0);
+                let payload_display = if focused {
+                    format!("> {}_", ui.ops_payload)
+                } else {
+                    format!("> {}", ui.ops_payload)
+                };
+                out.push(OverlayButton {
+                    rect: [dr[0] + pad, row2_y, input_w, row_h],
+                    label: payload_display,
+                    action: WorkbenchAction::FocusOpsPayload,
+                    bg: Color::rgba(11, 17, 32, 240),
+                    border: if focused {
+                        Color::from_hex(0x38BDF8)
+                    } else {
+                        Color::from_hex(0x334155)
+                    },
+                    text_color: Color::from_hex(0xF8FAFC),
+                });
+                out.push(OverlayButton {
+                    rect: [dr[0] + pad + input_w + 6.0 * s, row2_y, run_w, row_h],
+                    label: run_label,
+                    action: WorkbenchAction::ExecuteOps,
+                    bg: Color::rgba(21, 128, 61, 230),
+                    border: Color::from_hex(0x4ADE80),
+                    text_color: Color::from_hex(0xF0FDF4),
+                });
+            }
+
+            // Row 3: Live Micro Log search input + Severity toggle + Clear
+            let row3_y = row2_y + row_h + row_gap;
+            if row3_y + row_h <= bottom_limit {
+                let focused = ui.ops_focus == OpsInputFocus::LogQuery;
+                let sev_label = format!("Sev:{}", ui.log_filter.severity.short_label());
+                let sev_w = pref_btn_w(&sev_label, s).min(dr[2] * 0.24);
+                let clr_w = pref_btn_w("Clear", s).min(dr[2] * 0.18);
+                let q_w = (dr[2] - pad * 2.0 - sev_w - clr_w - 12.0 * s).max(60.0);
+                let q_display = if focused {
+                    format!("log: {}_", ui.log_filter.query)
+                } else if ui.log_filter.query.is_empty() {
+                    "log filter... (G)".to_string()
+                } else {
+                    format!("log: {}", ui.log_filter.query)
+                };
+                out.push(OverlayButton {
+                    rect: [dr[0] + pad, row3_y, q_w, row_h],
+                    label: q_display,
+                    action: WorkbenchAction::FocusLogQuery,
+                    bg: Color::rgba(11, 17, 32, 240),
+                    border: if focused {
+                        Color::from_hex(0xFBBF24)
+                    } else {
+                        Color::from_hex(0x334155)
+                    },
+                    text_color: if ui.log_filter.query.is_empty() && !focused {
+                        Color::from_hex(0x64748B)
+                    } else {
+                        Color::from_hex(0xFEF3C7)
+                    },
+                });
+                out.push(OverlayButton {
+                    rect: [dr[0] + pad + q_w + 6.0 * s, row3_y, sev_w, row_h],
+                    label: sev_label,
+                    action: WorkbenchAction::CycleLogSeverity,
+                    bg: if ui.log_filter.is_active() {
+                        Color::rgba(146, 64, 14, 225)
+                    } else {
+                        Color::rgba(30, 41, 59, 220)
+                    },
+                    border: Color::from_hex(0xFBBF24),
+                    text_color: Color::from_hex(0xFEF3C7),
+                });
+                out.push(OverlayButton {
+                    rect: [
+                        dr[0] + pad + q_w + sev_w + 12.0 * s,
+                        row3_y,
+                        clr_w,
+                        row_h,
+                    ],
+                    label: "Clear".to_string(),
+                    action: WorkbenchAction::ClearLogFilter,
+                    bg: Color::rgba(51, 65, 85, 220),
+                    border: Color::from_hex(0x94A3B8),
+                    text_color: Color::from_hex(0xF8FAFC),
+                });
+            }
+        }
         ActiveDrawer::Faults | ActiveDrawer::None => {}
     }
 }
@@ -891,12 +1141,21 @@ pub fn emit_taut_workbench(
             Color::from_hex(0x334155),
         );
         scene.push_clip(rect);
+        let watch_hdr = if ui.watch_dropped_total > 0 {
+            format!("WATCH STREAM · storm coalesced (+{})", ui.watch_dropped_total)
+        } else {
+            "WATCH STREAM".to_string()
+        };
         scene.push_text(
             camera.screen_to_world([wx + 12.0 * s, wy + 8.0 * s], vp),
-            "WATCH STREAM",
+            watch_hdr,
             FontFamily::Mono,
             (13.5 * s).min(wh * 0.17) * inv_z,
-            Color::from_hex(0x38BDF8),
+            if ui.watch_dropped_total > 0 {
+                Color::from_hex(0xFBBF24)
+            } else {
+                Color::from_hex(0x38BDF8)
+            },
             None,
         );
         let start = snapshot.recent_events.len().saturating_sub(3);
@@ -972,6 +1231,7 @@ fn emit_drawer_panel(
         ActiveDrawer::Diff => Color::from_hex(0xF59E0B),
         ActiveDrawer::Snapshots => Color::from_hex(0x2DD4BF),
         ActiveDrawer::Faults => Color::from_hex(0xEF4444),
+        ActiveDrawer::Ops => Color::from_hex(0x38BDF8),
         ActiveDrawer::None => return,
     };
     scene.push_rounded_rect(
@@ -1211,6 +1471,90 @@ fn emit_drawer_panel(
                         }
                     }
                 }
+            }
+        }
+        ActiveDrawer::Ops => {
+            let node_name = selected_node.unwrap_or("(none)");
+            scene.push_text(
+                camera.screen_to_world([dx + pad, dy + 8.0 * s], vp),
+                format!("OPS RPC & LOG SEARCH · target: {node_name}"),
+                FontFamily::Mono,
+                hdr_px * inv_z,
+                Color::from_hex(0x7DD3FC),
+                None,
+            );
+
+            // Output console below the 3 interactive control rows
+            let row_h = (24.0 * s).min(dh * 0.16).max(15.0);
+            let row_gap = 6.0 * s;
+            let console_y = dy + 32.0 * s + 3.0 * (row_h + row_gap) + 2.0 * s;
+            let console_h = (dy + dh - console_y - 8.0 * s).max(0.0);
+            if console_h >= 24.0 {
+                let console_rect = screen_to_world_rect(
+                    [dx + pad, console_y, (dw - pad * 2.0).max(60.0), console_h],
+                    camera,
+                    vp,
+                );
+                scene.push_rounded_rect(
+                    console_rect,
+                    6.0 * s * inv_z,
+                    Color::from_hex(0x0B1120),
+                    1.0 * s * inv_z,
+                    if ui.ops_last_ok {
+                        Color::from_hex(0x1E293B)
+                    } else {
+                        Color::from_hex(0xF87171)
+                    },
+                );
+                scene.push_clip(console_rect);
+                let line_px = (11.5 * s).min(console_h * 0.28).max(8.5);
+                let mut y = console_y + 6.0 * s;
+                let max_y = console_y + console_h - 4.0 * s;
+                if let Some(ref cmd_str) = ui.ops_last_command {
+                    scene.push_text(
+                        camera.screen_to_world([dx + pad + 8.0 * s, y], vp),
+                        format!("$ {cmd_str}"),
+                        FontFamily::Mono,
+                        line_px * inv_z,
+                        Color::from_hex(0x38BDF8),
+                        None,
+                    );
+                    y += line_px * 1.32;
+                }
+                if ui.ops_last_reply.is_empty() {
+                    if y + line_px <= max_y {
+                        scene.push_text(
+                            camera.screen_to_world([dx + pad + 8.0 * s, y], vp),
+                            "Click 'Run' or press Enter to invoke CALL / REACT / STEP on target node.",
+                            FontFamily::Sans,
+                            line_px * inv_z,
+                            Color::from_hex(0x64748B),
+                            None,
+                        );
+                    }
+                } else {
+                    let reply_col = if ui.ops_last_ok {
+                        Color::from_hex(0x86EFAC)
+                    } else {
+                        Color::from_hex(0xFCA5A5)
+                    };
+                    let max_chars = (((dw - pad * 2.0 - 16.0 * s) / (line_px * 0.62)).floor().max(18.0)) as usize;
+                    for line in ui.ops_last_reply.iter().take(5) {
+                        if y + line_px > max_y {
+                            break;
+                        }
+                        scene.push_text(
+                            camera.screen_to_world([dx + pad + 8.0 * s, y], vp),
+                            truncate_ellipsis(line, max_chars),
+                            FontFamily::Mono,
+                            line_px * inv_z,
+                            reply_col,
+                            None,
+                        );
+                        y += line_px * 1.28;
+                    }
+                }
+                scene.pop_clip();
             }
         }
         ActiveDrawer::None => {}

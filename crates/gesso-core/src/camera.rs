@@ -39,6 +39,38 @@ impl WorldRect {
             h,
         }
     }
+
+    #[inline]
+    pub fn center(self) -> [f64; 2] {
+        [self.x + self.w * 0.5, self.y + self.h * 0.5]
+    }
+
+    #[inline]
+    pub fn right(self) -> f64 {
+        self.x + self.w
+    }
+
+    #[inline]
+    pub fn bottom(self) -> f64 {
+        self.y + self.h
+    }
+
+    /// Return the tight axis-aligned bounding box enclosing both `self` and `other`.
+    #[inline]
+    pub fn union(self, other: Self) -> Self {
+        let min_x = self.x.min(other.x);
+        let min_y = self.y.min(other.y);
+        let max_x = self.right().max(other.right());
+        let max_y = self.bottom().max(other.bottom());
+        Self::new(min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+    }
+
+    /// Return a copy expanded outward by `pad` on all four sides.
+    #[inline]
+    pub fn expand(self, pad: f64) -> Self {
+        let p = pad.max(0.0);
+        Self::new(self.x - p, self.y - p, self.w + p * 2.0, self.h + p * 2.0)
+    }
 }
 
 /// 2D infinite-canvas camera using `f64` world coordinates.
@@ -135,5 +167,103 @@ impl Camera2D {
             (rect.w * self.zoom) as f32,
             (rect.h * self.zoom) as f32,
         ]
+    }
+
+    /// Return the visible world-space rectangle spanned by `viewport` under this camera.
+    #[inline]
+    pub fn visible_world_rect(&self, viewport: Viewport) -> WorldRect {
+        let tl = self.screen_to_world([0.0, 0.0], viewport);
+        let br = self.screen_to_world([viewport.width as f64, viewport.height as f64], viewport);
+        WorldRect::new(tl[0], tl[1], (br[0] - tl[0]).max(0.0), (br[1] - tl[1]).max(0.0))
+    }
+
+    /// Compute an exact `f64` framing camera that centers `bounds` inside `viewport`
+    /// with `padding_px` screen-space margin on every side, clamped to `max_zoom`.
+    pub fn fit_bounds(
+        bounds: WorldRect,
+        viewport: Viewport,
+        padding_px: f64,
+        max_zoom: f64,
+    ) -> Self {
+        let pad = padding_px.max(0.0);
+        let avail_w = (viewport.width as f64 - 2.0 * pad).max(1.0);
+        let avail_h = (viewport.height as f64 - 2.0 * pad).max(1.0);
+        let max_z = if max_zoom.is_finite() && max_zoom > 0.0 {
+            max_zoom
+        } else {
+            Self::MAX_ZOOM
+        };
+        let zoom_x = if bounds.w > 1e-6 {
+            avail_w / bounds.w
+        } else {
+            max_z
+        };
+        let zoom_y = if bounds.h > 1e-6 {
+            avail_h / bounds.h
+        } else {
+            max_z
+        };
+        let zoom = zoom_x
+            .min(zoom_y)
+            .min(max_z)
+            .clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        Self::new(bounds.center(), zoom)
+    }
+}
+
+/// Smooth cubic ease-out camera transition with linear `f64` center interpolation
+/// and logarithmic zoom interpolation so perceived zoom speed stays uniform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraTween {
+    pub from: Camera2D,
+    pub to: Camera2D,
+    pub duration_s: f64,
+    pub elapsed_s: f64,
+}
+
+impl CameraTween {
+    pub fn new(from: Camera2D, to: Camera2D, duration_s: f64) -> Self {
+        let dur = if duration_s.is_finite() && duration_s > 0.0 {
+            duration_s
+        } else {
+            0.0
+        };
+        Self {
+            from,
+            to,
+            duration_s: dur,
+            elapsed_s: 0.0,
+        }
+    }
+
+    /// Evaluate the tween at `t_secs` using cubic ease-out `e(u) = 1 - (1 - u)^3`.
+    pub fn sample_at(&self, t_secs: f64) -> Camera2D {
+        if self.duration_s <= 0.0 || t_secs >= self.duration_s {
+            return self.to;
+        }
+        if t_secs <= 0.0 || !t_secs.is_finite() {
+            return self.from;
+        }
+        let u = (t_secs / self.duration_s).clamp(0.0, 1.0);
+        let inv = 1.0 - u;
+        let e = 1.0 - inv * inv * inv;
+        let cx = self.from.center[0] + (self.to.center[0] - self.from.center[0]) * e;
+        let cy = self.from.center[1] + (self.to.center[1] - self.from.center[1]) * e;
+        let zoom = self.from.zoom * (self.to.zoom / self.from.zoom).powf(e);
+        Camera2D::new([cx, cy], zoom)
+    }
+
+    /// Advance elapsed time by `dt_secs` and return the interpolated `Camera2D`.
+    pub fn advance(&mut self, dt_secs: f64) -> Camera2D {
+        if dt_secs.is_finite() && dt_secs > 0.0 {
+            self.elapsed_s = (self.elapsed_s + dt_secs).min(self.duration_s);
+        }
+        self.sample_at(self.elapsed_s)
+    }
+
+    /// Whether the tween has reached `to`.
+    #[inline]
+    pub fn is_finished(&self) -> bool {
+        self.elapsed_s >= self.duration_s
     }
 }

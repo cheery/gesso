@@ -13,8 +13,8 @@ use gesso_window::CanvasHook;
 use crate::client::TautSocketClient;
 use crate::mapper::{EdgeMeta, sync_snapshot_to_workspace_full};
 use crate::overlay::{
-    ActiveDrawer, WorkbenchAction, WorkbenchUiState, emit_taut_workbench, hit_test_workbench,
-    point_hits_overlay_panel,
+    ActiveDrawer, WorkbenchAction, WorkbenchUiState, compute_workbench_layout, emit_taut_workbench,
+    hit_test_workbench, point_hits_overlay_panel,
 };
 use crate::protocol::{TautEvent, TautSnapshot, TautSnapshotEntry, demo_diamond_snapshot, parse_status};
 use crate::telemetry::TelemetryHistory;
@@ -1024,7 +1024,7 @@ impl CanvasHook for TautCanvasHook {
             "d" | "D" => {
                 self.dispatch_action(WorkbenchAction::ToggleDiffDrawer, workspace, status_shader)
             }
-            "f" | "F" => {
+            "e" | "E" => {
                 self.dispatch_action(WorkbenchAction::ToggleFaultsDrawer, workspace, status_shader)
             }
             "t" | "T" => {
@@ -1130,5 +1130,45 @@ impl CanvasHook for TautCanvasHook {
 
     fn needs_periodic_tick(&self) -> bool {
         matches!(self.backend, TautBackend::Live { watch_rx: Some(_), .. })
+    }
+
+    fn minimap_placement(
+        &self,
+        viewport: Viewport,
+        ui_scale: f64,
+    ) -> Option<gesso_layout::MinimapPlacement> {
+        let s = ui_scale.clamp(0.75, 3.5);
+        let gap = 7.0 * s;
+        let margin = 10.0 * s;
+        let layout = compute_workbench_layout(
+            viewport,
+            s,
+            &self.snapshot,
+            self.selected_node_cache.as_deref(),
+            &self.ui_state,
+        );
+        if let Some(dr) = layout.drawer {
+            // Right side hosts the active drawer -> anchor minimap bottom-left above WATCH if room permits.
+            let left_room = dr[0] - margin - gap;
+            if left_room < 124.0 {
+                return None;
+            }
+            let inset = (viewport.height as f64 - layout.watch[1]).max(0.0) + gap;
+            Some(gesso_layout::MinimapPlacement {
+                bottom_inset_px: inset,
+                align_left: true,
+                max_width_px: Some(left_room),
+            })
+        } else if !self.snapshot.pending_reviews().is_empty() {
+            // Bottom-right hosts the REVIEW card -> stack minimap cleanly above REVIEW.
+            let inset = (viewport.height as f64 - layout.review[1]).max(0.0) + gap;
+            Some(gesso_layout::MinimapPlacement {
+                bottom_inset_px: inset,
+                align_left: false,
+                max_width_px: None,
+            })
+        } else {
+            Some(gesso_layout::MinimapPlacement::default())
+        }
     }
 }

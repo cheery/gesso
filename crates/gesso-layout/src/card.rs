@@ -1407,6 +1407,42 @@ impl SpatialWorkspace {
         None
     }
 
+    /// Return the tight world-space bounding box enclosing all cards, or `None` if empty.
+    pub fn bounds(&self) -> Option<WorldRect> {
+        let mut iter = self.cards.iter();
+        let first = iter.next()?.rect;
+        Some(iter.fold(first, |acc, c| acc.union(c.rect)))
+    }
+
+    /// Export this workspace's card geometry and `camera` to a versioned JSON string.
+    pub fn export_layout_json(&self, camera: &Camera2D) -> String {
+        crate::persist::WorkspaceLayoutSnapshot::from_workspace(self, camera).to_json()
+    }
+
+    /// Parse a versioned JSON layout string and restore matching cards + camera.
+    pub fn import_layout_json(&mut self, json: &str) -> Result<Camera2D, String> {
+        let snap = crate::persist::WorkspaceLayoutSnapshot::from_json(json)?;
+        snap.apply_to_workspace(self)
+    }
+
+    /// Atomically save this workspace's card geometry and `camera` to a JSON file.
+    pub fn save_layout_file(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        camera: &Camera2D,
+    ) -> Result<(), String> {
+        crate::persist::WorkspaceLayoutSnapshot::from_workspace(self, camera).save_to_file(path)
+    }
+
+    /// Load a JSON layout file and restore matching cards + camera.
+    pub fn load_layout_file(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Camera2D, String> {
+        let snap = crate::persist::WorkspaceLayoutSnapshot::load_from_file(path)?;
+        snap.apply_to_workspace(self)
+    }
+
     /// Build a realistic 3-node Taut-inspired demo canvas for interactive and headless tests.
     pub fn demo_taut_workspace(status_shader: Option<ShaderId>) -> Self {
         let mut ws = Self::new();

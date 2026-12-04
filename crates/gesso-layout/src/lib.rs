@@ -2,6 +2,8 @@
 
 pub mod bridge;
 pub mod card;
+pub mod nav;
+pub mod persist;
 pub mod zoom;
 
 pub use bridge::{DrapeLayoutEngine, LayoutMode, ShaderCompiler, TextMeasurer};
@@ -12,6 +14,14 @@ pub use card::{
 };
 pub use drape_core::solver::{LayoutHistory, SolverConfig, verify_hard_invariants};
 pub use drape_core::types::{LayoutRect, LayoutResult, NodeRole, Topology, UiNode, UiTree};
+pub use nav::{
+    MinimapLayout, MinimapPlacement, SearchMatch, SearchPalette, SearchPaletteLayout, emit_minimap,
+    emit_search_palette,
+};
+pub use persist::{
+    CameraLayoutEntry, CardLayoutEntry, LAYOUT_SNAPSHOT_VERSION, MIN_PERSISTED_CARD_HEIGHT,
+    MIN_PERSISTED_CARD_WIDTH, WorkspaceLayoutSnapshot,
+};
 pub use zoom::{SemanticTier, SemanticZoomConfig, SemanticZoomTracker};
 
 #[cfg(test)]
@@ -608,6 +618,334 @@ fn gesso_fragment(_uv: vec2<f32>, _p: vec2<f32>, _u: GessoUniforms) -> vec4<f32>
             let v = verify_hard_invariants(&s.tree, &s.result);
             assert!(v.is_empty(), "width={w}: violations={v:?}");
             assert!(s.sparkline_rect.is_some());
+        }
+    }
+
+    /// SPEC-010 Example 2: Zero-dep JSON workspace layout persistence round-trip & safety.
+    #[test]
+    fn spec010_example_2_json_workspace_persistence_round_trip_and_safety() {
+        let mut ws = SpatialWorkspace::new();
+        ws.cards.push(CanvasCard::new(
+            "svc::auth",
+            "Auth Service",
+            "oauth2",
+            WorldRect::new(-125.5, 42.25, 460.0, 390.0),
+            CardStatus::Running,
+        ));
+        ws.cards.push(CanvasCard::new(
+            "svc::\"quoted\"\\edge",
+            "Edge Router",
+            "ingress",
+            WorldRect::new(400.0, -100.0, 320.0, 240.0),
+            CardStatus::Frozen,
+        ));
+        ws.cards.push(CanvasCard::new(
+            "svc::gone",
+            "Legacy Worker",
+            "retiring",
+            WorldRect::new(-500.0, 200.0, 300.0, 220.0),
+            CardStatus::Stopped,
+        ));
+
+        let cam = Camera2D::new([12.5, -88.0], 1.15);
+        let json = ws.export_layout_json(&cam);
+        assert!(json.contains("\"version\": 1"));
+        assert!(json.contains("svc::auth"));
+
+        // Reload into a fresh workspace with an extra new card and missing old card
+        let mut ws2 = SpatialWorkspace::new();
+        ws2.cards.push(CanvasCard::new(
+            "svc::auth",
+            "Auth Service",
+            "oauth2",
+            WorldRect::new(0.0, 0.0, 300.0, 200.0),
+            CardStatus::Running,
+        ));
+        ws2.cards.push(CanvasCard::new(
+            "svc::\"quoted\"\\edge",
+            "Edge Router",
+            "ingress",
+            WorldRect::new(0.0, 0.0, 300.0, 200.0),
+            CardStatus::Frozen,
+        ));
+        ws2.cards.push(CanvasCard::new(
+            "svc::new",
+            "New Billing",
+            "fresh",
+            WorldRect::new(900.0, 350.0, 340.0, 260.0),
+            CardStatus::Running,
+        ));
+
+        let restored_cam = ws2
+            .import_layout_json(&json)
+            .expect("valid layout JSON must import cleanly");
+        assert!((restored_cam.center[0] - 12.5).abs() < 1e-9);
+        assert!((restored_cam.center[1] + 88.0).abs() < 1e-9);
+        assert!((restored_cam.zoom - 1.15).abs() < 1e-9);
+
+        let auth = &ws2.cards[0].rect;
+        assert_eq!(*auth, WorldRect::new(-125.5, 42.25, 460.0, 390.0));
+        let edge = &ws2.cards[1].rect;
+        assert_eq!(*edge, WorldRect::new(400.0, -100.0, 320.0, 240.0));
+        let added = &ws2.cards[2].rect;
+        assert_eq!(
+            *added,
+            WorldRect::new(900.0, 350.0, 340.0, 260.0),
+            "new card must keep its default geometry"
+        );
+
+        // Atomic file round-trip
+        let tmp_file = std::env::temp_dir().join(format!(
+            "gesso-spec010-layout-{}.json",
+            std::process::id()
+        ));
+        ws.save_layout_file(&tmp_file, &cam).expect("save_layout_file");
+        let mut ws3 = SpatialWorkspace::new();
+        ws3.cards.push(CanvasCard::new(
+            "svc::auth",
+            "Auth",
+            "sub",
+            WorldRect::new(0.0, 0.0, 200.0, 200.0),
+            CardStatus::Running,
+        ));
+        let file_cam = ws3.load_layout_file(&tmp_file).expect("load_layout_file");
+        let _ = std::fs::remove_file(&tmp_file);
+        assert_eq!(ws3.cards[0].rect, WorldRect::new(-125.5, 42.25, 460.0, 390.0));
+        assert!((file_cam.zoom - 1.15).abs() < 1e-9);
+
+        // Safety checks: malformed JSON, NaN, unsupported version, tiny dimensions clamp
+        assert!(WorkspaceLayoutSnapshot::from_json("{not valid").is_err());
+        assert!(
+            WorkspaceLayoutSnapshot::from_json(
+                r#"{"version":1,"camera":{"cx":NaN,"cy":0,"zoom":1},"cards":[]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            WorkspaceLayoutSnapshot::from_json(
+                r#"{"version":99,"camera":{"cx":0,"cy":0,"zoom":1},"cards":[]}"#
+            )
+            .is_err()
+        );
+        let tiny_json = r#"{"version":1,"camera":{"cx":0,"cy":0,"zoom":1},"cards":[{"id":"svc::auth","x":10,"y":20,"w":10,"h":12}]}"#;
+        ws3.import_layout_json(tiny_json)
+            .expect("tiny dimensions must clamp safely");
+        assert!(ws3.cards[0].rect.w >= MIN_PERSISTED_CARD_WIDTH);
+        assert!(ws3.cards[0].rect.h >= MIN_PERSISTED_CARD_HEIGHT);
+    }
+
+    /// SPEC-010 Example 3: Minimap inverse projection parity & SearchPalette scoring.
+    #[test]
+    fn spec010_example_3_minimap_projection_parity_and_search_scoring() {
+        let mut ws = SpatialWorkspace::new();
+        let mut c0 = CanvasCard::new(
+            "svc::gateway",
+            "API Gateway",
+            "routes traffic and auth headers",
+            WorldRect::new(-670.0, -420.0, 320.0, 240.0),
+            CardStatus::Running,
+        );
+        c0.badges = vec!["http".into()];
+        let mut c1 = CanvasCard::new(
+            "svc::auth",
+            "Auth Service",
+            "jwt issuer",
+            WorldRect::new(350.0, -420.0, 320.0, 240.0),
+            CardStatus::Running,
+        );
+        c1.badges = vec!["oidc".into()];
+        let mut c2 = CanvasCard::new(
+            "svc::worker",
+            "Job Worker",
+            "queue consumer",
+            WorldRect::new(-670.0, 180.0, 320.0, 240.0),
+            CardStatus::Frozen,
+        );
+        c2.badges = vec!["auth-token".into()];
+        let c3 = CanvasCard::new(
+            "svc::store",
+            "Storage Engine",
+            "nvme wal",
+            WorldRect::new(350.0, 180.0, 320.0, 240.0),
+            CardStatus::Fault,
+        );
+        ws.cards = vec![c0, c1, c2, c3];
+        ws.edges = vec![
+            CanvasEdge {
+                from: 0,
+                to: 1,
+                color: Color::from_hex(0x38BDF8),
+                thickness: 2.5,
+            },
+            CanvasEdge {
+                from: 1,
+                to: 3,
+                color: Color::from_hex(0x22C55E),
+                thickness: 2.5,
+            },
+        ];
+
+        let vp = Viewport::new(1280, 720);
+        let cam = Camera2D::new([0.0, 0.0], 0.65);
+        let minimap = MinimapLayout::compute(&ws, &cam, vp, 1.0, MinimapPlacement::default());
+
+        for card in &ws.cards {
+            let [cx, cy] = card.rect.center();
+            let [sx, sy] = minimap.world_to_screen(cx, cy);
+            assert!(
+                sx > minimap.inner_rect[0]
+                    && sx < minimap.inner_rect[0] + minimap.inner_rect[2]
+                    && sy > minimap.inner_rect[1]
+                    && sy < minimap.inner_rect[1] + minimap.inner_rect[3],
+                "card '{}' center projected outside minimap inner_rect: ({sx}, {sy}) vs {:?}",
+                card.id,
+                minimap.inner_rect
+            );
+            let rt = minimap
+                .screen_to_world(sx, sy)
+                .expect("point inside minimap must unproject");
+            assert!(
+                (rt[0] - cx).abs() < 1e-6 && (rt[1] - cy).abs() < 1e-6,
+                "round-trip drift for '{}': got {:?}, expected ({cx}, {cy})",
+                card.id,
+                rt
+            );
+        }
+
+        // Clicking outside outer_rect returns None
+        assert!(minimap.screen_to_world(4.0, 4.0).is_none());
+        assert!(
+            minimap
+                .screen_to_world(minimap.outer_rect[0] - 5.0, minimap.outer_rect[1] + 10.0)
+                .is_none()
+        );
+
+        // SearchPalette scoring: "svc::auth" (#1) ranks above subtitle/badge mentions
+        let matches = SearchPalette::filter(&ws.cards, "auth");
+        assert_eq!(matches.len(), 3);
+        assert_eq!(matches[0].card_index, 1, "svc::auth must rank #1");
+        assert!(matches[0].score > matches[1].score);
+
+        // Empty query returns all cards in deterministic order
+        let all = SearchPalette::filter(&ws.cards, "");
+        assert_eq!(
+            all.iter().map(|m| m.card_index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+
+        // Non-matching query returns empty safely
+        let none = SearchPalette::filter(&ws.cards, "zzzz-no-match");
+        assert!(none.is_empty());
+        let mut pal = SearchPalette::new();
+        pal.open();
+        pal.query = "zzzz-no-match".into();
+        pal.move_selection(1, none.len());
+        assert_eq!(pal.selected_card_index(&ws.cards), None);
+    }
+
+    /// SPEC-010 Example 4: Headless golden render of Minimap & Search Palette on Auto & Lavapipe.
+    #[test]
+    fn spec010_example_4_headless_golden_minimap_and_search_palette() {
+        let mut engine = load_test_engine();
+        let vp = Viewport::new(1280, 720);
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+        let bg = Color::from_hex(0x0B1020);
+        let bg_px = [0x0B, 0x10, 0x20, 0xFF];
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let status_id = renderer.register_shader(STATUS_SHADER_WGSL).unwrap();
+            let mut ws = SpatialWorkspace::demo_taut_workspace(Some(status_id));
+            // Add a 4th card ("svc::auth") so the search query "auth" matches nicely
+            let mut auth_card = CanvasCard::new(
+                "svc::auth",
+                "svc::auth",
+                "oidc token issuer · zero-trust",
+                WorldRect::new(-610.0, 230.0, 380.0, 280.0),
+                CardStatus::Running,
+            );
+            auth_card.badges = vec!["auth".into(), "tls".into()];
+            auth_card.metrics = vec![
+                CardMetric::new("RPS", "1.8k/s", Color::from_hex(0x38BDF8)),
+                CardMetric::new("P99", "2.4 ms", Color::from_hex(0x22C55E)),
+            ];
+            auth_card.shader_id = Some(status_id);
+            ws.cards.push(auth_card);
+            ws.edges.push(CanvasEdge {
+                from: 3,
+                to: 0,
+                color: Color::from_hex(0x22C55E),
+                thickness: 2.5,
+            });
+            ws.cards[0].subtitle = "reactor lvl 0 · auth verified".into();
+            ws.selected_card = Some(3);
+            let _ = ws.compile_dirty_shaders(&mut renderer);
+
+            let cam = Camera2D::fit_bounds(ws.bounds().unwrap(), vp, 72.0, 1.2);
+            let mut scene = Scene::new(bg);
+            ws.solve_and_emit(&mut engine, &cam, &mut scene);
+
+            let minimap = emit_minimap(
+                &mut scene,
+                &ws,
+                &cam,
+                vp,
+                1.0,
+                MinimapPlacement::default(),
+            );
+            let mut palette = SearchPalette::new();
+            palette.open();
+            palette.query = "auth".to_string();
+            let pal_layout =
+                emit_search_palette(&mut scene, &palette, &ws.cards, &cam, vp, 1.0);
+            assert_eq!(pal_layout.rows.len(), 2);
+
+            let frame = renderer.render_at_time(&scene, &cam, vp, 1.1).unwrap();
+            let png = frame.encode_png().unwrap();
+            assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            // Verify non-background pixels appear inside minimap plot area AND search modal
+            let count_region = |r: [f64; 4]| -> usize {
+                let x0 = (r[0].max(0.0) as u32).min(vp.width);
+                let y0 = (r[1].max(0.0) as u32).min(vp.height);
+                let x1 = ((r[0] + r[2]).max(0.0) as u32).min(vp.width);
+                let y1 = ((r[1] + r[3]).max(0.0) as u32).min(vp.height);
+                let mut n = 0usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let px = frame.pixel(x, y);
+                        let diff = px[0]
+                            .abs_diff(bg_px[0])
+                            .max(px[1].abs_diff(bg_px[1]))
+                            .max(px[2].abs_diff(bg_px[2]));
+                        if diff > 10 {
+                            n += 1;
+                        }
+                    }
+                }
+                n
+            };
+
+            let mini_px = count_region(minimap.inner_rect);
+            let modal_px = count_region(pal_layout.modal_rect);
+            assert!(
+                mini_px > 500,
+                "Adapter {:?}: expected rich minimap pixels, got {mini_px}",
+                renderer.adapter_summary()
+            );
+            assert!(
+                modal_px > 5000,
+                "Adapter {:?}: expected rich search palette pixels, got {modal_px}",
+                renderer.adapter_summary()
+            );
+
+            if dump && pref == AdapterPreference::Auto {
+                let _ = std::fs::create_dir_all("outputs/wrk012");
+                let _ = frame.write_png("outputs/wrk012/nav_minimap_and_search.png");
+            }
         }
     }
 }

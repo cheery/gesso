@@ -9,12 +9,13 @@ use std::path::PathBuf;
 
 use gesso_core::Camera2D;
 use gesso_taut::{TautCanvasHook, TautSocketClient, default_socket_path, named_socket_path};
-use gesso_window::run_interactive_with_hook;
+use gesso_window::{WindowOptions, run_interactive_with_options};
 
 fn main() {
     let mut sock_override: Option<PathBuf> = None;
     let mut name_override: Option<String> = None;
     let mut canvas_override: Option<PathBuf> = None;
+    let mut layout_override: Option<PathBuf> = None;
     let mut force_demo = false;
     let mut weights_path = std::env::var("GESSO_DRAPE_WEIGHTS")
         .ok()
@@ -32,6 +33,10 @@ fn main() {
         }
         if let Some(val) = arg.strip_prefix("--canvas=") {
             canvas_override = Some(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--layout=") {
+            layout_override = Some(PathBuf::from(val));
             continue;
         }
         if let Some(val) = arg.strip_prefix("--weights=") {
@@ -67,6 +72,13 @@ fn main() {
                 };
                 canvas_override = Some(PathBuf::from(val));
             }
+            "--layout" => {
+                let Some(val) = args.next() else {
+                    eprintln!("--layout requires a JSON file path");
+                    std::process::exit(2);
+                };
+                layout_override = Some(PathBuf::from(val));
+            }
             "--weights" => {
                 weights_path = args.next();
             }
@@ -84,15 +96,16 @@ fn main() {
                      --name <unit>     Connect by Taut instance name ($XDG_RUNTIME_DIR/<unit>.sock or /tmp/<unit>-<uid>.sock)\n  \
                      --sock <path>     Connect to explicit Taut AF_UNIX SOCK_SEQPACKET socket path\n  \
                      --canvas <path>   Optional .canvas file path for live DIFF / RELOAD workbench preview\n  \
+                     --layout <path>   Optional JSON file to restore & auto-save card geometry and camera\n  \
                      --demo            Launch offline 4-node Diamond Reactor interactive demo\n  \
                      --weights <path>  Optional DRAP weights path (default: assets/drape_phase3b.drap)\n  \
                      --ui-scale <num>  Override auxiliary overlay scale (e.g. 1.0, 1.5, 2.0)\n\n\
                      CONTROLS:\n  \
-                     Drag bg: pan | Wheel: zoom to cursor | Drag card: move | Bottom-right grip: Drape resize\n  \
+                     Drag bg / minimap: pan | Wheel: zoom to cursor | Drag card: move | Double-click header: focus Micro\n  \
                      Click card PIN pill or toolbar/drawer/review/ANDON buttons directly!\n  \
-                     1/2/3: Macro/Meso/Micro | ,/. or F1/F2 or [/]: UI scale | 0: reset UI scale\n  \
-                     H: GNN/Heuristic | Space: pause shaders (0% idle CPU) | R: reset camera | Esc: quit\n  \
-                     P: pin/unpin | I: Inspect/Logs | S: Snapshots | T/B: TX begin-commit/rollback | D: Diff | F: Faults | A/X: review | !: ANDON | W: watch"
+                     F: fit all | M: toggle minimap | / or Ctrl+K: search cards | 1/2/3: Macro/Meso/Micro | R: reset\n  \
+                     ,/. or F1/F2 or [/]: UI scale | 0: reset UI scale | H: GNN/Heuristic | Space: pause | Esc: quit\n  \
+                     P: pin/unpin | I: Inspect/Logs | S: Snapshots | T/B: TX begin-commit/rollback | D: Diff | E: Faults | A/X: review | !: ANDON | W: watch"
                 );
                 return;
             }
@@ -153,12 +166,17 @@ fn main() {
         }
     };
 
-    if let Err(err) = run_interactive_with_hook(
+    let options = WindowOptions {
+        layout_path: layout_override,
+        show_minimap: true,
+    };
+    if let Err(err) = run_interactive_with_options(
         title,
         workspace,
         weights_path,
         Camera2D::new([0.0, 0.0], 0.65),
         hook,
+        options,
     ) {
         eprintln!("gesso_taut exited with error: {err}");
         std::process::exit(1);

@@ -237,3 +237,24 @@
 - **Learned:** A tiny pure-stdlib `zlib` PNG scanline unfilterer in `python/tests/test_examples.py` turns headless example scripts into real pixel-level regression tests (verifying distinct variance across all 4 WGSL shader quadrants and dual-series cyan/emerald sparkline pixels) with zero external packages.
 - **Mistakes & mechanism:** First-pass `python/examples/bezier_architecture_graph.py` had a 30 px right-edge misalignment between the top banner (`+600`) and `TARGETS` column (`+630`) and placed the sparkline title directly inside the chart plot rect, while `python/examples/drape_telemetry_dashboard.py` had tight bottom padding on line 3 of `Micro` cards. Mechanism: visual inspection of all 5 rendered PNGs caught every issue immediately; aligned all bands to `-590..+630`, separated the chart header from the nested `sparkline_chart`, and increased card height to `400.0`, then re-verified visually.
 - **Next:** All queued milestones (`WRK-001` through `WRK-011`) are complete. Ready to commit `WRK-011` (and push `main` if desired) and plan the next phase with Henri.
+
+## 2026-12-04 — Spatial Navigation, Interactive Minimap, Search Palette & Layout Persistence (`WRK-012`)
+
+### Decisions
+
+- **DEC-015 — Implement headless minimap, scored search palette, and zero-dependency RFC 8259 JSON persistence in `gesso-layout`, paired with cubic ease-out `CameraTween` in `gesso-core` and `CanvasHook::minimap_placement` in `gesso-window`**
+  - **Why:** Putting `Camera2D::fit_bounds` and logarithmic cubic ease-out `CameraTween` in `gesso-core` keeps camera motion math deterministic and 100% display-free. Implementing `MinimapLayout`, `SearchPalette`, and a pure-stdlib RFC 8259 JSON serializer/parser (`WorkspaceLayoutSnapshot` with atomic temp-file + rename writes) inside `gesso-layout` adds zero new crates (`--offline` build stays fast) and lets every projection, ranking, clamping, and rendering rule be verified headlessly. Exposing `CanvasHook::minimap_placement(...) -> Option<MinimapPlacement>` lets `gesso-taut` stack the minimap cleanly above its bottom-right `REVIEW` card, shift to bottom-left above `WATCH` when a right drawer opens, or yield cleanly when a full-width HiDPI drawer fills the viewport. Rebinding `gesso-taut`'s Faults drawer shortcut from `F` to `E` makes `F` (smooth fit-all) consistent across both `gesso_demo` and `gesso_taut`.
+  - **Rejected:** Pulling `serde`/`serde_json` just for a tiny 3-field layout file (breaks `--offline` zero-crate discipline), drawing the minimap in a separate `wgpu` pass (violates single-pass pipeline), or hardcoding bottom-right minimap coordinates without hook inset negotiation (would collide with `gesso-taut`'s `REVIEW` and `DIFF` drawer overlays).
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release`: **42/42 Rust tests passed, 0 warnings** (`11` `gesso-core`, `2` `gesso-ffi`, `13` `gesso-layout`, `14` `gesso-taut`, `2` `gesso-window`).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **8/8 Python tests passed in `2.79s`**.
+- `python3 tools/gate.py`: **8/8 gates passed**.
+- Visual inspection of rendered `nav_minimap_and_search` and `taut_with_minimap` PNGs caught and resolved two subtle polish details: tightened `MinimapLayout` margin (`12*s -> 10*s`) to pixel-align with `REVIEW` and toolbar edges, and increased `SearchPalette` bottom footer padding for clean breathing room.
+
+### Kaizen
+
+- **Learned:** Testing minimap placement across all HiDPI scales (`1.0, 1.5, 2.0, 2.5`) with open drawers immediately caught a real layout collision at `ui_scale = 2.0` on `1280x720`, where `gesso-taut`'s right drawer widens to `1120 px` and leaves less than `124 px` on the left. Returning `Option<MinimapPlacement>` from `CanvasHook` solved both tight clamping (`max_width_px`) and full-width HiDPI drawer yielding cleanly.
+- **Mistakes & mechanism:** First-pass `TautCanvasHook` unconditionally anchored the minimap bottom-left when a drawer was open without checking remaining horizontal room against `drawer[0]`, and `MinimapLayout` used `12*s` margin instead of `10*s` (leaving a 2 px right-edge step vs. `REVIEW`). Mechanism: `spec010_taut_minimap_non_overlap_across_ui_scales` now enforces zero overlap across `ui_scale in [1.0..=2.5]` for both default and open-drawer states, and visual PNG inspection verified exact edge alignment.
+- **Next:** Ready to commit `WRK-012` (or test `gesso_taut --demo --layout /tmp/taut-layout.json` interactively on Wayland), then pull `WRK-013` (engine scale & polish: frustum culling, glyph-atlas eviction, SDF shadows/arrowheads, and 100-card benchmark) into `## Now` with `SPEC-011`.

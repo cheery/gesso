@@ -8,7 +8,7 @@ pub mod scene;
 pub mod text;
 
 pub use bezier::{eval_cubic, flatten_cubic_bezier};
-pub use camera::{Camera2D, Viewport, WorldRect};
+pub use camera::{Camera2D, CameraTween, Viewport, WorldRect};
 pub use headless::{AdapterPreference, AdapterSummary, HeadlessRenderer, RenderedFrame};
 pub use pipeline::GessoPipeline;
 pub use scene::{
@@ -585,5 +585,50 @@ fn gesso_fragment(_uv: vec2<f32>, _local_px: vec2<f32>, _u: GessoUniforms) -> ve
                 "million-offset sparkline coverage drifted: orig={c_orig} vs far={c_far}"
             );
         }
+    }
+
+    /// SPEC-010 Example 1: `Camera2D::fit_bounds` and logarithmic cubic ease-out `CameraTween`.
+    #[test]
+    fn spec010_example_1_fit_bounds_and_camera_tween() {
+        let bounds = WorldRect::new(-400.0, -200.0, 800.0, 400.0);
+        let vp = Viewport::new(1280, 720);
+        let fit = Camera2D::fit_bounds(bounds, vp, 64.0, 2.0);
+        assert!(fit.center[0].abs() < 1e-9 && fit.center[1].abs() < 1e-9);
+        assert!(
+            (fit.zoom - 1.44).abs() < 1e-9,
+            "expected zoom 1.44, got {}",
+            fit.zoom
+        );
+
+        let mut tween = CameraTween::new(
+            Camera2D::new([0.0, 0.0], 0.5),
+            Camera2D::new([1000.0, -500.0], 2.0),
+            0.25,
+        );
+        let c0 = tween.sample_at(0.0);
+        assert!((c0.center[0]).abs() < 1e-9 && (c0.center[1]).abs() < 1e-9);
+        assert!((c0.zoom - 0.5).abs() < 1e-9);
+        assert!(!tween.is_finished());
+
+        let c_mid = tween.advance(0.125);
+        assert!(
+            (c_mid.center[0] - 875.0).abs() < 1e-9 && (c_mid.center[1] + 437.5).abs() < 1e-9,
+            "mid center={:?}",
+            c_mid.center
+        );
+        let expected_mid_zoom = 0.5 * 4.0_f64.powf(0.875);
+        assert!(
+            (c_mid.zoom - expected_mid_zoom).abs() < 1e-6,
+            "mid zoom={} expected={expected_mid_zoom}",
+            c_mid.zoom
+        );
+        assert!(!tween.is_finished());
+
+        let c_end = tween.advance(0.20);
+        assert!(
+            (c_end.center[0] - 1000.0).abs() < 1e-9 && (c_end.center[1] + 500.0).abs() < 1e-9
+        );
+        assert!((c_end.zoom - 2.0).abs() < 1e-9);
+        assert!(tween.is_finished());
     }
 }

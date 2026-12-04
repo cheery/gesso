@@ -5,24 +5,31 @@
 //! using VSync (`PresentMode::Fifo`) and paced `ControlFlow::WaitUntil`/`Wait` to keep
 //! laptop CPU usage low when idle (`BUG-002`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gesso_core::{Camera2D, Color, FontFamily, GessoPipeline, Scene, ShaderId, Viewport, WorldRect};
+use gesso_core::{
+    Camera2D, CameraTween, Color, FontFamily, GessoPipeline, Scene, ShaderId, Viewport, WorldRect,
+};
 use gesso_layout::{
-    CardHitZone, DrapeLayoutEngine, LayoutMode, STATUS_SHADER_WGSL, SemanticTier, ShaderCompiler,
-    SpatialWorkspace,
+    CardHitZone, DrapeLayoutEngine, LayoutMode, MinimapLayout, MinimapPlacement,
+    STATUS_SHADER_WGSL, SearchPalette, SemanticTier, ShaderCompiler, SpatialWorkspace,
+    emit_minimap, emit_search_palette,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 /// Idle shader animation interval (~30 Hz keeps laptop CPU quiet while smooth).
 const IDLE_ANIM_INTERVAL: Duration = Duration::from_millis(33);
+/// Active camera-tween frame pacing (~60 Hz, automatically stops once tween completes).
+const TWEEN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Double-click window on a card header to smoothly focus into Micro detail.
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(360);
 
 /// Optional application hook allowing downstream apps (e.g. `gesso-taut`) to reuse
 /// `gesso-window`'s `winit` + `wgpu` shell with custom overlays, hotkeys, and live updates.
@@ -103,16 +110,41 @@ pub trait CanvasHook {
     fn needs_periodic_tick(&self) -> bool {
         false
     }
+
+    /// Optional minimap placement insets so the corner minimap avoids hook-specific bottom/side panels.
+    /// Returning `None` temporarily hides the minimap (e.g. when a full-width HiDPI drawer is open).
+    fn minimap_placement(&self, _viewport: Viewport, _ui_scale: f64) -> Option<MinimapPlacement> {
+        Some(MinimapPlacement::default())
+    }
 }
 
 pub struct NoopHook;
 impl CanvasHook for NoopHook {}
+
+/// Launch options for `run_interactive_with_options`.
+#[derive(Debug, Clone)]
+pub struct WindowOptions {
+    /// Optional JSON file path to restore on launch and auto-save on card drag/resize/exit.
+    pub layout_path: Option<PathBuf>,
+    /// Whether to show the interactive corner minimap initially (toggleable via `M`).
+    pub show_minimap: bool,
+}
+
+impl Default for WindowOptions {
+    fn default() -> Self {
+        Self {
+            layout_path: None,
+            show_minimap: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum DragMode {
     Pan {
         last_screen: [f64; 2],
     },
+    MinimapPan,
     MoveCard {
         card_index: usize,
         last_world: [f64; 2],
@@ -257,14 +289,20 @@ impl GpuSurfaceState {
 pub struct InteractiveCanvasApp<H: CanvasHook = NoopHook> {
     title: String,
     weights_path: Option<String>,
+    layout_path: Option<PathBuf>,
     gpu: Option<GpuSurfaceState>,
     camera: Camera2D,
     default_camera: Camera2D,
+    camera_tween: Option<CameraTween>,
     workspace: SpatialWorkspace,
     engine: DrapeLayoutEngine,
     hook: H,
     use_gnn: bool,
     animate_shaders: bool,
+    show_minimap: bool,
+    search_palette: SearchPalette,
+    modifiers: ModifiersState,
+    last_header_click: Option<(Instant, usize)>,
     display_scale: f64,
     user_ui_scale: f64,
     user_ui_scale_override: Option<f64>,
@@ -287,6 +325,40 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
         initial_camera: Camera2D,
         hook: H,
     ) -> Self {
+        Self::with_options(
+            title,
+            workspace,
+            weights_path,
+            initial_camera,
+            hook,
+            WindowOptions::default(),
+        )
+    }
+
+    pub fn with_options(
+        title: impl Into<String>,
+        mut workspace: SpatialWorkspace,
+        weights_path: Option<String>,
+        initial_camera: Camera2D,
+        hook: H,
+        options: WindowOptions,
+    ) -> Self {
+        let mut camera = initial_camera;
+        if let Some(ref lp) = options.layout_path {
+            if lp.is_file() {
+                match workspace.load_layout_file(lp) {
+                    Ok(restored_cam) => {
+                        camera = restored_cam;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "Warning: failed to load layout {}: {err}",
+                            lp.display()
+                        );
+                    }
+                }
+            }
+        }
         let engine = match &weights_path {
             Some(p) if Path::new(p).is_file() => DrapeLayoutEngine::from_drap_or_fallback(p),
             _ => DrapeLayoutEngine::heuristic_only(),
@@ -301,14 +373,20 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
         Self {
             title: title.into(),
             weights_path,
+            layout_path: options.layout_path,
             gpu: None,
-            camera: initial_camera,
+            camera,
             default_camera: initial_camera,
+            camera_tween: None,
             workspace,
             engine,
             hook,
             use_gnn,
             animate_shaders: true,
+            show_minimap: options.show_minimap,
+            search_palette: SearchPalette::new(),
+            modifiers: ModifiersState::empty(),
+            last_header_click: None,
             display_scale: 1.0,
             user_ui_scale: env_ui_scale.unwrap_or(1.25),
             user_ui_scale_override: env_ui_scale,
@@ -322,6 +400,60 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             fps_ema: 30.0,
             last_drape_us: 0.0,
         }
+    }
+
+    fn save_layout_if_configured(&self) {
+        if let Some(ref lp) = self.layout_path {
+            if let Err(err) = self.workspace.save_layout_file(lp, &self.camera) {
+                eprintln!("Warning: failed to save layout {}: {err}", lp.display());
+            }
+        }
+    }
+
+    fn start_camera_tween(&mut self, target: Camera2D, duration_s: f64) {
+        self.camera_tween = Some(CameraTween::new(self.camera, target, duration_s));
+        self.last_frame = Instant::now();
+        self.needs_redraw = true;
+    }
+
+    fn fit_all_cards(&mut self) {
+        let Some(bounds) = self.workspace.bounds() else {
+            return;
+        };
+        let vp = self.viewport();
+        let pad = 64.0 * self.effective_ui_scale().min(1.5);
+        let target = Camera2D::fit_bounds(bounds, vp, pad, 1.5);
+        self.start_camera_tween(target, 0.28);
+    }
+
+    fn focus_card(&mut self, card_index: usize) {
+        let Some(card) = self.workspace.cards.get(card_index) else {
+            return;
+        };
+        let rect = card.rect;
+        let card_id = card.id.clone();
+        let prev_selected = self.workspace.selected_card;
+        self.workspace.selected_card = Some(card_index);
+        self.workspace.editing_code_card = None;
+        if prev_selected != self.workspace.selected_card {
+            if let Some(gpu) = &self.gpu {
+                if self
+                    .hook
+                    .on_select_card(Some(&card_id), &mut self.workspace, gpu.status_shader)
+                {
+                    self.layout_dirty = true;
+                }
+            }
+        }
+        let vp = self.viewport();
+        let pad = 72.0 * self.effective_ui_scale().min(1.5);
+        let mut target = Camera2D::fit_bounds(rect, vp, pad, 1.85);
+        // Ensure zoom reaches Micro detail cleanly when card width is modest
+        let micro_min_zoom = (444.0 / rect.w.max(180.0)).min(1.85);
+        if target.zoom < micro_min_zoom {
+            target.zoom = micro_min_zoom;
+        }
+        self.start_camera_tween(target, 0.28);
     }
 
     fn effective_ui_scale(&self) -> f64 {
@@ -377,6 +509,18 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
         let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
         self.fps_ema = self.fps_ema * 0.85 + inst_fps * 0.15;
 
+        let mut tween_active = false;
+        if let Some(mut tween) = self.camera_tween {
+            self.camera = tween.advance(dt.min(0.05));
+            self.layout_dirty = true;
+            if tween.is_finished() {
+                self.camera_tween = None;
+            } else {
+                self.camera_tween = Some(tween);
+                tween_active = true;
+            }
+        }
+
         let ui_scale = self.effective_ui_scale();
         let Some(gpu) = &mut self.gpu else {
             return;
@@ -397,6 +541,23 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
         self.workspace.emit_cached(&mut scene);
         self.hook
             .emit_overlay(&mut scene, &self.camera, vp, time_secs, ui_scale);
+
+        if self.show_minimap {
+            if let Some(placement) = self.hook.minimap_placement(vp, ui_scale) {
+                let _ =
+                    emit_minimap(&mut scene, &self.workspace, &self.camera, vp, ui_scale, placement);
+            }
+        }
+        if self.search_palette.open {
+            let _ = emit_search_palette(
+                &mut scene,
+                &self.search_palette,
+                &self.workspace.cards,
+                &self.camera,
+                vp,
+                ui_scale,
+            );
+        }
 
         let extra_hud = self.hook.hud_suffix();
         emit_hud(
@@ -451,8 +612,13 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
 
         gpu.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
-        self.needs_redraw = false;
-        self.next_anim_frame = Instant::now() + IDLE_ANIM_INTERVAL;
+        self.needs_redraw = tween_active;
+        self.next_anim_frame = Instant::now()
+            + if tween_active {
+                TWEEN_FRAME_INTERVAL
+            } else {
+                IDLE_ANIM_INTERVAL
+            };
     }
 }
 
@@ -497,9 +663,13 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
     ) {
         match event {
             WindowEvent::CloseRequested => {
+                self.save_layout_if_configured();
                 // Release Vulkan surface before winit tears down the Wayland display (BUG-001).
                 self.gpu = None;
                 event_loop.exit();
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
             }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
@@ -517,6 +687,7 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                 if let Some(drag) = self.drag {
                     match drag {
                         DragMode::Pan { last_screen } => {
+                            self.camera_tween = None;
                             let delta = [
                                 new_screen[0] - last_screen[0],
                                 new_screen[1] - last_screen[1],
@@ -526,6 +697,22 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                                 last_screen: new_screen,
                             });
                             self.needs_redraw = true;
+                        }
+                        DragMode::MinimapPan => {
+                            self.camera_tween = None;
+                            let ui_scale = self.effective_ui_scale();
+                            if let Some(placement) = self.hook.minimap_placement(vp, ui_scale) {
+                                let minimap = MinimapLayout::compute(
+                                    &self.workspace,
+                                    &self.camera,
+                                    vp,
+                                    ui_scale,
+                                    placement,
+                                );
+                                self.camera.center =
+                                    minimap.screen_to_world_clamped(new_screen[0], new_screen[1]);
+                                self.needs_redraw = true;
+                            }
                         }
                         DragMode::MoveCard {
                             card_index,
@@ -580,6 +767,52 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     let vp = self.viewport();
                     let ui_scale = self.effective_ui_scale();
                     let status_shader = self.gpu.as_ref().map(|g| g.status_shader);
+
+                    // 1. If search palette is open, handle row click or click-outside dismiss
+                    if self.search_palette.open {
+                        let mut dummy = Scene::default();
+                        let pal_layout = emit_search_palette(
+                            &mut dummy,
+                            &self.search_palette,
+                            &self.workspace.cards,
+                            &self.camera,
+                            vp,
+                            ui_scale,
+                        );
+                        if let Some(card_idx) = pal_layout.hit_test_row(self.cursor_screen) {
+                            self.search_palette.close();
+                            self.focus_card(card_idx);
+                        } else if !pal_layout.contains_modal(self.cursor_screen) {
+                            self.search_palette.close();
+                        }
+                        self.drag = None;
+                        self.needs_redraw = true;
+                        return;
+                    }
+
+                    // 2. Minimap click-to-pan / drag-to-pan
+                    if self.show_minimap {
+                        if let Some(placement) = self.hook.minimap_placement(vp, ui_scale) {
+                            let minimap = MinimapLayout::compute(
+                                &self.workspace,
+                                &self.camera,
+                                vp,
+                                ui_scale,
+                                placement,
+                            );
+                            if let Some(world_pt) =
+                                minimap.screen_to_world(self.cursor_screen[0], self.cursor_screen[1])
+                            {
+                                self.camera_tween = None;
+                                self.camera.center = world_pt;
+                                self.drag = Some(DragMode::MinimapPan);
+                                self.needs_redraw = true;
+                                return;
+                            }
+                        }
+                    }
+
+                    // 3. Hook overlay / card pill clicks
                     if let Some(shader) = status_shader {
                         if self.hook.on_click(
                             self.cursor_screen,
@@ -595,12 +828,14 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                             return;
                         }
                     }
+
                     let prev_selected = self.workspace.selected_card;
                     let world_pt = self.camera.screen_to_world(self.cursor_screen, vp);
                     if let Some(hit) = self.workspace.hit_test(world_pt) {
                         self.workspace.selected_card = Some(hit.card_index);
                         match hit.zone {
                             CardHitZone::ResizeHandle => {
+                                self.last_header_click = None;
                                 self.workspace.editing_code_card = None;
                                 let r = self.workspace.cards[hit.card_index].rect;
                                 self.drag = Some(DragMode::ResizeCard {
@@ -612,10 +847,33 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                             CardHitZone::CodePane
                                 if !self.workspace.cards[hit.card_index].read_only_code =>
                             {
+                                self.last_header_click = None;
                                 self.workspace.editing_code_card = Some(hit.card_index);
                                 self.drag = None;
                             }
-                            CardHitZone::CodePane | CardHitZone::Header | CardHitZone::Body => {
+                            CardHitZone::Header => {
+                                self.workspace.editing_code_card = None;
+                                let now = Instant::now();
+                                let is_double = self
+                                    .last_header_click
+                                    .is_some_and(|(t, idx)| {
+                                        idx == hit.card_index
+                                            && now.duration_since(t) <= DOUBLE_CLICK_WINDOW
+                                    });
+                                if is_double {
+                                    self.last_header_click = None;
+                                    self.drag = None;
+                                    self.focus_card(hit.card_index);
+                                } else {
+                                    self.last_header_click = Some((now, hit.card_index));
+                                    self.drag = Some(DragMode::MoveCard {
+                                        card_index: hit.card_index,
+                                        last_world: world_pt,
+                                    });
+                                }
+                            }
+                            CardHitZone::CodePane | CardHitZone::Body => {
+                                self.last_header_click = None;
                                 self.workspace.editing_code_card = None;
                                 self.drag = Some(DragMode::MoveCard {
                                     card_index: hit.card_index,
@@ -624,6 +882,8 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                             }
                         }
                     } else {
+                        self.last_header_click = None;
+                        self.camera_tween = None;
                         self.workspace.selected_card = None;
                         self.workspace.editing_code_card = None;
                         self.drag = Some(DragMode::Pan {
@@ -649,11 +909,18 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     self.needs_redraw = true;
                 }
                 (MouseButton::Middle, ElementState::Pressed) => {
+                    self.camera_tween = None;
                     self.drag = Some(DragMode::Pan {
                         last_screen: self.cursor_screen,
                     });
                 }
                 (_, ElementState::Released) => {
+                    if matches!(
+                        self.drag,
+                        Some(DragMode::MoveCard { .. } | DragMode::ResizeCard { .. })
+                    ) {
+                        self.save_layout_if_configured();
+                    }
                     self.drag = None;
                 }
                 _ => {}
@@ -664,6 +931,7 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     MouseScrollDelta::PixelDelta(pos) => pos.y / 60.0,
                 };
                 if scroll_y.abs() > 1e-6 {
+                    self.camera_tween = None;
                     let factor = 1.12_f64.powf(scroll_y);
                     let vp = self.viewport();
                     self.camera.zoom_at(self.cursor_screen, factor, vp);
@@ -681,11 +949,71 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     },
                 ..
             } => {
+                // Ctrl+K / Super+K toggles the card search/jump palette globally
+                if (self.modifiers.control_key() || self.modifiers.super_key())
+                    && matches!(logical_key.as_ref(), Key::Character("k") | Key::Character("K"))
+                {
+                    if self.search_palette.open {
+                        self.search_palette.close();
+                    } else {
+                        self.workspace.editing_code_card = None;
+                        self.search_palette.open();
+                    }
+                    self.needs_redraw = true;
+                    return;
+                }
+
+                // Route all keystrokes into the Search Palette while it is open
+                if self.search_palette.open {
+                    match &logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.search_palette.close();
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            let n =
+                                SearchPalette::filter(&self.workspace.cards, &self.search_palette.query)
+                                    .len();
+                            self.search_palette.move_selection(-1, n);
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            let n =
+                                SearchPalette::filter(&self.workspace.cards, &self.search_palette.query)
+                                    .len();
+                            self.search_palette.move_selection(1, n);
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            if let Some(card_idx) =
+                                self.search_palette.selected_card_index(&self.workspace.cards)
+                            {
+                                self.search_palette.close();
+                                self.focus_card(card_idx);
+                            } else {
+                                self.search_palette.close();
+                            }
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            self.search_palette.backspace(&self.workspace.cards);
+                        }
+                        _ => {
+                            if let Some(txt) = text {
+                                for ch in txt.chars() {
+                                    if !ch.is_control() {
+                                        self.search_palette.push_char(ch, &self.workspace.cards);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.needs_redraw = true;
+                    return;
+                }
+
                 if logical_key == Key::Named(NamedKey::Escape) {
                     if self.workspace.editing_code_card.is_some() {
                         self.workspace.editing_code_card = None;
                         self.needs_redraw = true;
                     } else {
+                        self.save_layout_if_configured();
                         self.gpu = None;
                         event_loop.exit();
                     }
@@ -737,7 +1065,26 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     return;
                 }
 
-                // Delegate application-specific hotkeys to hook first.
+                // Spatial navigation shortcuts shared across all apps (`/`, `M`, `F`)
+                match logical_key.as_ref() {
+                    Key::Character("/") => {
+                        self.search_palette.open();
+                        self.needs_redraw = true;
+                        return;
+                    }
+                    Key::Character("m") | Key::Character("M") => {
+                        self.show_minimap = !self.show_minimap;
+                        self.needs_redraw = true;
+                        return;
+                    }
+                    Key::Character("f") | Key::Character("F") => {
+                        self.fit_all_cards();
+                        return;
+                    }
+                    _ => {}
+                }
+
+                // Delegate application-specific hotkeys to hook.
                 if let Key::Character(ch) = logical_key.as_ref() {
                     if let Some(gpu) = &self.gpu {
                         if self.hook.on_key(ch, &mut self.workspace, gpu.status_shader) {
@@ -773,32 +1120,35 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                 // Built-in canvas shortcuts
                 match logical_key.as_ref() {
                     Key::Character("r") | Key::Character("R") => {
-                        self.camera = self.default_camera;
-                        self.layout_dirty = true;
-                        self.needs_redraw = true;
+                        self.start_camera_tween(self.default_camera, 0.25);
                     }
                     Key::Character("1") => {
+                        self.camera_tween = None;
                         self.camera.zoom = 0.35;
                         self.layout_dirty = true;
                         self.needs_redraw = true;
                     }
                     Key::Character("2") => {
+                        self.camera_tween = None;
                         self.camera.zoom = 0.85;
                         self.layout_dirty = true;
                         self.needs_redraw = true;
                     }
                     Key::Character("3") => {
+                        self.camera_tween = None;
                         self.camera.zoom = 1.55;
                         self.layout_dirty = true;
                         self.needs_redraw = true;
                     }
                     Key::Character("+") | Key::Character("=") => {
+                        self.camera_tween = None;
                         let vp = self.viewport();
                         self.camera.zoom_at(self.cursor_screen, 1.2, vp);
                         self.layout_dirty = true;
                         self.needs_redraw = true;
                     }
                     Key::Character("-") => {
+                        self.camera_tween = None;
                         let vp = self.viewport();
                         self.camera.zoom_at(self.cursor_screen, 1.0 / 1.2, vp);
                         self.layout_dirty = true;
@@ -822,8 +1172,16 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
             return;
         };
         let now = Instant::now();
+        let tweening = self.camera_tween.is_some();
         let periodic = self.animate_shaders || self.hook.needs_periodic_tick();
-        if self.needs_redraw || (periodic && now >= self.next_anim_frame) {
+        if tweening {
+            if now >= self.next_anim_frame || self.needs_redraw {
+                gpu.window.request_redraw();
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + TWEEN_FRAME_INTERVAL));
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_anim_frame));
+            }
+        } else if self.needs_redraw || (periodic && now >= self.next_anim_frame) {
             gpu.window.request_redraw();
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + IDLE_ANIM_INTERVAL));
         } else if periodic {
@@ -834,6 +1192,7 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.save_layout_if_configured();
         // Guarantee wgpu::Surface is destroyed before EventLoop disconnects wl_display (BUG-001).
         self.gpu = None;
     }
@@ -845,12 +1204,13 @@ pub fn run_interactive(
     workspace: SpatialWorkspace,
     weights_path: Option<String>,
 ) -> Result<(), String> {
-    run_interactive_with_hook(
+    run_interactive_with_options(
         title,
         workspace,
         weights_path,
         Camera2D::new([20.0, 0.0], 0.95),
         NoopHook,
+        WindowOptions::default(),
     )
 }
 
@@ -862,10 +1222,35 @@ pub fn run_interactive_with_hook<H: CanvasHook>(
     initial_camera: Camera2D,
     hook: H,
 ) -> Result<(), String> {
+    run_interactive_with_options(
+        title,
+        workspace,
+        weights_path,
+        initial_camera,
+        hook,
+        WindowOptions::default(),
+    )
+}
+
+/// Launch the interactive Gesso window shell with a custom `CanvasHook` and `WindowOptions`.
+pub fn run_interactive_with_options<H: CanvasHook>(
+    title: impl Into<String>,
+    workspace: SpatialWorkspace,
+    weights_path: Option<String>,
+    initial_camera: Camera2D,
+    hook: H,
+    options: WindowOptions,
+) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("EventLoop error: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app =
-        InteractiveCanvasApp::new(title, workspace, weights_path, initial_camera, hook);
+    let mut app = InteractiveCanvasApp::with_options(
+        title,
+        workspace,
+        weights_path,
+        initial_camera,
+        hook,
+        options,
+    );
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("winit run_app error: {e}"))

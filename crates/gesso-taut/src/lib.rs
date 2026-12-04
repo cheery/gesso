@@ -1169,4 +1169,98 @@ warning: [WARN] grants host write access to /etc";
             }
         }
     }
+
+    /// SPEC-010 Taut integration: verify minimap sits cleanly above Taut's bottom Watch/Review
+    /// row (and dodges open right drawers) with zero overlap across `ui_scale in [1.0, 2.5]`.
+    #[test]
+    fn spec010_taut_minimap_non_overlap_across_ui_scales() {
+        let (mut hook, ws) = TautCanvasHook::offline_demo();
+        let vp = Viewport::new(1280, 720);
+        let cam = Camera2D::new([0.0, 0.0], 0.65);
+
+        for ui_scale in [1.0, 1.5, 2.0, 2.5] {
+            // 1. Default state (review visible bottom-right, no drawer)
+            let placement = hook
+                .minimap_placement(vp, ui_scale)
+                .expect("minimap must be visible when no drawer is open");
+            let mm = gesso_layout::MinimapLayout::compute(&ws, &cam, vp, ui_scale, placement);
+            let layout = compute_workbench_layout(
+                vp,
+                ui_scale,
+                hook.snapshot(),
+                Some("source"),
+                hook.ui_state(),
+            );
+            assert!(
+                !rects_overlap(mm.outer_rect, layout.hud),
+                "ui_scale={ui_scale}: minimap overlaps HUD"
+            );
+            assert!(
+                !rects_overlap(mm.outer_rect, layout.toolbar),
+                "ui_scale={ui_scale}: minimap overlaps toolbar"
+            );
+            assert!(
+                !rects_overlap(mm.outer_rect, layout.watch),
+                "ui_scale={ui_scale}: minimap overlaps watch"
+            );
+            assert!(
+                !rects_overlap(mm.outer_rect, layout.review),
+                "ui_scale={ui_scale}: minimap overlaps review"
+            );
+
+            // 2. Active DIFF drawer on right -> minimap anchors left above WATCH (or yields on full-width HiDPI drawer)
+            let mut ws_clone = SpatialWorkspace::new();
+            ws_clone.cards = ws.cards.clone();
+            ws_clone.edges = ws.edges.clone();
+            hook.on_key("d", &mut ws_clone, ShaderId(0));
+            if let Some(placement_d) = hook.minimap_placement(vp, ui_scale) {
+                assert!(placement_d.align_left);
+                let mm_d = gesso_layout::MinimapLayout::compute(
+                    &ws_clone,
+                    &cam,
+                    vp,
+                    ui_scale,
+                    placement_d,
+                );
+                let layout_d = compute_workbench_layout(
+                    vp,
+                    ui_scale,
+                    hook.snapshot(),
+                    Some("source"),
+                    hook.ui_state(),
+                );
+                assert!(!rects_overlap(mm_d.outer_rect, layout_d.watch));
+                assert!(!rects_overlap(mm_d.outer_rect, layout_d.review));
+                if let Some(dr) = layout_d.drawer {
+                    assert!(
+                        !rects_overlap(mm_d.outer_rect, dr),
+                        "ui_scale={ui_scale}: minimap overlaps open drawer"
+                    );
+                }
+            }
+            // Close drawer for next iteration
+            hook.on_key("d", &mut ws_clone, ShaderId(0));
+        }
+
+        // Also dump a golden Taut + Minimap PNG when GESSO_DUMP_PNG is set
+        if std::env::var("GESSO_DUMP_PNG").is_ok() {
+            let mut engine = load_drape_engine();
+            let mut renderer = HeadlessRenderer::new(AdapterPreference::Auto).unwrap();
+            let status_id = renderer.register_shader(STATUS_SHADER_WGSL).unwrap();
+            let (taut_hook, mut taut_ws) = TautCanvasHook::offline_demo();
+            for c in &mut taut_ws.cards {
+                c.shader_id = Some(status_id);
+            }
+            let fit_cam = Camera2D::fit_bounds(taut_ws.bounds().unwrap(), vp, 96.0, 1.0);
+            let mut scene = Scene::new(Color::from_hex(0x0B1020));
+            taut_ws.solve_and_emit(&mut engine, &fit_cam, &mut scene);
+            taut_hook.emit_overlay(&mut scene, &fit_cam, vp, 0.8, 1.35);
+            if let Some(placement) = taut_hook.minimap_placement(vp, 1.35) {
+                let _ = gesso_layout::emit_minimap(&mut scene, &taut_ws, &fit_cam, vp, 1.35, placement);
+            }
+            let frame = renderer.render_at_time(&scene, &fit_cam, vp, 0.8).unwrap();
+            let _ = std::fs::create_dir_all("outputs/wrk012");
+            let _ = frame.write_png("outputs/wrk012/taut_with_minimap.png");
+        }
+    }
 }

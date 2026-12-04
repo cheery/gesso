@@ -4,13 +4,37 @@
 
 ## Now
 
-*(Empty — all queued milestones completed!)*
+*(Empty — ready to pull `WRK-013` into `## Now` next.)*
 
 ## Next
 
-*(Empty — ready to scope new milestones with Henri.)*
+### WRK-013 — Engine scale & polish: frustum culling, glyph-atlas eviction, SDF shadows/arrowheads, and 100-card benchmark
+- **Because:** `docs/charter.md` flags glyph-atlas exhaustion during rapid zoom sweeps and unculled scene traversal as blind spots; adding frustum culling, safe shelf-atlas eviction, analytic card drop shadows, and directed Bezier arrowheads hardens Gesso for 100+ card canvases at 60 FPS.
+- **Postcondition:** `GessoPipeline` culls off-screen commands in `f64` world space, `TextEngine` evicts/repacks cleanly when the glyph atlas fills across rapid font-size sweeps, SDF shadows + directed Bezier arrowheads render in the single pass, and a headless 100-card stress test stays within the `16.6 ms` frame budget.
+- **Spec:** Planned SPEC-011 (written before implementation)
+
+### WRK-014 — Real live-code surface: syntax highlighting, cursor navigation, scrolling, and clipboard inside Micro cards
+- **Because:** `WRK-009` proved live WGSL shader editing inside `Micro` cards, but monochrome end-of-buffer typing limits real authoring and log inspection; adding token-level syntax highlighting, cursor navigation/click placement, vertical scroll, and clipboard copy/paste makes live code a first-class canvas citizen.
+- **Postcondition:** `gesso-layout` + `gesso-core` render syntax-highlighted WGSL/log/JSON code inside `Micro` cards with movable caret (`Left`/`Right`/`Up`/`Down`/`Home`/`End`/click), clamped vertical scrolling, and clipboard copy/paste, verified by headless tests and golden renders.
+- **Spec:** Planned SPEC-012 (written before implementation)
+
+### WRK-015 — Live-reloading interactive Python canvas runner and SVG/PNG snapshot export
+- **Because:** Python users can currently only render offline PNGs (`python/examples/`); an interactive Wayland live-reload runner (`gesso-watch` / `gesso.show`) plus vector SVG & HiDPI PNG export turns Gesso into a live spatial notebook and diagram tool for Python workflows.
+- **Postcondition:** A Python script exporting a scene/workspace opens in the interactive `gesso-window` shell (pan, zoom, drag, inspect), hot-reloads on file save with inline error overlays on failures, and exports deterministic PNG and crisp vector SVG from both interactive windows (`Ctrl+S`) and Python.
+- **Spec:** Planned SPEC-013 (written before implementation)
+
+### WRK-016 — Taut deep operations: interactive CALL/REACT/STEP drawer, WATCH event-storm backpressure, and log search
+- **Because:** `docs/charter.md` flags `WATCH` event-storm race conditions as an open blind spot, and daily-driver Taut supervision benefits from invoking live `CALL`/`REACT`/`STEP` RPCs and filtering node logs directly from the spatial canvas.
+- **Postcondition:** `gesso-taut` handles bursty `WATCH` streams via bounded coalescing queues with zero UI stalls, exposes an interactive `CALL`/`REACT`/`STEP` action drawer in `gesso_taut`, and supports live substring/severity filtering in `Micro` log panes, verified by loopback storm stress tests and golden renders.
+- **Spec:** Planned SPEC-014 (written before implementation)
 
 ## Done
+
+### WRK-012 — Spatial navigation, interactive minimap, card search palette, and JSON workspace persistence
+- **Because:** Navigating multi-card infinite canvases in `gesso_taut` and `gesso_demo` currently lacks smooth camera transitions (`fit-all`, double-click/jump-to-card), spatial orientation at deep zoom (minimap), quick card search, and persistence of dragged/resized card geometry across restarts.
+- **Postcondition:** `gesso-core` provides cubic ease-out `CameraTween` + `fit_bounds`, `gesso-layout` + `gesso-window` provide a clickable corner minimap, `/` or `Ctrl+K` card search/jump palette, and zero-dep JSON layout persistence (`--layout`), verified by headless tests and visual PNG inspection.
+- **Spec:** `specs/010-spatial-navigation-minimap-and-persistence.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release` (42/42 Rust tests passed, 0 warnings, covering all 4 SPEC-010 worked examples across Intel Arc Vulkan + Mesa `llvmpipe` plus `spec010_taut_minimap_non_overlap_across_ui_scales` across `ui_scale in [1.0, 2.5]`), `python3 -m unittest discover -s python/tests -v` (8/8 Python tests passed), `python3 tools/gate.py` (8/8 passed), and visual inspection of rendered `nav_minimap_and_search` and `taut_with_minimap` PNGs. Added `Camera2D::fit_bounds` + `CameraTween` in `crates/gesso-core/src/camera.rs`, `MinimapLayout`/`emit_minimap` + `SearchPalette`/`emit_search_palette` in `crates/gesso-layout/src/nav.rs`, zero-dep RFC 8259 JSON layout persistence with atomic writes in `crates/gesso-layout/src/persist.rs`, and full interactive integration (`F` fit-all, `M` minimap toggle/click-drag pan, `/` or `Ctrl+K` search palette, double-click card header focus-to-Micro, and `--layout <path>`) in `gesso-window`, `gesso_demo`, and `gesso_taut`.
 
 ### WRK-011 — Python spatial scripting & diagram/UI generation examples
 - **Because:** Exposing runnable, well-documented Python workflows (`python/gesso/`) demonstrates Gesso as a scriptable visual engine for diagrams, dashboards, and automated visual regression pipelines.

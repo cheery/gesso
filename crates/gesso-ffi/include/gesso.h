@@ -124,6 +124,20 @@ int32_t gesso_scene_push_circle(
     uint32_t border_rgba
 );
 
+int32_t gesso_scene_push_drop_shadow(
+    GessoScene *scene,
+    double x,
+    double y,
+    double w,
+    double h,
+    double corner_radius,
+    double offset_x,
+    double offset_y,
+    double blur_radius,
+    double spread,
+    uint32_t rgba
+);
+
 int32_t gesso_scene_push_cubic_bezier(
     GessoScene *scene,
     double p0x,
@@ -136,6 +150,21 @@ int32_t gesso_scene_push_cubic_bezier(
     double p3y,
     double thickness,
     uint32_t rgba
+);
+
+int32_t gesso_scene_push_directed_cubic_bezier(
+    GessoScene *scene,
+    double p0x,
+    double p0y,
+    double p1x,
+    double p1y,
+    double p2x,
+    double p2y,
+    double p3x,
+    double p3y,
+    double thickness,
+    uint32_t rgba,
+    double arrow_size
 );
 
 int32_t gesso_scene_push_text(
@@ -185,6 +214,18 @@ int32_t gesso_scene_push_sparkline_chart(
 
 int32_t gesso_scene_push_clip(GessoScene *scene, double x, double y, double w, double h);
 int32_t gesso_scene_pop_clip(GessoScene *scene);
+
+/* Export a Scene to deterministic vector SVG 1.1 UTF-8 bytes (free via gesso_bytes_free). */
+int32_t gesso_scene_export_svg(
+    const GessoScene *scene,
+    double cam_cx,
+    double cam_cy,
+    double cam_zoom,
+    uint32_t width,
+    uint32_t height,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
 
 /* Drape-backed semantic-zoom multi-card Workspace. */
 GessoWorkspace *gesso_workspace_create(const char *weights_path_or_null);

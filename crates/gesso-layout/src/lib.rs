@@ -25,8 +25,8 @@ pub use nav::{
     emit_search_palette,
 };
 pub use persist::{
-    CameraLayoutEntry, CardLayoutEntry, LAYOUT_SNAPSHOT_VERSION, MIN_PERSISTED_CARD_HEIGHT,
-    MIN_PERSISTED_CARD_WIDTH, WorkspaceLayoutSnapshot,
+    CameraLayoutEntry, CardLayoutEntry, JsonValue, LAYOUT_SNAPSHOT_VERSION,
+    MIN_PERSISTED_CARD_HEIGHT, MIN_PERSISTED_CARD_WIDTH, WorkspaceLayoutSnapshot, parse_json,
 };
 pub use zoom::{SemanticTier, SemanticZoomConfig, SemanticZoomTracker};
 

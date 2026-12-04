@@ -4,14 +4,9 @@
 
 ## Now
 
-*(Empty — ready to pull `WRK-015` into `## Now` next.)*
+*(Empty — ready to pull `WRK-016` into `## Now` next.)*
 
 ## Next
-
-### WRK-015 — Live-reloading interactive Python canvas runner and SVG/PNG snapshot export
-- **Because:** Python users can currently only render offline PNGs (`python/examples/`); an interactive Wayland live-reload runner (`gesso-watch` / `gesso.show`) plus vector SVG & HiDPI PNG export turns Gesso into a live spatial notebook and diagram tool for Python workflows.
-- **Postcondition:** A Python script exporting a scene/workspace opens in the interactive `gesso-window` shell (pan, zoom, drag, inspect), hot-reloads on file save with inline error overlays on failures, and exports deterministic PNG and crisp vector SVG from both interactive windows (`Ctrl+S`) and Python.
-- **Spec:** Planned SPEC-013 (written before implementation)
 
 ### WRK-016 — Taut deep operations: interactive CALL/REACT/STEP drawer, WATCH event-storm backpressure, and log search
 - **Because:** `docs/charter.md` flags `WATCH` event-storm race conditions as an open blind spot, and daily-driver Taut supervision benefits from invoking live `CALL`/`REACT`/`STEP` RPCs and filtering node logs directly from the spatial canvas.
@@ -19,6 +14,12 @@
 - **Spec:** Planned SPEC-014 (written before implementation)
 
 ## Done
+
+### WRK-015 — Live-reloading interactive Python canvas runner and SVG/PNG snapshot export
+- **Because:** Python users can currently only render offline PNGs (`python/examples/`); an interactive Wayland live-reload runner (`gesso-watch` / `gesso.show`) plus vector SVG & HiDPI PNG export turns Gesso into a live spatial notebook and diagram tool for Python workflows.
+- **Postcondition:** A Python script exporting a scene/workspace opens in the interactive `gesso-window` shell (pan, zoom, drag, inspect), hot-reloads on file save with inline error overlays on failures, and exports deterministic PNG and crisp vector SVG from both interactive windows (`Ctrl+S`) and Python.
+- **Spec:** `specs/013-python-live-reload-runner-and-svg-export.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release` (54/54 Rust tests passed, 0 warnings, covering SPEC-013 Examples 1–3 including SVG determinism/XML-escaping/culling, live Python script reload + drag preservation + crimson syntax-error overlay + recovery, and headless PNG+SVG snapshot export), `python3 -m unittest discover -s python/tests -v` (9/9 Python tests passed including stdlib `xml.etree.ElementTree` SVG parsing, `python3 -m gesso._eval_script`, and zero-third-party-import AST verification), `python3 tools/gate.py` (8/8 passed), and visual inspection of `notebook` PNG & SVG exports. Added `crates/gesso-core/src/svg.rs`, `GessoPipeline::render_offscreen_rgba`, `Ctrl+S` PNG+SVG export + `gesso_watch` (`crates/gesso-window/src/watch.rs`, `crates/gesso-window/src/bin/gesso_watch.rs`), `gesso_scene_export_svg` C ABI, `Scene`/`Workspace.export_svg` + `gesso.show`, and `python/examples/live_spatial_notebook.py`.
 
 ### WRK-014 — Real live-code surface: syntax highlighting, cursor navigation, scrolling, and clipboard inside Micro cards
 - **Because:** `WRK-009` proved live WGSL shader editing inside `Micro` cards, but monochrome end-of-buffer typing limits real authoring and log inspection; adding token-level syntax highlighting, cursor navigation/click placement, vertical scroll, and clipboard copy/paste makes live code a first-class canvas citizen.

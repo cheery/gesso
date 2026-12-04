@@ -74,6 +74,11 @@ class Color:
             a=alpha & 0xFF,
         )
 
+    def to_hex(self) -> str:
+        if self.a == 255:
+            return f"#{self.r:02X}{self.g:02X}{self.b:02X}"
+        return f"#{self.r:02X}{self.g:02X}{self.b:02X}{self.a:02X}"
+
     def pack_u32(self) -> int:
         return (
             ((self.r & 0xFF) << 24)
@@ -211,10 +216,20 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.gesso_scene_push_circle.argtypes = [c_vp, c_f64, c_f64, c_f64, c_u32, c_f64, c_u32]
     lib.gesso_scene_push_circle.restype = c_i32
 
+    lib.gesso_scene_push_drop_shadow.argtypes = [
+        c_vp, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_u32
+    ]
+    lib.gesso_scene_push_drop_shadow.restype = c_i32
+
     lib.gesso_scene_push_cubic_bezier.argtypes = [
         c_vp, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_u32
     ]
     lib.gesso_scene_push_cubic_bezier.restype = c_i32
+
+    lib.gesso_scene_push_directed_cubic_bezier.argtypes = [
+        c_vp, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_f64, c_u32, c_f64
+    ]
+    lib.gesso_scene_push_directed_cubic_bezier.restype = c_i32
 
     lib.gesso_scene_push_text.argtypes = [c_vp, c_f64, c_f64, c_cp, c_u32, c_f64, c_u32, c_f64]
     lib.gesso_scene_push_text.restype = c_i32
@@ -242,6 +257,12 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.gesso_scene_push_clip.restype = c_i32
     lib.gesso_scene_pop_clip.argtypes = [c_vp]
     lib.gesso_scene_pop_clip.restype = c_i32
+
+    lib.gesso_scene_export_svg.argtypes = [
+        c_vp, c_f64, c_f64, c_f64, c_u32, c_u32,
+        ctypes.POINTER(c_u8p), ctypes.POINTER(c_sz),
+    ]
+    lib.gesso_scene_export_svg.restype = c_i32
 
     lib.gesso_workspace_create.argtypes = [c_cp]
     lib.gesso_workspace_create.restype = c_vp
@@ -295,6 +316,8 @@ class Scene:
         if not ptr:
             raise GessoError(GESSO_ERR_RUNTIME, "gesso_scene_create returned null")
         self._ptr: ctypes.c_void_p | None = ctypes.c_void_p(ptr)
+        self._background = background
+        self._live_commands: list[dict[str, object]] = []
 
     def close(self) -> None:
         if getattr(self, "_ptr", None):
@@ -317,6 +340,7 @@ class Scene:
 
     def clear(self) -> None:
         _check(self._lib, self._lib.gesso_scene_clear(self._handle()))
+        self._live_commands.clear()
 
     def rounded_rect(
         self,
@@ -338,6 +362,40 @@ class Scene:
                 fill.pack_u32(), border_width, border_color.pack_u32(),
             ),
         )
+        self._live_commands.append({
+            "type": "rounded_rect",
+            "x": float(x), "y": float(y), "w": float(w), "h": float(h),
+            "r": float(corner_radius), "fill": fill.to_hex(),
+            "bw": float(border_width), "border": border_color.to_hex(),
+        })
+
+    def drop_shadow(
+        self,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        *,
+        corner_radius: float = 12.0,
+        offset: tuple[float, float] = (0.0, 8.0),
+        blur_radius: float = 16.0,
+        spread: float = 0.0,
+        color: Color = Color(0, 0, 0, 128),
+    ) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_drop_shadow(
+                self._handle(),
+                x, y, w, h, corner_radius,
+                offset[0], offset[1], blur_radius, spread, color.pack_u32(),
+            ),
+        )
+        self._live_commands.append({
+            "type": "drop_shadow",
+            "x": float(x), "y": float(y), "w": float(w), "h": float(h),
+            "r": float(corner_radius), "ox": float(offset[0]), "oy": float(offset[1]),
+            "blur": float(blur_radius), "spread": float(spread), "color": color.to_hex(),
+        })
 
     def circle(
         self,
@@ -357,6 +415,13 @@ class Scene:
                 fill.pack_u32(), border_width, border_color.pack_u32(),
             ),
         )
+        self._live_commands.append({
+            "type": "rounded_rect",
+            "x": float(cx - radius), "y": float(cy - radius),
+            "w": float(radius * 2.0), "h": float(radius * 2.0),
+            "r": float(radius), "fill": fill.to_hex(),
+            "bw": float(border_width), "border": border_color.to_hex(),
+        })
 
     def cubic_bezier(
         self,
@@ -376,6 +441,42 @@ class Scene:
                 thickness, color.pack_u32(),
             ),
         )
+        self._live_commands.append({
+            "type": "bezier",
+            "p0": [float(p0[0]), float(p0[1])],
+            "p1": [float(p1[0]), float(p1[1])],
+            "p2": [float(p2[0]), float(p2[1])],
+            "p3": [float(p3[0]), float(p3[1])],
+            "thickness": float(thickness), "color": color.to_hex(), "arrow": 0.0,
+        })
+
+    def directed_cubic_bezier(
+        self,
+        p0: tuple[float, float],
+        p1: tuple[float, float],
+        p2: tuple[float, float],
+        p3: tuple[float, float],
+        *,
+        thickness: float,
+        color: Color,
+        arrow_size: float = 12.0,
+    ) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_directed_cubic_bezier(
+                self._handle(),
+                p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1],
+                thickness, color.pack_u32(), arrow_size,
+            ),
+        )
+        self._live_commands.append({
+            "type": "bezier",
+            "p0": [float(p0[0]), float(p0[1])],
+            "p1": [float(p1[0]), float(p1[1])],
+            "p2": [float(p2[0]), float(p2[1])],
+            "p3": [float(p3[0]), float(p3[1])],
+            "thickness": float(thickness), "color": color.to_hex(), "arrow": float(arrow_size),
+        })
 
     def text(
         self,
@@ -397,6 +498,52 @@ class Scene:
                 x, y, text.encode("utf-8"), fam, font_size, color.pack_u32(), mw,
             ),
         )
+        self._live_commands.append({
+            "type": "text",
+            "x": float(x), "y": float(y), "text": text,
+            "family": "mono" if mono else "sans",
+            "size": float(font_size), "color": color.to_hex(), "max_width": mw,
+        })
+
+    def export_svg(self, camera: Camera, width: int, height: int) -> str:
+        """Export this Scene to a deterministic vector SVG 1.1 string."""
+        out_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        out_len = ctypes.c_size_t()
+        _check(
+            self._lib,
+            self._lib.gesso_scene_export_svg(
+                self._handle(),
+                camera.center[0],
+                camera.center[1],
+                camera.zoom,
+                width,
+                height,
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+            ),
+        )
+        try:
+            return ctypes.string_at(out_ptr, out_len.value).decode("utf-8")
+        finally:
+            self._lib.gesso_bytes_free(out_ptr, out_len.value)
+
+    def save_svg(self, path: str | Path, camera: Camera, width: int, height: int) -> None:
+        """Write deterministic vector SVG 1.1 output to `path`."""
+        Path(path).write_text(self.export_svg(camera, width, height), encoding="utf-8")
+
+    def _to_live_doc(self, *, title: str | None = None, camera: Camera | None = None) -> dict[str, object]:
+        doc: dict[str, object] = {
+            "version": 1,
+            "background": self._background.to_hex(),
+            "cards": [],
+            "edges": [],
+            "commands": list(self._live_commands),
+        }
+        if title:
+            doc["title"] = title
+        if camera is not None:
+            doc["camera"] = {"cx": camera.center[0], "cy": camera.center[1], "zoom": camera.zoom}
+        return doc
 
     def shader_rect(
         self,
@@ -629,6 +776,8 @@ class Workspace:
         if not ptr:
             raise GessoError(GESSO_ERR_RUNTIME, "gesso_workspace_create returned null")
         self._ptr: ctypes.c_void_p | None = ctypes.c_void_p(ptr)
+        self._live_cards: list[dict[str, object]] = []
+        self._live_edges: list[dict[str, object]] = []
 
     def close(self) -> None:
         if getattr(self, "_ptr", None):
@@ -679,7 +828,23 @@ class Workspace:
                 ctypes.byref(out_idx),
             ),
         )
-        return int(out_idx.value)
+        idx = int(out_idx.value)
+        self._live_cards.append({
+            "id": card_id,
+            "title": title,
+            "subtitle": subtitle,
+            "x": float(x),
+            "y": float(y),
+            "w": float(w),
+            "h": float(h),
+            "status": status.lower(),
+            "badges": [],
+            "metrics": [],
+            "sparklines": [],
+            "code": "",
+            "live_shader": False,
+        })
+        return idx
 
     def add_badge(self, card_index: int, label: str) -> None:
         _check(
@@ -688,6 +853,8 @@ class Workspace:
                 self._handle(), card_index, label.encode("utf-8")
             ),
         )
+        if 0 <= card_index < len(self._live_cards):
+            self._live_cards[card_index]["badges"].append(label)  # type: ignore[union-attr]
 
     def add_metric(
         self,
@@ -706,14 +873,23 @@ class Workspace:
                 accent.pack_u32(),
             ),
         )
+        if 0 <= card_index < len(self._live_cards):
+            self._live_cards[card_index]["metrics"].append({  # type: ignore[union-attr]
+                "label": label,
+                "value": value,
+                "accent": accent.to_hex(),
+            })
 
-    def set_code(self, card_index: int, code: str) -> None:
+    def set_code(self, card_index: int, code: str, *, live_shader: bool = False) -> None:
         _check(
             self._lib,
             self._lib.gesso_workspace_card_set_code(
                 self._handle(), card_index, code.encode("utf-8")
             ),
         )
+        if 0 <= card_index < len(self._live_cards):
+            self._live_cards[card_index]["code"] = code
+            self._live_cards[card_index]["live_shader"] = bool(live_shader)
 
     def add_sparkline(
         self,
@@ -745,12 +921,19 @@ class Workspace:
                 float(stroke_width),
             ),
         )
+        if 0 <= card_index < len(self._live_cards):
+            self._live_cards[card_index]["sparklines"].append({  # type: ignore[union-attr]
+                "label": label,
+                "values": [float(v) for v in values],
+                "stroke": stroke_color.to_hex(),
+                "fill": resolved_fill.to_hex(),
+                "width": float(stroke_width),
+            })
 
     def add_edge(
         self,
         from_card: int,
         to_card: int,
-        *,
         color: Color = Color.from_hex(0xF59E0B),
         thickness: float = 3.5,
     ) -> None:
@@ -760,6 +943,12 @@ class Workspace:
                 self._handle(), from_card, to_card, color.pack_u32(), thickness
             ),
         )
+        self._live_edges.append({
+            "from": int(from_card),
+            "to": int(to_card),
+            "color": color.to_hex(),
+            "thickness": float(thickness),
+        })
 
     def solve_and_emit(self, scene: Scene, camera: Camera) -> float:
         out_us = ctypes.c_double()
@@ -775,6 +964,54 @@ class Workspace:
             ),
         )
         return float(out_us.value)
+
+    def export_svg(
+        self,
+        camera: Camera,
+        width: int,
+        height: int,
+        *,
+        background: Color = Color.from_hex(0x0B1020),
+    ) -> str:
+        """Solve this workspace with Drape at `camera` and export deterministic vector SVG."""
+        with Scene(background=background) as scene:
+            self.solve_and_emit(scene, camera)
+            return scene.export_svg(camera, width, height)
+
+    def save_svg(
+        self,
+        path: str | Path,
+        camera: Camera,
+        width: int,
+        height: int,
+        *,
+        background: Color = Color.from_hex(0x0B1020),
+    ) -> None:
+        """Write deterministic vector SVG output for this Drape workspace to `path`."""
+        Path(path).write_text(
+            self.export_svg(camera, width, height, background=background),
+            encoding="utf-8",
+        )
+
+    def _to_live_doc(
+        self,
+        *,
+        title: str | None = None,
+        camera: Camera | None = None,
+        background: Color = Color.from_hex(0x0B1020),
+    ) -> dict[str, object]:
+        doc: dict[str, object] = {
+            "version": 1,
+            "background": background.to_hex(),
+            "cards": list(self._live_cards),
+            "edges": list(self._live_edges),
+            "commands": [],
+        }
+        if title:
+            doc["title"] = title
+        if camera is not None:
+            doc["camera"] = {"cx": camera.center[0], "cy": camera.center[1], "zoom": camera.zoom}
+        return doc
 
     def card_tier(self, card_index: int) -> str:
         out_tier = ctypes.c_uint32()

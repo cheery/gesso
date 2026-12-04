@@ -1346,6 +1346,124 @@ impl GessoPipeline {
 
         Ok(())
     }
+
+    /// Render `scene` offscreen using an existing `device`/`queue` into an RGBA8 `RenderedFrame`
+    /// (preserving all custom WGSL shaders registered on this pipeline; handles both RGBA and BGRA
+    /// swapchain pipeline formats cleanly).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_offscreen_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera2D,
+        viewport: Viewport,
+        time_secs: f32,
+    ) -> Result<crate::headless::RenderedFrame, String> {
+        if viewport.width == 0 || viewport.height == 0 {
+            return Err("Viewport dimensions must be > 0".to_string());
+        }
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gesso-snapshot-target"),
+            size: wgpu::Extent3d {
+                width: viewport.width,
+                height: viewport.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let unpadded_bytes_per_row = viewport.width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+        let buffer_size = (padded_bytes_per_row * viewport.height) as wgpu::BufferAddress;
+
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gesso-snapshot-staging"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gesso-snapshot-encoder"),
+        });
+        self.encode_scene(
+            device,
+            queue,
+            &mut encoder,
+            &view,
+            scene,
+            camera,
+            viewport,
+            time_secs,
+        )?;
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(viewport.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: viewport.width,
+                height: viewport.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| format!("Snapshot readback channel closed: {e}"))?
+            .map_err(|e| format!("Snapshot buffer map failed: {e}"))?;
+
+        let is_bgra = matches!(
+            self.target_format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mapped = slice.get_mapped_range();
+        let mut rgba = Vec::with_capacity((unpadded_bytes_per_row * viewport.height) as usize);
+        for row in 0..viewport.height as usize {
+            let start = row * padded_bytes_per_row as usize;
+            let end = start + unpadded_bytes_per_row as usize;
+            if is_bgra {
+                for px in mapped[start..end].chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            } else {
+                rgba.extend_from_slice(&mapped[start..end]);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+
+        Ok(crate::headless::RenderedFrame {
+            width: viewport.width,
+            height: viewport.height,
+            rgba,
+        })
+    }
 }
 
 #[inline]

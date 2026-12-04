@@ -6,12 +6,14 @@
 //! laptop CPU usage low when idle (`BUG-002`).
 
 pub mod clipboard;
+pub mod watch;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use clipboard::Clipboard;
+pub use watch::{LiveCanvasDoc, PythonWatchHook, WatchSource, export_workspace_snapshot};
 
 use gesso_core::{
     Camera2D, CameraTween, Color, FontFamily, GessoPipeline, Scene, ShaderId, Viewport, WorldRect,
@@ -132,6 +134,8 @@ pub struct WindowOptions {
     pub layout_path: Option<PathBuf>,
     /// Whether to show the interactive corner minimap initially (toggleable via `M`).
     pub show_minimap: bool,
+    /// Optional directory where `Ctrl+S` PNG + SVG snapshots are written (defaults to CWD).
+    pub export_dir: Option<PathBuf>,
 }
 
 impl Default for WindowOptions {
@@ -139,6 +143,7 @@ impl Default for WindowOptions {
         Self {
             layout_path: None,
             show_minimap: true,
+            export_dir: None,
         }
     }
 }
@@ -294,6 +299,8 @@ pub struct InteractiveCanvasApp<H: CanvasHook = NoopHook> {
     title: String,
     weights_path: Option<String>,
     layout_path: Option<PathBuf>,
+    export_dir: Option<PathBuf>,
+    export_toast: Option<(String, Instant)>,
     gpu: Option<GpuSurfaceState>,
     camera: Camera2D,
     default_camera: Camera2D,
@@ -379,6 +386,8 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             title: title.into(),
             weights_path,
             layout_path: options.layout_path,
+            export_dir: options.export_dir,
+            export_toast: None,
             gpu: None,
             camera,
             default_camera: initial_camera,
@@ -414,6 +423,55 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
                 eprintln!("Warning: failed to save layout {}: {err}", lp.display());
             }
         }
+    }
+
+    /// Export the current viewport as deterministic HiDPI PNG + vector SVG (`Ctrl+S`).
+    fn export_snapshot_png_and_svg(&mut self) {
+        let dir = self
+            .export_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.export_toast = Some((format!("Export error: {err}"), Instant::now() + Duration::from_secs(4)));
+            return;
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let stem = format!("gesso-snapshot-{ts}");
+        let png_path = dir.join(format!("{stem}.png"));
+        let svg_path = dir.join(format!("{stem}.svg"));
+
+        let time_secs = Instant::now().duration_since(self.start_time).as_secs_f32();
+        let ui_scale = self.effective_ui_scale();
+        let Some(gpu) = &mut self.gpu else {
+            return;
+        };
+        let vp = Viewport::new(gpu.config.width, gpu.config.height);
+        let mut scene = Scene::new(Color::from_hex(0x0B1020));
+        if self.layout_dirty {
+            self.last_drape_us = self.workspace.solve_all(&mut self.engine, &self.camera);
+            self.layout_dirty = false;
+        }
+        self.workspace.emit_cached(&mut scene);
+        self.hook
+            .emit_overlay(&mut scene, &self.camera, vp, time_secs, ui_scale);
+
+        let png_res = gpu
+            .pipeline
+            .render_offscreen_rgba(&gpu.device, &gpu.queue, &scene, &self.camera, vp, time_secs)
+            .and_then(|frame| frame.write_png(&png_path));
+        let svg_res = gesso_core::write_scene_svg(&svg_path, &scene, &self.camera, vp);
+
+        let msg = match (png_res, svg_res) {
+            (Ok(()), Ok(())) => format!("Saved {stem}.png + .svg"),
+            (Err(e), _) => format!("PNG export failed: {e}"),
+            (_, Err(e)) => format!("SVG export failed: {e}"),
+        };
+        eprintln!("{msg}");
+        self.export_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+        self.needs_redraw = true;
     }
 
     fn start_camera_tween(&mut self, target: Camera2D, duration_s: f64) {
@@ -534,6 +592,12 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
         let status_shader = gpu.status_shader;
         if self.hook.on_tick(&mut self.workspace, status_shader) {
             self.layout_dirty = true;
+            // Compile any live WGSL shader cards introduced or updated during hot-reload.
+            let mut compiler = PipelineShaderCompiler {
+                pipeline: &mut gpu.pipeline,
+                device: &gpu.device,
+            };
+            let _ = self.workspace.compile_dirty_shaders(&mut compiler);
         }
 
         let vp = Viewport::new(gpu.config.width, gpu.config.height);
@@ -565,7 +629,12 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             );
         }
 
-        let extra_hud = self.hook.hud_suffix();
+        let active_toast = self
+            .export_toast
+            .as_ref()
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(msg, _)| msg.clone());
+        let extra_hud = active_toast.or_else(|| self.hook.hud_suffix());
         emit_hud(
             &mut scene,
             &self.camera,
@@ -975,6 +1044,15 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     },
                 ..
             } => {
+                // Ctrl+S / Super+S exports a deterministic PNG + vector SVG snapshot globally
+                if (self.modifiers.control_key() || self.modifiers.super_key())
+                    && matches!(logical_key.as_ref(), Key::Character("s") | Key::Character("S"))
+                    && !self.search_palette.open
+                {
+                    self.export_snapshot_png_and_svg();
+                    return;
+                }
+
                 // Ctrl+K / Super+K toggles the card search/jump palette globally
                 if (self.modifiers.control_key() || self.modifiers.super_key())
                     && matches!(logical_key.as_ref(), Key::Character("k") | Key::Character("K"))
@@ -1509,5 +1587,144 @@ mod tests {
         assert_eq!(card.code_lines.len(), 3);
         assert_eq!(card.code_lines[1], "let a = 1;");
         assert_eq!(card.code_lines[2], "let b = 2;let b = 2;");
+    }
+
+    /// SPEC-013 Example 2: Live-reload Python runner lifecycle (load -> drag -> hot-reload ->
+    /// syntax error inline banner preserving last-known-good -> recovery).
+    #[test]
+    fn spec013_example_2_python_watch_hot_reload_and_error_recovery() {
+        use gesso_core::{AdapterPreference, HeadlessRenderer};
+        use gesso_layout::DrapeLayoutEngine;
+        use crate::CanvasHook;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gesso-spec013-watch-{}.py",
+            std::process::id()
+        ));
+
+        let v1 = r#"
+import gesso
+
+def build():
+    ws = gesso.Workspace()
+    c0 = ws.add_card("api", "API Gateway", "v1 edge", -280, -140, 360, 260, status="running")
+    c1 = ws.add_card("db", "Postgres", "primary", 160, -140, 360, 260, status="running")
+    ws.add_edge(c0, c1, gesso.Color.from_hex(0x38BDF8), 2.5)
+    return ws
+"#;
+        std::fs::write(&tmp, v1).unwrap();
+
+        let (mut hook, mut ws) = super::PythonWatchHook::from_python_script(&tmp, None, None);
+        assert!(
+            hook.last_error().is_none(),
+            "v1 initial load failed: {:?}",
+            hook.last_error()
+        );
+        assert_eq!(ws.cards.len(), 2);
+        assert_eq!(ws.edges.len(), 1);
+        assert_eq!(ws.cards[0].id, "api");
+
+        // User drags "api" card manually
+        ws.cards[0].rect.x = 123.0;
+        ws.cards[0].rect.y = -45.0;
+
+        // Hot-reload v2: adds "cache" card & updates "api" subtitle -> must preserve dragged (123, -45)!
+        let v2 = r#"
+import gesso
+
+def build():
+    ws = gesso.Workspace()
+    c0 = ws.add_card("api", "API Gateway", "v2 hot-reloaded", -280, -140, 360, 260, status="running")
+    c1 = ws.add_card("db", "Postgres", "primary", 160, -140, 360, 260, status="running")
+    c2 = ws.add_card("cache", "Redis", "hot cache", -60, 180, 340, 240, status="frozen")
+    ws.add_edge(c0, c1, gesso.Color.from_hex(0x38BDF8), 2.5)
+    ws.add_edge(c0, c2, gesso.Color.from_hex(0x22C55E), 2.5)
+    return ws
+"#;
+        std::fs::write(&tmp, v2).unwrap();
+        hook.reload_now(&mut ws, Some(gesso_core::ShaderId(0)))
+            .expect("v2 reload must succeed");
+        assert!(hook.last_error().is_none());
+        assert_eq!(ws.cards.len(), 3);
+        assert_eq!(ws.cards[0].subtitle, "v2 hot-reloaded");
+        assert!((ws.cards[0].rect.x - 123.0).abs() < 1e-9);
+        assert!((ws.cards[0].rect.y + 45.0).abs() < 1e-9);
+
+        // Introduce Python syntax error -> retains all 3 cards + renders crimson error overlay
+        std::fs::write(&tmp, "def build(:\n    return broken\n").unwrap();
+        let err = hook
+            .reload_now(&mut ws, Some(gesso_core::ShaderId(0)))
+            .expect_err("syntax error must fail cleanly");
+        assert!(!err.is_empty());
+        assert!(hook.last_error().is_some());
+        assert_eq!(ws.cards.len(), 3, "last-known-good cards must be preserved on error");
+
+        // Render error overlay headlessly to confirm crimson banner appears cleanly
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::SoftwareFallback).unwrap();
+        let shader_id = renderer.register_shader(gesso_layout::STATUS_SHADER_WGSL).unwrap();
+        for c in &mut ws.cards {
+            c.shader_id = Some(shader_id);
+        }
+        let mut engine = DrapeLayoutEngine::heuristic_only();
+        let vp = gesso_core::Viewport::new(960, 540);
+        let cam = gesso_core::Camera2D::new([0.0, 0.0], 0.75);
+        let mut scene = gesso_core::Scene::new(gesso_core::Color::from_hex(0x0B1020));
+        ws.solve_and_emit(&mut engine, &cam, &mut scene);
+        hook.emit_overlay(&mut scene, &cam, vp, 0.5, 1.0);
+        let frame = renderer.render(&scene, &cam, vp).unwrap();
+        let mut crimson_px = 0usize;
+        for y in 48..140 {
+            for x in 20..940 {
+                let [r, g, b, _] = frame.pixel(x, y);
+                if r > 90 && r > g.saturating_add(45) && r > b.saturating_add(45) {
+                    crimson_px += 1;
+                }
+            }
+        }
+        assert!(
+            crimson_px > 2000,
+            "expected crimson inline reload error banner pixels, got {crimson_px}"
+        );
+
+        // Fix script -> error clears cleanly
+        std::fs::write(&tmp, v2).unwrap();
+        hook.reload_now(&mut ws, Some(shader_id))
+            .expect("fixed script must recover");
+        assert!(hook.last_error().is_none());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// SPEC-013 Example 3: Deterministic headless PNG + SVG workspace snapshot export.
+    #[test]
+    fn spec013_example_3_workspace_png_and_svg_snapshot_export() {
+        let out_dir = std::env::temp_dir().join(format!("gesso-spec013-exp-{}", std::process::id()));
+        let mut ws = gesso_layout::SpatialWorkspace::demo_taut_workspace(None);
+        let mut engine = gesso_layout::DrapeLayoutEngine::heuristic_only();
+        let vp = gesso_core::Viewport::new(960, 540);
+        let cam = gesso_core::Camera2D::fit_bounds(ws.bounds().unwrap(), vp, 48.0, 1.0);
+
+        let (png_path, svg_path) = super::export_workspace_snapshot(
+            &out_dir,
+            "demo_snap",
+            &mut ws,
+            &mut engine,
+            &cam,
+            vp,
+            gesso_core::Color::from_hex(0x0B1020),
+        )
+        .expect("snapshot export must succeed");
+
+        let png_bytes = std::fs::read(&png_path).unwrap();
+        assert!(png_bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        assert!(png_bytes.len() > 2000);
+
+        let svg_text = std::fs::read_to_string(&svg_path).unwrap();
+        assert!(svg_text.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(svg_text.contains("taut::source"));
+        assert!(svg_text.contains("<path d=\"M "));
+        assert!(svg_text.contains("<polygon points=\""));
+        assert!(svg_text.trim_end().ends_with("</svg>"));
+
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

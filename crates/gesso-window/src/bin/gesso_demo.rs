@@ -59,6 +59,7 @@ fn main() {
     let options = WindowOptions {
         layout_path,
         show_minimap: true,
+        export_dir: None,
     };
     if let Err(err) = run_interactive_with_options(
         "Gesso — Spatial Canvas + Drape Demo",

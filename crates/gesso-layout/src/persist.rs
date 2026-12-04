@@ -305,10 +305,24 @@ fn get_required_f64(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<f64,
     Ok(v)
 }
 
+/// Parse an arbitrary RFC 8259 UTF-8 JSON value using pure Rust stdlib.
+pub fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let mut parser = JsonParser::new(input);
+    let val = parser.parse_value()?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return Err(format!(
+            "trailing characters after JSON root at byte {}",
+            parser.pos
+        ));
+    }
+    Ok(val)
+}
+
 #[derive(Debug, Clone)]
-enum JsonValue {
+pub enum JsonValue {
     Null,
-    Bool,
+    Bool(bool),
     Number(f64),
     String(String),
     Array(Vec<JsonValue>),
@@ -316,28 +330,35 @@ enum JsonValue {
 }
 
 impl JsonValue {
-    fn as_f64(&self) -> Option<f64> {
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Number(n) => Some(*n),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[JsonValue]> {
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             Self::Array(a) => Some(a.as_slice()),
             _ => None,
         }
     }
 
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+    pub fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
         match self {
             Self::Object(o) => Some(o),
             _ => None,
@@ -385,8 +406,8 @@ impl<'a> JsonParser<'a> {
             b'{' => self.parse_object(),
             b'[' => self.parse_array(),
             b'"' => self.parse_string().map(JsonValue::String),
-            b't' => self.expect_literal(b"true").map(|_| JsonValue::Bool),
-            b'f' => self.expect_literal(b"false").map(|_| JsonValue::Bool),
+            b't' => self.expect_literal(b"true").map(|_| JsonValue::Bool(true)),
+            b'f' => self.expect_literal(b"false").map(|_| JsonValue::Bool(false)),
             b'n' => self.expect_literal(b"null").map(|_| JsonValue::Null),
             b'-' | b'0'..=b'9' => self.parse_number().map(JsonValue::Number),
             other => Err(format!(

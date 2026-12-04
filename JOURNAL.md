@@ -301,3 +301,24 @@
 - **Learned:** In single-pass scissor-clipped UI panes, stroking the rounded container border (`Color::TRANSPARENT` fill) *after* popping the inner content clip guarantees crisp rounded corners that inner gutters, highlights, or text can never paint over.
 - **Mistakes & mechanism:** First-pass `emit_code_pane` painted a sharp-cornered gutter rect at `pane_rect.x` after stroking the outer border, covering the left `8 px` rounded border on `wgsl::plasma` (caught immediately in the rendered PNG). Mechanism: inset `inner_clip` by `1.5 px`, rounded the gutter rect, and moved the border stroke after `pop_clip`, then re-verified visually.
 - **Next:** Ready to commit `WRK-014`, then pull `WRK-015` (live-reloading interactive Python canvas runner and SVG/PNG snapshot export) into `## Now` with `SPEC-013`.
+
+## 2026-12-04 — Live-Reloading Python Canvas Runner & Vector SVG/PNG Snapshot Export (`WRK-015`)
+
+### Decisions
+
+- **DEC-018 — Implement deterministic vector SVG 1.1 export in `gesso-core`, reuse `GessoPipeline::render_offscreen_rgba` for interactive `Ctrl+S` PNG+SVG export, and bridge `gesso_watch`/`gesso.show` via a zero-dep JSON mirror on `gesso.Workspace`/`gesso.Scene`**
+  - **Why:** Putting `export_scene_svg` (`crates/gesso-core/src/svg.rs`) alongside `GessoPipeline` guarantees exact `f64` world-to-screen coordinate parity and frustum culling across both GPU PNG and vector SVG outputs with zero external crates. Adding `GessoPipeline::render_offscreen_rgba` (handling both RGBA and BGRA swapchain formats) lets `gesso-window`'s `Ctrl+S` export live custom WGSL shaders directly from the active `wgpu::Device` without creating a second GPU adapter. Mirroring `Workspace`/`Scene` calls into a compact JSON document evaluated by `python3 -m gesso._eval_script` lets Python users write ordinary `gesso.Workspace` / `gesso.Scene` scripts that hot-reload cleanly in `gesso_watch` (preserving dragged card geometry and keeping the last-known-good canvas visible behind an inline crimson error banner on syntax/runtime failures) while keeping `gesso-core` and `gesso-ffi` 100% display-free.
+  - **Rejected:** Embedding `CPython` directly inside `gesso-window` via `PyO3` (creates Python 3.14 ABI coupling and risks crashing the Wayland window on user script errors) or pulling `notify`/`inotify` crates when a `250 ms` `mtime`+size check in `PythonWatchHook::on_tick` stays zero-dependency and `< 0.05%` CPU.
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release`: **54/54 Rust tests passed, 0 warnings** (`15` `gesso-core`, `2` `gesso-ffi`, `18` `gesso-layout`, `14` `gesso-taut`, `5` `gesso-window`).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **9/9 Python tests passed** (verifying stdlib `xml.etree.ElementTree` SVG parsing, `python3 -m gesso._eval_script`, `live_spatial_notebook` PNG+SVG export, and zero third-party imports).
+- `python3 tools/gate.py`: **8/8 gates passed**.
+- Visually inspected `notebook` PNG and SVG exports from `python/examples/live_spatial_notebook.py`.
+
+### Kaizen
+
+- **Learned:** Recording a lightweight Python dict mirror alongside the `ctypes` C ABI calls inside `gesso.Workspace` and `gesso.Scene` avoids inventing a second DSL for `gesso_watch` / `gesso.show`: the exact same Python script works for headless PNG/SVG rendering AND interactive live-reloading Wayland windows.
+- **Mistakes & mechanism:** First-pass `python/examples/live_spatial_notebook.py` passed `ADAPTER_AUTO` positionally to `Renderer()` (which takes `software: bool = False`) and omitted shader IDs during offline `--export-dir` rendering (leaving `wgsl::wave` without its shader banner in the exported PNG, spotted immediately on visual inspection). Mechanism: fixed `Renderer()` call, added optional `status_shader_id`/`wave_shader_id` kwargs to `build()`, and added end-to-end subprocess verification in `test_spec013_example_4_svg_export_and_live_notebook_evaluator`.
+- **Next:** Ready to commit `WRK-015`, then pull `WRK-016` (Taut deep operations: interactive `CALL`/`REACT`/`STEP` drawer, `WATCH` event-storm backpressure, and `Micro` log search) as the final queued milestone with `SPEC-014`.

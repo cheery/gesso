@@ -403,6 +403,36 @@ pub extern "C" fn gesso_scene_push_circle(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gesso_scene_push_drop_shadow(
+    scene: *mut GessoScene,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    corner_radius: f64,
+    offset_x: f64,
+    offset_y: f64,
+    blur_radius: f64,
+    spread: f64,
+    rgba: u32,
+) -> i32 {
+    ffi_guard(|| {
+        if scene.is_null() {
+            return Err((GESSO_ERR_NULL, "scene is null".to_string()));
+        }
+        unsafe { &mut *scene }.inner.push_drop_shadow(
+            WorldRect::new(x, y, w, h),
+            corner_radius,
+            [offset_x, offset_y],
+            blur_radius,
+            spread,
+            unpack_rgba(rgba),
+        );
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gesso_scene_push_cubic_bezier(
     scene: *mut GessoScene,
     p0x: f64,
@@ -427,6 +457,38 @@ pub extern "C" fn gesso_scene_push_cubic_bezier(
             [p3x, p3y],
             thickness,
             unpack_rgba(rgba),
+        );
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gesso_scene_push_directed_cubic_bezier(
+    scene: *mut GessoScene,
+    p0x: f64,
+    p0y: f64,
+    p1x: f64,
+    p1y: f64,
+    p2x: f64,
+    p2y: f64,
+    p3x: f64,
+    p3y: f64,
+    thickness: f64,
+    rgba: u32,
+    arrow_size: f64,
+) -> i32 {
+    ffi_guard(|| {
+        if scene.is_null() {
+            return Err((GESSO_ERR_NULL, "scene is null".to_string()));
+        }
+        unsafe { &mut *scene }.inner.push_directed_cubic_bezier(
+            [p0x, p0y],
+            [p1x, p1y],
+            [p2x, p2y],
+            [p3x, p3y],
+            thickness,
+            unpack_rgba(rgba),
+            arrow_size,
         );
         Ok(())
     })
@@ -606,6 +668,42 @@ pub extern "C" fn gesso_scene_pop_clip(scene: *mut GessoScene) -> i32 {
             return Err((GESSO_ERR_NULL, "scene is null".to_string()));
         }
         unsafe { &mut *scene }.inner.pop_clip();
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gesso_scene_export_svg(
+    scene: *const GessoScene,
+    cam_cx: f64,
+    cam_cy: f64,
+    cam_zoom: f64,
+    width: u32,
+    height: u32,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard(|| {
+        if scene.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return Err((GESSO_ERR_NULL, "null pointer argument".to_string()));
+        }
+        if width == 0 || height == 0 || !cam_zoom.is_finite() || cam_zoom <= 0.0 {
+            return Err((
+                GESSO_ERR_INVALID_ARG,
+                "invalid viewport or camera zoom".to_string(),
+            ));
+        }
+        let cam = Camera2D::new([cam_cx, cam_cy], cam_zoom);
+        let vp = Viewport::new(width, height);
+        let svg_bytes = gesso_core::export_scene_svg(&unsafe { &*scene }.inner, &cam, vp)
+            .into_bytes()
+            .into_boxed_slice();
+        let len = svg_bytes.len();
+        let raw = Box::into_raw(svg_bytes) as *mut u8;
+        unsafe {
+            *out_ptr = raw;
+            *out_len = len;
+        }
         Ok(())
     })
 }

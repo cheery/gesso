@@ -5,6 +5,7 @@ pub mod camera;
 pub mod headless;
 pub mod pipeline;
 pub mod scene;
+pub mod svg;
 pub mod text;
 
 pub use bezier::{eval_cubic, flatten_cubic_bezier};
@@ -15,6 +16,7 @@ pub use scene::{
     Color, CubicBezierCmd, DrawCmd, DropShadowCmd, FontFamily, RoundedRectCmd, Scene, ShaderId,
     ShaderRectCmd, SparklineChartCmd, SparklineSeries, TextCmd,
 };
+pub use svg::{export_scene_svg, write_scene_svg};
 pub use text::TextEngine;
 
 #[cfg(test)]
@@ -923,5 +925,101 @@ fn gesso_fragment(_uv: vec2<f32>, _local_px: vec2<f32>, _u: GessoUniforms) -> ve
                 let _ = f_show.write_png("outputs/wrk013/shadows_and_arrows.png");
             }
         }
+    }
+
+    /// SPEC-013 Example 1: Deterministic vector SVG export, XML escaping & frustum culling.
+    #[test]
+    fn spec013_example_1_deterministic_vector_svg_export_and_culling() {
+        let vp = Viewport::new(800, 480);
+        let cam = Camera2D::new([0.0, 0.0], 1.0);
+        let mut scene = Scene::new(Color::from_hex(0x0B1020));
+
+        let card = WorldRect::new(-280.0, -140.0, 240.0, 220.0);
+        scene.push_drop_shadow(card, 12.0, [0.0, 8.0], 16.0, 1.0, Color::rgba(0, 0, 0, 140));
+        scene.push_rounded_rect(
+            card,
+            12.0,
+            Color::from_hex(0x161E2E),
+            2.0,
+            Color::from_hex(0x38BDF8),
+        );
+        scene.push_clip(card);
+        scene.push_text(
+            [-264.0, -124.0],
+            "A < B & \"C\" > 'D'",
+            FontFamily::Mono,
+            13.0,
+            Color::from_hex(0xF8FAFC),
+            None,
+        );
+        scene.push_shader_rect(
+            WorldRect::new(-264.0, -90.0, 208.0, 36.0),
+            6.0,
+            ShaderId(0),
+            [0.13, 0.77, 0.37, 1.0],
+        );
+        scene.push_sparkline_chart(SparklineChartCmd {
+            rect: WorldRect::new(-264.0, -40.0, 208.0, 96.0),
+            corner_radius: 6.0,
+            background: Color::from_hex(0x0D1526),
+            border_color: Color::from_hex(0x263449),
+            grid_color: Color::rgba(148, 163, 184, 40),
+            grid_lines: 2,
+            series: vec![SparklineSeries::new(
+                "CPU",
+                vec![1.0, 3.0, 2.0, 5.0, 4.0],
+                Color::from_hex(0x38BDF8),
+            )],
+        });
+        scene.pop_clip();
+
+        scene.push_directed_cubic_bezier(
+            [-40.0, -30.0],
+            [40.0, -90.0],
+            [40.0, 30.0],
+            [120.0, -30.0],
+            3.0,
+            Color::from_hex(0xF59E0B),
+            14.0,
+        );
+
+        // Off-screen card at x = 9000.0 must be frustum-culled out of SVG output
+        scene.push_rounded_rect(
+            WorldRect::new(9000.0, 0.0, 240.0, 160.0),
+            10.0,
+            Color::from_hex(0x1E293B),
+            1.5,
+            Color::from_hex(0x94A3B8),
+        );
+        scene.push_text(
+            [9020.0, 20.0],
+            "OFFSCREEN_MARKER",
+            FontFamily::Sans,
+            16.0,
+            Color::from_hex(0xF8FAFC),
+            None,
+        );
+
+        let svg1 = export_scene_svg(&scene, &cam, vp);
+        let svg2 = export_scene_svg(&scene, &cam, vp);
+        assert_eq!(svg1, svg2, "SVG export must be byte-exact deterministic");
+        assert!(
+            svg1.starts_with(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"480\" viewBox=\"0 0 800 480\">"
+            ),
+            "unexpected SVG header"
+        );
+        assert!(svg1.trim_end().ends_with("</svg>"));
+        assert!(svg1.contains("<filter "));
+        assert!(svg1.contains("<clipPath "));
+        assert!(svg1.contains("<path d=\"M "));
+        assert!(svg1.contains("<polygon points=\""));
+        assert!(svg1.contains("<polyline points=\""));
+        assert!(svg1.contains("<linearGradient "));
+        assert!(svg1.contains("A &lt; B &amp; &quot;C&quot; &gt; &apos;D&apos;"));
+        assert!(
+            !svg1.contains("OFFSCREEN_MARKER"),
+            "off-screen text must be frustum-culled out of SVG"
+        );
     }
 }

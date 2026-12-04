@@ -325,6 +325,67 @@ class TestGessoPythonExamples(unittest.TestCase):
                 after = r.render_rgba(scene, cam, 128, 128, time=1.2)
                 self.assertNotEqual(before, after)
 
+    def test_spec013_example_4_svg_export_and_live_notebook_evaluator(self) -> None:
+        """Verify Python C ABI SVG export XML validity and live_spatial_notebook.py evaluator."""
+        import json
+        import os
+        import subprocess
+        import xml.etree.ElementTree as ET
+
+        # 1. Scene.export_svg & Workspace.export_svg return valid, parseable SVG XML
+        with Scene(Color.from_hex(0x0B1020)) as scene:
+            scene.drop_shadow(-120, -60, 240, 120, corner_radius=10, blur_radius=14)
+            scene.rounded_rect(-120, -60, 240, 120, corner_radius=10, fill=Color.from_hex(0x161E2E), border_width=2.0, border_color=Color.from_hex(0x38BDF8))
+            scene.directed_cubic_bezier((-120, 0), (-40, -50), (40, 50), (120, 0), thickness=3.0, color=Color.from_hex(0xF59E0B), arrow_size=12.0)
+            scene.text(-100, -40, "Gesso <SVG> & Python", font_size=15.0)
+            svg_scene = scene.export_svg(Camera((0.0, 0.0), zoom=1.0), 640, 360)
+
+        root = ET.fromstring(svg_scene)
+        self.assertTrue(root.tag.endswith("svg"))
+        self.assertIn("Gesso &lt;SVG&gt; &amp; Python", svg_scene)
+        self.assertIn("<path ", svg_scene)
+        self.assertIn("<polygon ", svg_scene)
+
+        # 2. Evaluate live_spatial_notebook.py via `python3 -m gesso._eval_script`
+        notebook_path = REPO_ROOT / "python" / "examples" / "live_spatial_notebook.py"
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_ROOT / "python")
+        proc = subprocess.run(
+            [sys.executable, "-m", "gesso._eval_script", str(notebook_path)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"evaluator failed: {proc.stderr}")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(len(payload["cards"]), 3)
+        self.assertEqual(len(payload["edges"]), 2)
+        self.assertTrue(payload["cards"][1]["live_shader"])
+
+        # 3. Export both PNG and SVG from live_spatial_notebook.py --export-dir
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_exp = subprocess.run(
+                [sys.executable, str(notebook_path), "--export-dir", tmp],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc_exp.returncode, 0, f"notebook export failed: {proc_exp.stderr}")
+            png_path = Path(tmp) / "notebook.png"
+            svg_path = Path(tmp) / "notebook.svg"
+            self.assertTrue(png_path.is_file() and svg_path.is_file())
+            w, h, _ = _decode_png_rgba(png_path.read_bytes())
+            self.assertEqual((w, h), (1280, 720))
+            svg_text = svg_path.read_text(encoding="utf-8")
+            ws_root = ET.fromstring(svg_text)
+            self.assertTrue(ws_root.tag.endswith("svg"))
+            self.assertIn("stream::ingest", svg_text)
+            self.assertIn("store::parquet", svg_text)
+            self.assertIn("<polyline ", svg_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

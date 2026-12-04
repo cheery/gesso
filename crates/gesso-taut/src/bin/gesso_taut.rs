@@ -169,6 +169,7 @@ fn main() {
     let options = WindowOptions {
         layout_path: layout_override,
         show_minimap: true,
+        export_dir: None,
     };
     if let Err(err) = run_interactive_with_options(
         title,

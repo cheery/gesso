@@ -1,5 +1,6 @@
-"""Gesso Python API: Headless 2D vector, text, shader, and Drape spatial-UI renderer."""
+"""Gesso Python API: Headless & live-reloading 2D vector, text, shader, and Drape renderer."""
 
+from .live import find_watch_binary, show
 from .native import (
     ADAPTER_AUTO,
     ADAPTER_SOFTWARE_FALLBACK,
@@ -33,5 +34,7 @@ __all__ = [
     "SparklineSeries",
     "Workspace",
     "find_library_path",
+    "find_watch_binary",
     "load_library",
+    "show",
 ]

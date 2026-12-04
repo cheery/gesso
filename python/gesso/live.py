@@ -140,8 +140,15 @@ def show(
                 pass
 
 
+def main(argv: list[str] | None = None) -> int:
+    """Console entry point for `gesso-watch <script.py>`."""
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) < 1 or args[0] in ("-h", "--help"):
+        print("Usage: gesso-watch <script.py> [--worker]", file=sys.stderr)
+        return 0 if args and args[0] in ("-h", "--help") else 2
+    worker = "--worker" in args[1:]
+    return show(args[0], worker=worker)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python3 -m gesso.live <script.py>", file=sys.stderr)
-        raise SystemExit(2)
-    raise SystemExit(show(sys.argv[1]))
+    raise SystemExit(main())

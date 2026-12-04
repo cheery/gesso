@@ -528,6 +528,25 @@ class TestGessoPythonExamples(unittest.TestCase):
             root = ET.fromstring(svg_path.read_text(encoding="utf-8"))
             self.assertTrue(root.tag.endswith("svg"))
 
+    def test_spec018_example_4_python_packaging_metadata(self) -> None:
+        """Validate python/pyproject.toml via stdlib tomllib and verify gesso-watch entry point."""
+        import importlib
+        import tomllib
+
+        pyproject_path = REPO_ROOT / "python" / "pyproject.toml"
+        self.assertTrue(pyproject_path.is_file(), "python/pyproject.toml must exist")
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        project = data["project"]
+        self.assertEqual(project["name"], "gesso")
+        self.assertEqual(project["dependencies"], [])
+        self.assertEqual(project["scripts"]["gesso-watch"], "gesso.live:main")
+
+        mod_name, attr_name = project["scripts"]["gesso-watch"].split(":", 1)
+        mod = importlib.import_module(mod_name)
+        entry = getattr(mod, attr_name)
+        self.assertTrue(callable(entry))
+        self.assertEqual(entry(["--help"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

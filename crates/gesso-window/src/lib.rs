@@ -709,11 +709,21 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             .background_color()
             .unwrap_or_else(|| Color::from_hex(0x0B1020));
         let mut scene = Scene::new(bg);
-        if self.layout_dirty {
-            self.last_drape_us = self.workspace.solve_all(&mut self.engine, &self.camera);
-            self.layout_dirty = false;
+        if self.workspace.cards.len() >= 64 {
+            if self.layout_dirty {
+                let (solve_us, _) =
+                    self.workspace.solve_visible(&mut self.engine, &self.camera, vp);
+                self.last_drape_us = solve_us;
+                self.layout_dirty = false;
+            }
+            let _ = self.workspace.emit_visible(&self.camera, vp, &mut scene);
+        } else {
+            if self.layout_dirty {
+                self.last_drape_us = self.workspace.solve_all(&mut self.engine, &self.camera);
+                self.layout_dirty = false;
+            }
+            self.workspace.emit_cached(&mut scene);
         }
-        self.workspace.emit_cached(&mut scene);
         self.hook
             .emit_overlay(&mut scene, &self.camera, vp, time_secs, ui_scale);
 

@@ -3,6 +3,8 @@
 //! - Deterministic `f64` edge & center alignment snapping (`compute_snap_for_rect`, `SnapGuide`)
 //! - Marquee selection box & multi-selection bounding-box rendering in the unified render pass.
 
+use std::collections::HashSet;
+
 use gesso_core::{Color, FontFamily, Scene, WorldRect};
 
 use crate::card::CanvasCard;
@@ -51,8 +53,12 @@ impl CardGroup {
         }
     }
 
-    /// Compute the fitted world-space frame enclosing all present member cards plus header padding.
-    pub fn compute_bounds(&self, cards: &[CanvasCard]) -> Option<WorldRect> {
+    /// Compute `(bounds, present_member_count)` in `O(N)` time using a hash set of member IDs.
+    pub fn compute_bounds_and_count(&self, cards: &[CanvasCard]) -> Option<(WorldRect, usize)> {
+        if self.card_ids.is_empty() || cards.is_empty() {
+            return None;
+        }
+        let members: HashSet<&str> = self.card_ids.iter().map(String::as_str).collect();
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -60,7 +66,7 @@ impl CardGroup {
         let mut count = 0usize;
 
         for c in cards {
-            if self.card_ids.iter().any(|id| id == &c.id) {
+            if members.contains(c.id.as_str()) {
                 min_x = min_x.min(c.rect.x);
                 min_y = min_y.min(c.rect.y);
                 max_x = max_x.max(c.rect.right());
@@ -72,20 +78,29 @@ impl CardGroup {
             return None;
         }
         let pad = self.padding.max(8.0);
-        Some(WorldRect::new(
-            min_x - pad,
-            min_y - pad - GROUP_HEADER_HEIGHT,
-            (max_x - min_x) + pad * 2.0,
-            (max_y - min_y) + pad * 2.0 + GROUP_HEADER_HEIGHT,
+        Some((
+            WorldRect::new(
+                min_x - pad,
+                min_y - pad - GROUP_HEADER_HEIGHT,
+                (max_x - min_x) + pad * 2.0,
+                (max_y - min_y) + pad * 2.0 + GROUP_HEADER_HEIGHT,
+            ),
+            count,
         ))
+    }
+
+    /// Compute the fitted world-space frame enclosing all present member cards plus header padding.
+    pub fn compute_bounds(&self, cards: &[CanvasCard]) -> Option<WorldRect> {
+        self.compute_bounds_and_count(cards).map(|(b, _)| b)
     }
 
     /// Count how many cards currently present in `cards` belong to this group.
     pub fn present_member_count(&self, cards: &[CanvasCard]) -> usize {
-        cards
-            .iter()
-            .filter(|c| self.card_ids.iter().any(|id| id == &c.id))
-            .count()
+        if self.card_ids.is_empty() || cards.is_empty() {
+            return 0;
+        }
+        let members: HashSet<&str> = self.card_ids.iter().map(String::as_str).collect();
+        cards.iter().filter(|c| members.contains(c.id.as_str())).count()
     }
 
     /// Interactive draggable header strip along the top edge of `bounds`.
@@ -102,10 +117,21 @@ impl CardGroup {
         highlighted: bool,
         scene: &mut Scene,
     ) {
-        let Some(bounds) = self.compute_bounds(cards) else {
+        let Some((bounds, member_count)) = self.compute_bounds_and_count(cards) else {
             return;
         };
-        let member_count = self.present_member_count(cards);
+        self.emit_with_bounds(bounds, member_count, camera_zoom, highlighted, scene);
+    }
+
+    /// Emit this group frame using precomputed `(bounds, member_count)` (zero redundant scans).
+    pub fn emit_with_bounds(
+        &self,
+        bounds: WorldRect,
+        member_count: usize,
+        camera_zoom: f64,
+        highlighted: bool,
+        scene: &mut Scene,
+    ) {
         let z = camera_zoom.max(0.05);
         let is_macro = z < GROUP_MACRO_ZOOM_THRESHOLD;
 

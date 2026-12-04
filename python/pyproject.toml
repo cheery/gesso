@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gesso"
+version = "0.2.0"
+description = "Headless-first infinite spatial canvas engine with unified GPU SDF, Bezier, text, textures, live WGSL shaders, and Drape layout."
+readme = "examples/README.md"
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["wgpu", "canvas", "spatial-ui", "shaders", "wgsl", "visualization", "notebook"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Graphics",
+]
+
+[project.scripts]
+gesso-watch = "gesso.live:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["gesso*"]

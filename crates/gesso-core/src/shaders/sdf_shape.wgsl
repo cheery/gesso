@@ -1,11 +1,12 @@
-struct VertexInput {
-    @location(0) pos_ndc: vec2<f32>,
-    @location(1) local_px: vec2<f32>,
-    @location(2) half_size_px: vec2<f32>,
+struct SdfInstance {
+    // [x0_ndc, y0_ndc, x1_ndc, y1_ndc] of the padded quad in clip space
+    @location(0) ndc_rect: vec4<f32>,
+    // [half_w_px, half_h_px, padded_half_w_px, padded_half_h_px]
+    @location(1) local_extents_px: vec4<f32>,
     // [corner_radius_px, border_width_px, shadow_blur_px, 0.0]
-    @location(3) shape_params: vec4<f32>,
-    @location(4) fill_color: vec4<f32>,
-    @location(5) border_color: vec4<f32>,
+    @location(2) shape_params: vec4<f32>,
+    @location(3) fill_color: vec4<f32>,
+    @location(4) border_color: vec4<f32>,
 }
 
 struct VertexOutput {
@@ -18,14 +19,29 @@ struct VertexOutput {
 }
 
 @vertex
-fn vs_main(in: VertexInput) -> VertexOutput {
+fn vs_main(@builtin(vertex_index) vid: u32, inst: SdfInstance) -> VertexOutput {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+    );
+    let c = corners[vid];
+    let pos_ndc = vec2<f32>(
+        mix(inst.ndc_rect.x, inst.ndc_rect.z, c.x),
+        mix(inst.ndc_rect.y, inst.ndc_rect.w, c.y),
+    );
+    let local_px = (c * 2.0 - vec2<f32>(1.0, 1.0)) * inst.local_extents_px.zw;
+
     var out: VertexOutput;
-    out.clip_pos = vec4<f32>(in.pos_ndc, 0.0, 1.0);
-    out.local_px = in.local_px;
-    out.half_size_px = in.half_size_px;
-    out.shape_params = in.shape_params;
-    out.fill_color = in.fill_color;
-    out.border_color = in.border_color;
+    out.clip_pos = vec4<f32>(pos_ndc, 0.0, 1.0);
+    out.local_px = local_px;
+    out.half_size_px = inst.local_extents_px.xy;
+    out.shape_params = inst.shape_params;
+    out.fill_color = inst.fill_color;
+    out.border_color = inst.border_color;
     return out;
 }
 

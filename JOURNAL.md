@@ -424,3 +424,25 @@
 - **Learned:** Anchoring the multi-selection `"N selected"` badge at the bottom-right corner of the dashed selection bounds (rather than top-left) avoids colliding with top-left `CardGroup` cluster headers when an entire group is selected at `Macro` zoom.
 - **Mistakes & mechanism:** First-pass `emit_multi_selection_bounds` placed `"2 selected"` at top-left where it overlapped `"INGEST CLUSTER · 2 cards"` in the rendered `macro_groups` PNG (caught immediately on visual inspection). Mechanism: moved the count pill to bottom-right (`r.bottom() + 4.0 * inv_z`) and tuned Macro group pill sizing (`11.5 * inv_scale`, `0.64` width factor), then re-verified `macro_groups` visually.
 - **Next:** Ready to commit `WRK-019` and pull `WRK-020` (1,000+ card scale: spatial grid index + SDF instancing, Python packaging & root README) as the final queued milestone with `SPEC-018`.
+
+## 2026-12-04 — 1,000+ Card Scale (Hardware SDF Instancing & `SpatialGridIndex`), Python Packaging & Root README (`WRK-020`)
+
+### Decisions
+
+- **DEC-024 — Switch `BatchKind::Sdf` to hardware `wgpu::VertexStepMode::Instance` (80-byte `SdfInstance`), pair uniform `SpatialGridIndex` with ultra-dense overview LOD (`screen_w < 56 px`), and ship PEP 621 `python/pyproject.toml` + visual root `README.md`**
+  - **Why:** Replacing 6 duplicated 72-byte `SdfVertex` structs (`432 bytes/shape`) with 1 compact 80-byte `SdfInstance` generated via `@builtin(vertex_index)` in `crates/gesso-core/src/shaders/sdf_shape.wgsl` cuts SDF GPU upload bandwidth by `5.4x` and CPU vertex writes by `6x` while remaining pixel-identical and zero-bind-group inside Gesso's single `wgpu::RenderPass`. Pairing `SpatialGridIndex` (`crates/gesso-layout/src/spatial.rs`, `512` world-unit cells) with `solve_visible`/`emit_visible` skips `99%+` of off-screen `drape-core` solves on 1,000-card canvases, and switching ultra-dense overview cards (`screen_w < 56 px`) to an unclipped 3-instance SDF LOD (`CanvasCard::emit_compact_lod`) merges all 1,000 visible cards into a single instanced GPU draw batch (`7.31 ms/frame` on Intel Arc Vulkan, `15.28 ms/frame` even on CPU `llvmpipe`). Shipping zero-dep PEP 621 `python/pyproject.toml` (`gesso-watch = "gesso.live:main"`) and root `README.md` with rendered visuals in `assets/showcase/` makes Gesso directly installable and discoverable.
+  - **Rejected:** Pull-based quadtree/R-tree external crates (unnecessary dependency weight vs. a 130-line uniform hash grid with adaptive occupied-bucket iteration), omitting Macro overview instancing (1,000 per-card `PushClip` scissor switches break instanced batch coalescing), or shipping synthetic mockups in `README.md` instead of real Gesso headless Vulkan renders.
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release`: **73/73 Rust tests passed, 0 warnings** (`19` `gesso-core`, `3` `gesso-ffi`, `25` `gesso-layout`, `18` `gesso-taut`, `8` `gesso-window`).
+- Verified all 4 worked examples from `specs/018-scale-instancing-packaging-and-readme.md`: 500-shape hardware SDF instancing merging into 1 batch on Auto + `llvmpipe`; `SpatialGridIndex` 100% parity across 200 point probes and 20 rect queries on 1,000 cards; 1,000-card `1280x720` benchmark (`Intel Arc`: **`7.31 ms/frame`** Macro 1,000 cards / **`7.23 ms/frame`** Micro 9 visible solved in `0.99 ms`; `llvmpipe`: `15.28 ms/frame` / `16.44 ms/frame`); and `python/pyproject.toml` validation via stdlib `tomllib`.
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **12/12 Python tests passed**.
+- `python3 tools/gate.py`: **8/8 gates passed**.
+- Visually inspected rendered `thousand_cards_macro` and `thousand_cards_micro` PNGs plus all 3 generated `assets/showcase/` visuals.
+
+### Kaizen
+
+- **Learned:** Running a real 1,000-card benchmark with 250-card `CardGroup` clusters immediately uncovered an `O(groups * cards * group_size)` linear string-search bottleneck inside `CardGroup::compute_bounds` (`17.92 ms/frame` on just 9 visible Micro cards!). Switching `CardGroup::compute_bounds_and_count` to a `HashSet<&str>` lookup and reusing precomputed bounds via `emit_with_bounds` dropped Micro frame time from `17.92 ms` straight down to **`7.23 ms`**.
+- **Mistakes & mechanism:** First-pass `CardGroup::compute_bounds` scanned `self.card_ids.iter().any(...)` linearly inside a `for c in cards` loop and was invoked three times per group per frame in `emit_visible`. Mechanism: replaced with a single `O(N)` `compute_bounds_and_count` pass using `HashSet<&str>` + `emit_with_bounds`, enforced permanently by `spec018_example_3_thousand_card_60fps_benchmark_and_golden`'s strict `< 16.6 ms` hardware gate.
+- **Next:** All 20 milestones (`WRK-001` through `WRK-020`) are complete and verified. Ready to commit `WRK-020` and push `main` if desired!

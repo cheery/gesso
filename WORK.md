@@ -4,16 +4,19 @@
 
 ## Now
 
-*(Empty — pull `WRK-020` after reviewing/committing `WRK-019`.)*
+*(Empty — all planned v0.2 milestones `WRK-001` through `WRK-020` complete.)*
 
 ## Next
+
+*(Queue empty — ready to commit `WRK-020` and plan the next phase.)*
+
+## Done
 
 ### WRK-020 — 1,000+ card scale (spatial grid index + SDF instancing), Python packaging & root README
 - **Because:** Sustaining 60 FPS across 1,000+ card canvases requires sub-linear spatial indexing and instanced GPU draw submission, and clean packaging plus a visual root README makes Gesso directly installable and discoverable.
 - **Postcondition:** Spatial grid index + instanced SDF rendering pass a 1,000-card headless benchmark within 60 FPS frame budget, `python/` ships clean Python packaging metadata, and a root README documents architecture, commands, and rendered showcase visuals.
-- **Spec:** Pending (author spec 018 before pulling)
-
-## Done
+- **Spec:** `specs/018-scale-instancing-packaging-and-readme.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release` (73/73 Rust tests passed, 0 warnings, covering all 4 SPEC-018 worked examples: hardware `SdfInstance` rendering merging 500 SDF shapes into 1 draw batch on Auto + `llvmpipe`, `SpatialGridIndex` 100% point/rect parity across 1,000 cards, and 1,000-card `1280x720` benchmark including synchronous GPU-to-CPU readback hitting **`7.31 ms/frame`** full Macro overview (`3,008` SDF instances, `10` batches) and **`7.23 ms/frame`** zoomed Micro (`9` visible cards solved in `0.99 ms`, `99.1%` culled) on Intel Arc Vulkan — plus `15.28 ms` / `16.44 ms` on CPU `llvmpipe`), `python3 -m unittest discover -s python/tests -v` (12/12 Python tests passed including stdlib `tomllib` validation of `python/pyproject.toml` and `gesso-watch` entry point), `python3 tools/gate.py` (8/8 passed), and visual inspection of `thousand_cards_macro` and `thousand_cards_micro` PNGs. Upgraded `crates/gesso-core/src/shaders/sdf_shape.wgsl` + `crates/gesso-core/src/pipeline.rs` to hardware `VertexStepMode::Instance`, added `crates/gesso-layout/src/spatial.rs` (`SpatialGridIndex`) + `solve_visible`/`emit_visible`/`emit_compact_lod`, fixed `CardGroup::compute_bounds_and_count` from `O(N^2)` to `O(N)`, added `python/pyproject.toml`, generated showcase PNGs in `assets/showcase/`, and authored root `README.md`.
 
 ### WRK-019 — Canvas-scale spatial editing: multi-select, card grouping/frames, snap guides & live-code selection/undo
 - **Because:** Working with 15–100+ cards and authoring WGSL/code inside `Micro` cards requires marquee/`Shift+Click` multi-select, cluster frames with semantic zoom, alignment guides, and text selection plus undo/redo.

@@ -6,13 +6,14 @@ pub mod code;
 pub mod edit;
 pub mod nav;
 pub mod persist;
+pub mod spatial;
 pub mod zoom;
 
 pub use bridge::{DrapeLayoutEngine, LayoutMode, ShaderCompiler, TextMeasurer};
 pub use card::{
-    CanvasCard, CanvasEdge, CardHit, CardHitZone, CardMetric, CardSlot, CardStatus,
-    LIVE_PLASMA_SHADER_WGSL, MIN_CARD_HEIGHT, MIN_CARD_WIDTH, RESIZE_HANDLE_SIZE,
-    STATUS_SHADER_WGSL, SolvedCardLayout, SpatialWorkspace,
+    COMPACT_LOD_SCREEN_WIDTH_PX, CanvasCard, CanvasEdge, CardHit, CardHitZone, CardMetric,
+    CardSlot, CardStatus, LIVE_PLASMA_SHADER_WGSL, MIN_CARD_HEIGHT, MIN_CARD_WIDTH,
+    RESIZE_HANDLE_SIZE, STATUS_SHADER_WGSL, SolvedCardLayout, SpatialWorkspace,
 };
 pub use code::{
     CODE_FONT_SIZE, CODE_LINE_HEIGHT, CodeCursor, CodeHistory, CodeLanguage, CodeSelection,
@@ -37,6 +38,7 @@ pub use persist::{
     MIN_PERSISTED_CARD_HEIGHT, MIN_PERSISTED_CARD_WIDTH, WorkspaceLayoutSnapshot,
     encode_json_string, format_json_f64, parse_json,
 };
+pub use spatial::{DEFAULT_SPATIAL_CELL_SIZE, SpatialGridIndex};
 pub use zoom::{SemanticTier, SemanticZoomConfig, SemanticZoomTracker};
 
 #[cfg(test)]
@@ -1802,6 +1804,235 @@ fn gesso_fragment(_uv: vec2<f32>, _p: vec2<f32>, _u: GessoUniforms) -> vec4<f32>
                 let _ = std::fs::create_dir_all("outputs/wrk019");
                 let _ = f_macro.write_png("outputs/wrk019/macro_groups.png");
                 let _ = f_micro.write_png("outputs/wrk019/micro_editing_selection_and_snap.png");
+            }
+        }
+    }
+
+    /// SPEC-018 Example 2: `SpatialGridIndex` exact point hit-test & rect-query parity across 1,000 cards.
+    #[test]
+    fn spec018_example_2_spatial_grid_index_1000_card_exact_parity() {
+        let mut ws = SpatialWorkspace::new();
+        for row in 0..25usize {
+            for col in 0..40usize {
+                let idx = row * 40 + col;
+                let x = col as f64 * 420.0 - 8400.0;
+                let y = row as f64 * 320.0 - 4000.0;
+                let status = match idx % 4 {
+                    0 => CardStatus::Running,
+                    1 => CardStatus::Frozen,
+                    2 => CardStatus::Stopped,
+                    _ => CardStatus::Fault,
+                };
+                ws.cards.push(CanvasCard::new(
+                    format!("node_{idx:04}"),
+                    format!("svc::{idx:04}"),
+                    "grid node",
+                    WorldRect::new(x, y, 360.0, 240.0),
+                    status,
+                ));
+            }
+        }
+        assert_eq!(ws.cards.len(), 1000);
+        ws.rebuild_spatial_index();
+        assert_eq!(ws.spatial_index().indexed_cards(), 1000);
+        assert!(ws.spatial_index().cell_count() > 200);
+
+        // 1. 200 point probes (centers, edges, gaps, outside bounds) -> 100% parity with linear hit_test
+        for i in 0..200usize {
+            let px = -8600.0 + (i as f64) * 91.3;
+            let py = -4100.0 + ((i * 37) % 200) as f64 * 43.7;
+            let brute = ws.hit_test([px, py]);
+            let indexed = ws.hit_test_indexed([px, py]);
+            assert_eq!(indexed, brute, "point hit mismatch at ({px:.1}, {py:.1})");
+        }
+
+        // 2. 20 rectangle queries (small marquees, medium viewports, huge full-canvas rect) -> 0 false negatives
+        for q in 0..20usize {
+            let rx = -8500.0 + (q as f64) * 780.0;
+            let ry = -4000.0 + ((q * 7) % 10) as f64 * 720.0;
+            let rw = 300.0 + (q as f64) * 260.0;
+            let rh = 250.0 + (q as f64) * 190.0;
+            let query = WorldRect::new(rx, ry, rw, rh);
+            let indexed = ws.spatial_index().query_rect(&ws.cards, query);
+            let brute: Vec<usize> = ws
+                .cards
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| rect_intersects(c.rect, query).then_some(i))
+                .collect();
+            assert_eq!(indexed, brute, "rect query mismatch on probe {q} ({query:?})");
+        }
+    }
+
+    /// SPEC-018 Example 3: 1,000-card headless 60 FPS benchmark (SpatialGridIndex + hardware SDF instancing)
+    /// across both full Macro overview (all 1,000 cards visible) and zoomed Micro editing view.
+    #[test]
+    fn spec018_example_3_thousand_card_60fps_benchmark_and_golden() {
+        let mut engine = load_test_engine();
+        let vp = Viewport::new(1280, 720);
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+
+        let build_1000_cards = |status_shader: gesso_core::ShaderId| -> SpatialWorkspace {
+            let mut ws = SpatialWorkspace::new();
+            for row in 0..25usize {
+                for col in 0..40usize {
+                    let idx = row * 40 + col;
+                    let x = col as f64 * 420.0 - 8400.0;
+                    let y = row as f64 * 340.0 - 4250.0;
+                    let status = match (row + col) % 7 {
+                        0 => CardStatus::Fault,
+                        1 | 2 => CardStatus::Frozen,
+                        6 => CardStatus::Stopped,
+                        _ => CardStatus::Running,
+                    };
+                    let mut c = CanvasCard::new(
+                        format!("c_{idx:04}"),
+                        format!("svc::{row:02}x{col:02}"),
+                        "1k cluster node",
+                        WorldRect::new(x, y, 360.0, 260.0),
+                        status,
+                    );
+                    c.shader_id = Some(status_shader);
+                    c.metrics = vec![
+                        CardMetric::new("CPU", "1.2 ms", Color::from_hex(0x38BDF8)),
+                        CardMetric::new("MEM", "24 MB", Color::from_hex(0x22C55E)),
+                    ];
+                    c.code_lines = vec![
+                        format!("[00:01] node {idx:04} healthy"),
+                        format!("rate={}k/s ok", 10 + (idx % 40)),
+                    ];
+                    ws.cards.push(c);
+                }
+            }
+            // Add 1,000+ directed pipeline edges across rows and columns
+            for row in 0..25usize {
+                for col in 0..39usize {
+                    let from = row * 40 + col;
+                    ws.edges.push(CanvasEdge {
+                        from,
+                        to: from + 1,
+                        color: Color::from_hex(0x38BDF8),
+                        thickness: 2.5,
+                    });
+                }
+            }
+            for col in (0..40usize).step_by(5) {
+                for row in 0..24usize {
+                    let from = row * 40 + col;
+                    ws.edges.push(CanvasEdge {
+                        from,
+                        to: from + 40,
+                        color: Color::from_hex(0x22C55E),
+                        thickness: 2.5,
+                    });
+                }
+            }
+            // 4 quadrant cluster frames
+            let quads = [
+                ("q_nw", "INGEST REGION", 0x38BDF8u32, 0..12usize, 0..20usize),
+                ("q_ne", "STREAM COMPUTE", 0xA855F7u32, 0..12usize, 20..40usize),
+                ("q_sw", "FEATURE STORE", 0x22C55Eu32, 12..25usize, 0..20usize),
+                ("q_se", "SERVING FLEET", 0xF59E0Bu32, 12..25usize, 20..40usize),
+            ];
+            for (gid, title, hex, rrange, crange) in quads {
+                let mut ids = Vec::new();
+                for r in rrange {
+                    for c in crange.clone() {
+                        ids.push(format!("c_{:04}", r * 40 + c));
+                    }
+                }
+                ws.groups.push(CardGroup::new(gid, title, Color::from_hex(hex), ids));
+            }
+            ws.rebuild_spatial_index();
+            ws
+        };
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let status_id = renderer.register_shader(STATUS_SHADER_WGSL).unwrap();
+            let mut ws = build_1000_cards(status_id);
+            let is_hw = renderer.adapter_summary().device_type != "Cpu";
+
+            // 1. Full 1,000-card Macro overview (all 1,000 cards visible simultaneously!)
+            let bounds = ws.bounds().unwrap();
+            let cam_macro = Camera2D::fit_bounds(bounds, vp, 36.0, 0.25);
+            let mut scene_macro = Scene::new(Color::from_hex(0x0B1020));
+            let (_solve_macro_us, _) =
+                ws.solve_and_emit_visible(&mut engine, &cam_macro, vp, &mut scene_macro);
+            // Warmup + 5-frame benchmark
+            let _ = renderer.render(&scene_macro, &cam_macro, vp).unwrap();
+            let stats_macro = renderer.last_frame_stats();
+            assert!(
+                stats_macro.sdf_instances >= 2500,
+                "1,000-card overview must submit instanced SDF shapes, got {}",
+                stats_macro.sdf_instances
+            );
+            let t0 = Instant::now();
+            let mut last_macro = None;
+            for _ in 0..5 {
+                last_macro = Some(renderer.render(&scene_macro, &cam_macro, vp).unwrap());
+            }
+            let macro_avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+            // 2. Micro zoomed interactive view (only ~6-15 cards visible out of 1,000!)
+            let focus_rect = ws.cards[12 * 40 + 20].rect;
+            let cam_micro = Camera2D::new(focus_rect.center(), 1.25);
+            let mut scene_micro = Scene::new(Color::from_hex(0x0B1020));
+            let (solve_micro_us, solved_micro_cards) =
+                ws.solve_and_emit_visible(&mut engine, &cam_micro, vp, &mut scene_micro);
+            assert!(
+                solved_micro_cards > 0 && solved_micro_cards <= 30,
+                "SpatialGridIndex must cull >=97% of 1,000 cards before drape-core, solved {solved_micro_cards}"
+            );
+            for &idx in &ws.query_visible_cards(&cam_micro, vp, 48.0) {
+                if let Some(s) = ws.cards[idx].last_solved() {
+                    assert!(verify_hard_invariants(&s.tree, &s.result).is_empty());
+                }
+            }
+            let _ = renderer.render(&scene_micro, &cam_micro, vp).unwrap();
+            let t1 = Instant::now();
+            let mut last_micro = None;
+            for _ in 0..5 {
+                let mut sc = Scene::new(Color::from_hex(0x0B1020));
+                let _ = ws.emit_visible(&cam_micro, vp, &mut sc);
+                last_micro = Some(renderer.render(&sc, &cam_micro, vp).unwrap());
+            }
+            let micro_avg_ms = t1.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+            eprintln!(
+                "SPEC-018 1,000-card benchmark ({}): Macro(1000 cards, {} sdf_inst, {} batches)={:.2}ms/f | Micro({} visible solved in {:.2}ms)={:.2}ms/f",
+                renderer.adapter_summary().name,
+                stats_macro.sdf_instances,
+                stats_macro.batch_count,
+                macro_avg_ms,
+                solved_micro_cards,
+                solve_micro_us / 1000.0,
+                micro_avg_ms,
+            );
+
+            if is_hw {
+                assert!(
+                    macro_avg_ms < 16.6,
+                    "Hardware 1,000-card Macro overview exceeded 16.6ms 60 FPS budget: {macro_avg_ms:.2}ms"
+                );
+                assert!(
+                    micro_avg_ms < 16.6,
+                    "Hardware 1,000-card Micro zoomed view exceeded 16.6ms 60 FPS budget: {micro_avg_ms:.2}ms"
+                );
+            }
+
+            let f_macro = last_macro.unwrap();
+            let f_micro = last_micro.unwrap();
+            assert!(f_macro.encode_png().unwrap().starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+            assert!(f_micro.encode_png().unwrap().starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            if dump && pref == AdapterPreference::Auto {
+                let _ = std::fs::create_dir_all("outputs/wrk020");
+                let _ = f_macro.write_png("outputs/wrk020/thousand_cards_macro.png");
+                let _ = f_micro.write_png("outputs/wrk020/thousand_cards_micro.png");
             }
         }
     }

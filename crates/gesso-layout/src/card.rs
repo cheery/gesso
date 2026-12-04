@@ -5,7 +5,8 @@ use std::time::Instant;
 use drape_core::solver::{LayoutHistory, verify_hard_invariants};
 use drape_core::types::{LayoutRect, LayoutResult, NodeRole, UiNode, UiTree};
 use gesso_core::{
-    Camera2D, Color, FontFamily, Scene, ShaderId, SparklineChartCmd, SparklineSeries, WorldRect,
+    Camera2D, Color, FontFamily, Scene, ShaderId, SparklineChartCmd, SparklineSeries, Viewport,
+    WorldRect,
 };
 
 use crate::bridge::{DrapeLayoutEngine, ShaderCompiler, TextMeasurer};
@@ -18,7 +19,12 @@ use crate::edit::{
     compute_snap_for_rect, emit_marquee, emit_multi_selection_bounds, emit_snap_guides,
     rect_intersects,
 };
+use crate::spatial::SpatialGridIndex;
 use crate::zoom::{SemanticTier, SemanticZoomConfig, SemanticZoomTracker};
+
+/// Screen-width threshold (in pixels) below which `SpatialWorkspace` emits ultra-dense
+/// hardware-instanced SDF LOD cards (merging 1,000+ cards into a single GPU instanced draw call).
+pub const COMPACT_LOD_SCREEN_WIDTH_PX: f64 = 56.0;
 
 pub const MIN_CARD_WIDTH: f64 = 180.0;
 pub const MIN_CARD_HEIGHT: f64 = 120.0;
@@ -1821,6 +1827,56 @@ impl CanvasCard {
         scene.pop_clip();
     }
 
+    /// Ultra-dense overview LOD (`screen_w < COMPACT_LOD_SCREEN_WIDTH_PX`): emits 3 unclipped
+    /// SDF primitives (shell, accent header strip, inner block) so 1,000+ overview cards merge
+    /// into ONE hardware-instanced `pass.draw(0..6, 0..N)` GPU call.
+    pub fn emit_compact_lod(&self, scene: &mut Scene, is_selected: bool) {
+        let accent = self.effective_accent();
+        let border_color = if is_selected {
+            Color::from_hex(0x38BDF8)
+        } else {
+            accent.with_alpha(150)
+        };
+        let border_w = if is_selected { 6.0 } else { 3.5 };
+        scene.push_rounded_rect(
+            self.rect,
+            16.0,
+            Color::from_hex(0x161E2E),
+            border_w,
+            border_color,
+        );
+        let pad = (self.rect.w * 0.08).clamp(8.0, 22.0);
+        let strip_h = (self.rect.h * 0.24).clamp(18.0, 56.0);
+        scene.push_rounded_rect(
+            WorldRect::new(
+                self.rect.x + pad,
+                self.rect.y + pad,
+                (self.rect.w - pad * 2.0).max(8.0),
+                strip_h,
+            ),
+            8.0,
+            accent.with_alpha(210),
+            0.0,
+            Color::TRANSPARENT,
+        );
+        let body_y = self.rect.y + pad + strip_h + pad * 0.65;
+        let body_h = (self.rect.bottom() - pad - body_y).max(0.0);
+        if body_h > 10.0 {
+            scene.push_rounded_rect(
+                WorldRect::new(
+                    self.rect.x + pad,
+                    body_y,
+                    (self.rect.w - pad * 2.0).max(8.0),
+                    body_h,
+                ),
+                8.0,
+                Color::from_hex(0x1E293B),
+                0.0,
+                Color::TRANSPARENT,
+            );
+        }
+    }
+
     pub fn hit_test(&self, world_pt: [f64; 2]) -> Option<CardHitZone> {
         if !rect_contains(self.rect, world_pt) {
             return None;
@@ -1866,6 +1922,7 @@ pub struct SpatialWorkspace {
     pub active_snap_guides: Vec<SnapGuide>,
     /// Active world-space marquee selection rectangle while `Shift+Drag`ging empty canvas.
     pub active_marquee: Option<WorldRect>,
+    spatial_index: SpatialGridIndex,
     last_camera_zoom: f64,
 }
 
@@ -1886,8 +1943,170 @@ impl SpatialWorkspace {
             editing_code_card: None,
             active_snap_guides: Vec::new(),
             active_marquee: None,
+            spatial_index: SpatialGridIndex::default(),
             last_camera_zoom: 1.0,
         }
+    }
+
+    /// Rebuild the uniform `SpatialGridIndex` from current card bounds (`O(N)`).
+    pub fn rebuild_spatial_index(&mut self) {
+        self.spatial_index.rebuild(&self.cards);
+    }
+
+    /// Borrow the underlying `SpatialGridIndex` for diagnostics or custom queries.
+    pub fn spatial_index(&self) -> &SpatialGridIndex {
+        &self.spatial_index
+    }
+
+    /// `O(1)` average point hit-test via `SpatialGridIndex` (falls back to linear scan if index
+    /// has not been built or card count changed).
+    pub fn hit_test_indexed(&self, world_pt: [f64; 2]) -> Option<CardHit> {
+        if self.spatial_index.indexed_cards() == self.cards.len() && self.spatial_index.cell_count() > 0 {
+            self.spatial_index.hit_test_cards(&self.cards, world_pt)
+        } else {
+            self.hit_test(world_pt)
+        }
+    }
+
+    /// Query card indices visible inside `(camera, viewport)` expanded by `margin_world`.
+    pub fn query_visible_cards(
+        &self,
+        camera: &Camera2D,
+        viewport: Viewport,
+        margin_world: f64,
+    ) -> Vec<usize> {
+        let vis_rect = camera.visible_world_rect(viewport).expand(margin_world.max(0.0));
+        if self.spatial_index.indexed_cards() == self.cards.len() && self.spatial_index.cell_count() > 0 {
+            self.spatial_index.query_rect(&self.cards, vis_rect)
+        } else {
+            self.cards
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| rect_intersects(c.rect, vis_rect).then_some(i))
+                .collect()
+        }
+    }
+
+    /// Solve `drape-core` layouts ONLY for cards visible inside `(camera, viewport)` (using
+    /// `SpatialGridIndex`), returning `(total_solve_us, solved_card_count)`.
+    pub fn solve_visible(
+        &mut self,
+        engine: &mut DrapeLayoutEngine,
+        camera: &Camera2D,
+        viewport: Viewport,
+    ) -> (f64, usize) {
+        self.last_camera_zoom = camera.zoom;
+        self.rebuild_spatial_index();
+        let margin = (48.0 / camera.zoom.max(0.05)).min(600.0);
+        let visible = self.query_visible_cards(camera, viewport, margin);
+        let mut total_us = 0.0;
+        let mut solved_count = 0usize;
+        for &idx in &visible {
+            let card = &mut self.cards[idx];
+            // Ultra-dense overview cards render compact SDF LOD without running drape-core
+            if card.rect.w * camera.zoom < COMPACT_LOD_SCREEN_WIDTH_PX {
+                continue;
+            }
+            let solved = card.solve(engine, camera);
+            total_us += solved.solve_us;
+            solved_count += 1;
+        }
+        (total_us, solved_count)
+    }
+
+    /// Emit only visible groups, edges, and cards inside `(camera, viewport)` into `scene`.
+    /// Returns the number of visible cards emitted.
+    pub fn emit_visible(&self, camera: &Camera2D, viewport: Viewport, scene: &mut Scene) -> usize {
+        let zoom = camera.zoom;
+        let margin = (48.0 / zoom.max(0.05)).min(600.0);
+        let vis_rect = camera.visible_world_rect(viewport).expand(margin);
+        let visible = self.query_visible_cards(camera, viewport, margin);
+        let selected_set = self.selected_indices();
+
+        // 1. Visible group frames behind edges & cards (single O(N) pass per group)
+        for group in &self.groups {
+            let Some((bounds, count)) = group.compute_bounds_and_count(&self.cards) else {
+                continue;
+            };
+            if !rect_intersects(bounds, vis_rect) {
+                continue;
+            }
+            let highlighted = !selected_set.is_empty()
+                && selected_set.iter().any(|&i| {
+                    self.cards
+                        .get(i)
+                        .is_some_and(|c| group.card_ids.iter().any(|id| id == &c.id))
+                });
+            group.emit_with_bounds(bounds, count, zoom, highlighted, scene);
+        }
+
+        // 2. Visible directed Bezier edges (skip edges whose bounding box misses viewport)
+        let compact_edges = zoom < 0.16;
+        for edge in &self.edges {
+            let (Some(src), Some(dst)) = (self.cards.get(edge.from), self.cards.get(edge.to))
+            else {
+                continue;
+            };
+            let p0 = [src.rect.x + src.rect.w, src.rect.y + src.rect.h * 0.5];
+            let p3 = [dst.rect.x - 1.5, dst.rect.y + dst.rect.h * 0.5];
+            let dx = (p3[0] - p0[0]).abs().max(90.0) * 0.45;
+            let p1 = [p0[0] + dx, p0[1]];
+            let p2 = [p3[0] - dx, p3[1]];
+            let ex0 = p0[0].min(p1[0]).min(p2[0]).min(p3[0]);
+            let ex1 = p0[0].max(p1[0]).max(p2[0]).max(p3[0]);
+            let ey0 = p0[1].min(p1[1]).min(p2[1]).min(p3[1]);
+            let ey1 = p0[1].max(p1[1]).max(p2[1]).max(p3[1]);
+            if !rect_intersects(
+                WorldRect::new(ex0, ey0, (ex1 - ex0).max(1.0), (ey1 - ey0).max(1.0)),
+                vis_rect,
+            ) {
+                continue;
+            }
+            if compact_edges {
+                scene.push_polyline(vec![p0, p3], edge.thickness.max(4.0), edge.color.with_alpha(155), Vec::new());
+            } else {
+                let arrow_size = (edge.thickness * 4.0).clamp(10.0, 16.0);
+                scene.push_directed_cubic_bezier(p0, p1, p2, p3, edge.thickness, edge.color, arrow_size);
+                scene.push_circle(p0, 4.5, edge.color, 1.5, Color::from_hex(0x0F172A));
+            }
+        }
+
+        // 3. Visible cards in z-order (ultra-dense overview uses single-batch instanced SDF LOD)
+        for &idx in &visible {
+            let card = &self.cards[idx];
+            let is_sel = self.is_card_selected(idx);
+            if card.rect.w * zoom < COMPACT_LOD_SCREEN_WIDTH_PX {
+                card.emit_compact_lod(scene, is_sel);
+            } else {
+                card.emit_to_scene(scene, is_sel, self.editing_code_card == Some(idx));
+            }
+        }
+
+        // 4. Multi-card selection outline + snap guides + marquee
+        if selected_set.len() >= 2 {
+            if let Some(bounds) = self.bounds_for_indices(&selected_set) {
+                emit_multi_selection_bounds(scene, bounds, selected_set.len(), zoom);
+            }
+        }
+        emit_snap_guides(scene, &self.active_snap_guides, zoom);
+        if let Some(marquee) = self.active_marquee {
+            emit_marquee(scene, marquee, zoom);
+        }
+
+        visible.len()
+    }
+
+    /// Solve and emit ONLY viewport-visible cards using `SpatialGridIndex`.
+    pub fn solve_and_emit_visible(
+        &mut self,
+        engine: &mut DrapeLayoutEngine,
+        camera: &Camera2D,
+        viewport: Viewport,
+        scene: &mut Scene,
+    ) -> (f64, usize) {
+        let (solve_us, solved) = self.solve_visible(engine, camera, viewport);
+        let _ = self.emit_visible(camera, viewport, scene);
+        (solve_us, solved)
     }
 
     // --- Multi-Card Selection & Bulk Operations (SPEC-017) ---
@@ -2188,13 +2407,14 @@ impl SpatialWorkspace {
             scene.push_circle(p0, 4.5, edge.color, 1.5, Color::from_hex(0x0F172A));
         }
 
-        // 3. Draw cards in z-order
+        // 3. Draw cards in z-order (ultra-dense overview uses single-batch instanced SDF LOD)
         for (idx, card) in self.cards.iter().enumerate() {
-            card.emit_to_scene(
-                scene,
-                self.is_card_selected(idx),
-                self.editing_code_card == Some(idx),
-            );
+            let is_sel = self.is_card_selected(idx);
+            if card.rect.w * self.last_camera_zoom < COMPACT_LOD_SCREEN_WIDTH_PX {
+                card.emit_compact_lod(scene, is_sel);
+            } else {
+                card.emit_to_scene(scene, is_sel, self.editing_code_card == Some(idx));
+            }
         }
 
         // 4. Multi-card dashed selection bounds pill when 2+ cards are selected

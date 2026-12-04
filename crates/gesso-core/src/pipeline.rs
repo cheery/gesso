@@ -55,62 +55,59 @@ impl ScissorRect {
     }
 }
 
-/// Per-frame culling, batching, and glyph-atlas statistics recorded by `GessoPipeline`.
+/// Per-frame culling, batching, SDF instancing, and glyph-atlas statistics recorded by `GessoPipeline`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameStats {
     pub total_commands: usize,
     pub culled_commands: usize,
     pub rendered_commands: usize,
     pub batch_count: usize,
+    pub sdf_instances: usize,
     pub atlas_evictions: u64,
     pub atlas_repacks: u64,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct SdfVertex {
-    pos_ndc: [f32; 2],
-    local_px: [f32; 2],
-    half_size_px: [f32; 2],
-    /// `[corner_radius_px, border_width_px, shadow_blur_px, 0.0]`
+struct SdfInstance {
+    /// `[x0_ndc, y0_ndc, x1_ndc, y1_ndc]` of the padded quad in clip space.
+    ndc_rect: [f32; 4],
+    /// `[half_w_px, half_h_px, padded_half_w_px, padded_half_h_px]`.
+    local_extents_px: [f32; 4],
+    /// `[corner_radius_px, border_width_px, shadow_blur_px, 0.0]`.
     shape_params: [f32; 4],
     fill_color: [f32; 4],
     border_color: [f32; 4],
 }
 
-impl SdfVertex {
+impl SdfInstance {
     const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<SdfVertex>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Vertex,
+        array_stride: std::mem::size_of::<SdfInstance>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
         attributes: &[
             wgpu::VertexAttribute {
                 offset: 0,
                 shader_location: 0,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-            wgpu::VertexAttribute {
-                offset: 8,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Float32x2,
+                format: wgpu::VertexFormat::Float32x4,
             },
             wgpu::VertexAttribute {
                 offset: 16,
-                shader_location: 2,
-                format: wgpu::VertexFormat::Float32x2,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x4,
             },
             wgpu::VertexAttribute {
-                offset: 24,
+                offset: 32,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 48,
                 shader_location: 3,
                 format: wgpu::VertexFormat::Float32x4,
             },
             wgpu::VertexAttribute {
-                offset: 40,
+                offset: 64,
                 shader_location: 4,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-            wgpu::VertexAttribute {
-                offset: 56,
-                shader_location: 5,
                 format: wgpu::VertexFormat::Float32x4,
             },
         ],
@@ -426,7 +423,7 @@ impl GessoPipeline {
             vertex: wgpu::VertexState {
                 module: &sdf_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[SdfVertex::LAYOUT],
+                buffers: &[SdfInstance::LAYOUT],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -1026,7 +1023,7 @@ impl GessoPipeline {
 
         self.text.begin_frame();
 
-        let mut sdf_verts: Vec<SdfVertex> = Vec::new();
+        let mut sdf_instances: Vec<SdfInstance> = Vec::new();
         let mut gradient_verts: Vec<GradientVertex> = Vec::new();
         let mut image_verts: Vec<ImageVertex> = Vec::new();
         let mut area_verts: Vec<AreaVertex> = Vec::new();
@@ -1043,7 +1040,7 @@ impl GessoPipeline {
         for attempt in 0..2 {
             let gen_before = self.text.atlas_generation();
             let mut clip_stack: Vec<Option<ScissorRect>> = vec![Some(root_scissor)];
-            sdf_verts.clear();
+            sdf_instances.clear();
             gradient_verts.clear();
             image_verts.clear();
             area_verts.clear();
@@ -1092,9 +1089,9 @@ impl GessoPipeline {
                         let radius = ((c.corner_radius * camera.zoom) as f32)
                             .clamp(0.0, half_w.min(half_h));
                         let border_w = ((c.border_width * camera.zoom) as f32).max(0.0);
-                        let start = sdf_verts.len() as u32;
-                        push_sdf_rect_verts(
-                            &mut sdf_verts,
+                        let start = sdf_instances.len() as u32;
+                        push_sdf_rect_instance(
+                            &mut sdf_instances,
                             [sx, sy, sw, sh],
                             radius,
                             border_w,
@@ -1103,7 +1100,7 @@ impl GessoPipeline {
                             vp_w,
                             vp_h,
                         );
-                        let end = sdf_verts.len() as u32;
+                        let end = sdf_instances.len() as u32;
                         push_batch(&mut batches, scissor, BatchKind::Sdf, start..end);
                     }
                     DrawCmd::LinearGradientRect(c) => {
@@ -1338,9 +1335,9 @@ impl GessoPipeline {
                         let blur_px = ((c.blur_radius * camera.zoom) as f32).max(0.5);
                         let radius = (((c.corner_radius + c.spread.max(0.0)) * camera.zoom) as f32)
                             .clamp(0.0, (sw * 0.5).min(sh * 0.5));
-                        let start = sdf_verts.len() as u32;
-                        push_sdf_shadow_verts(
-                            &mut sdf_verts,
+                        let start = sdf_instances.len() as u32;
+                        push_sdf_shadow_instance(
+                            &mut sdf_instances,
                             [sx, sy, sw, sh],
                             radius,
                             blur_px,
@@ -1348,7 +1345,7 @@ impl GessoPipeline {
                             vp_w,
                             vp_h,
                         );
-                        let end = sdf_verts.len() as u32;
+                        let end = sdf_instances.len() as u32;
                         push_batch(&mut batches, scissor, BatchKind::Sdf, start..end);
                     }
                     DrawCmd::CubicBezier(c) => {
@@ -1574,9 +1571,9 @@ impl GessoPipeline {
                         let radius = ((c.corner_radius * camera.zoom) as f32)
                             .clamp(0.0, (sw * 0.5).min(sh * 0.5));
                         let border_w = (1.0 * camera.zoom as f32).max(0.75);
-                        let start_bg = sdf_verts.len() as u32;
-                        push_sdf_rect_verts(
-                            &mut sdf_verts,
+                        let start_bg = sdf_instances.len() as u32;
+                        push_sdf_rect_instance(
+                            &mut sdf_instances,
                             [sx, sy, sw, sh],
                             radius,
                             border_w,
@@ -1589,7 +1586,7 @@ impl GessoPipeline {
                             &mut batches,
                             scissor,
                             BatchKind::Sdf,
-                            start_bg..sdf_verts.len() as u32,
+                            start_bg..sdf_instances.len() as u32,
                         );
 
                         // Clip all chart internals tightly inside chart rect
@@ -1762,9 +1759,9 @@ impl GessoPipeline {
                             if let Some(&last) = pts.last() {
                                 let dot_r = ((series.stroke_width * 1.45) * camera.zoom)
                                     .clamp(2.2, 5.5) as f32;
-                                let start_d = sdf_verts.len() as u32;
-                                push_sdf_rect_verts(
-                                    &mut sdf_verts,
+                                let start_d = sdf_instances.len() as u32;
+                                push_sdf_rect_instance(
+                                    &mut sdf_instances,
                                     [last[0] - dot_r, last[1] - dot_r, dot_r * 2.0, dot_r * 2.0],
                                     dot_r,
                                     1.0,
@@ -1777,7 +1774,7 @@ impl GessoPipeline {
                                     &mut batches,
                                     plot_scissor,
                                     BatchKind::Sdf,
-                                    start_d..sdf_verts.len() as u32,
+                                    start_d..sdf_instances.len() as u32,
                                 );
                             }
                         }
@@ -1795,6 +1792,7 @@ impl GessoPipeline {
             culled_commands,
             rendered_commands,
             batch_count: batches.len(),
+            sdf_instances: sdf_instances.len(),
             atlas_evictions: self.text.eviction_count(),
             atlas_repacks: self.text.repack_count(),
         };
@@ -1823,10 +1821,10 @@ impl GessoPipeline {
             self.text.clear_dirty();
         }
 
-        let sdf_vb = (!sdf_verts.is_empty()).then(|| {
+        let sdf_ib = (!sdf_instances.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gesso-sdf-vb"),
-                contents: bytemuck::cast_slice(&sdf_verts),
+                label: Some("gesso-sdf-ib"),
+                contents: bytemuck::cast_slice(&sdf_instances),
                 usage: wgpu::BufferUsages::VERTEX,
             })
         });
@@ -1915,10 +1913,10 @@ impl GessoPipeline {
 
             match batch.kind {
                 BatchKind::Sdf => {
-                    if let Some(vb) = &sdf_vb {
+                    if let Some(ib) = &sdf_ib {
                         pass.set_pipeline(&self.sdf_pipeline);
-                        pass.set_vertex_buffer(0, vb.slice(..));
-                        pass.draw(batch.range.clone(), 0..1);
+                        pass.set_vertex_buffer(0, ib.slice(..));
+                        pass.draw(0..6, batch.range.clone());
                     }
                 }
                 BatchKind::Gradient => {
@@ -2098,8 +2096,8 @@ fn screen_to_ndc(px: f32, py: f32, vp_w: f32, vp_h: f32) -> [f32; 2] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_sdf_rect_verts(
-    out: &mut Vec<SdfVertex>,
+fn push_sdf_rect_instance(
+    out: &mut Vec<SdfInstance>,
     rect_px: [f32; 4],
     radius: f32,
     border_w: f32,
@@ -2112,30 +2110,15 @@ fn push_sdf_rect_verts(
     let half_w = sw * 0.5;
     let half_h = sh * 0.5;
     let pad = 1.5f32;
-    let cx = sx + half_w;
-    let cy = sy + half_h;
-    let x0 = sx - pad;
-    let y0 = sy - pad;
-    let x1 = sx + sw + pad;
-    let y1 = sy + sh + pad;
-
-    let make_v = |px: f32, py: f32| SdfVertex {
-        pos_ndc: screen_to_ndc(px, py, vp_w, vp_h),
-        local_px: [px - cx, py - cy],
-        half_size_px: [half_w, half_h],
+    let tl = screen_to_ndc(sx - pad, sy - pad, vp_w, vp_h);
+    let br = screen_to_ndc(sx + sw + pad, sy + sh + pad, vp_w, vp_h);
+    out.push(SdfInstance {
+        ndc_rect: [tl[0], tl[1], br[0], br[1]],
+        local_extents_px: [half_w, half_h, half_w + pad, half_h + pad],
         shape_params: [radius, border_w, 0.0, 0.0],
         fill_color: fill,
         border_color: border,
-    };
-
-    out.extend_from_slice(&[
-        make_v(x0, y0),
-        make_v(x0, y1),
-        make_v(x1, y1),
-        make_v(x0, y0),
-        make_v(x1, y1),
-        make_v(x1, y0),
-    ]);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2234,8 +2217,8 @@ fn push_image_rect_verts(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_sdf_shadow_verts(
-    out: &mut Vec<SdfVertex>,
+fn push_sdf_shadow_instance(
+    out: &mut Vec<SdfInstance>,
     rect_px: [f32; 4],
     radius: f32,
     blur_px: f32,
@@ -2248,30 +2231,15 @@ fn push_sdf_shadow_verts(
     let half_h = sh * 0.5;
     // 1.6 * blur_px covers > 3.2 sigma (alpha < 0.001) without hard quad clipping.
     let pad = (blur_px * 1.6 + 2.0).max(2.0);
-    let cx = sx + half_w;
-    let cy = sy + half_h;
-    let x0 = sx - pad;
-    let y0 = sy - pad;
-    let x1 = sx + sw + pad;
-    let y1 = sy + sh + pad;
-
-    let make_v = |px: f32, py: f32| SdfVertex {
-        pos_ndc: screen_to_ndc(px, py, vp_w, vp_h),
-        local_px: [px - cx, py - cy],
-        half_size_px: [half_w, half_h],
+    let tl = screen_to_ndc(sx - pad, sy - pad, vp_w, vp_h);
+    let br = screen_to_ndc(sx + sw + pad, sy + sh + pad, vp_w, vp_h);
+    out.push(SdfInstance {
+        ndc_rect: [tl[0], tl[1], br[0], br[1]],
+        local_extents_px: [half_w, half_h, half_w + pad, half_h + pad],
         shape_params: [radius, 0.0, blur_px, 0.0],
         fill_color: color,
         border_color: [0.0; 4],
-    };
-
-    out.extend_from_slice(&[
-        make_v(x0, y0),
-        make_v(x0, y1),
-        make_v(x1, y1),
-        make_v(x0, y0),
-        make_v(x1, y1),
-        make_v(x1, y0),
-    ]);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

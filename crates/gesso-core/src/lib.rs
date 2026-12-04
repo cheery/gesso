@@ -1264,4 +1264,61 @@ fn gesso_fragment(_uv: vec2<f32>, _local_px: vec2<f32>, _u: GessoUniforms) -> ve
         assert!(svg1.contains("stroke-dasharray=\"8.00,4.00\""));
         assert!(!svg1.contains("#ef4444"), "off-screen polygon must be culled from SVG");
     }
+
+    /// SPEC-018 Example 1: Hardware SDF instancing (`wgpu::VertexStepMode::Instance`) merges
+    /// 500 rounded rects, circles, and Gaussian drop shadows into 1 instanced draw batch.
+    #[test]
+    fn spec018_example_1_hardware_sdf_instancing_parity_and_batch_stats() {
+        let vp = Viewport::new(640, 360);
+        let cam = Camera2D::new([320.0, 180.0], 1.0);
+        let mut scene = Scene::new(Color::from_hex(0x0B1020));
+
+        // Emit 500 SDF shapes (200 drop shadows + 200 rounded rects + 100 circles) with no scissor changes
+        for i in 0..200u32 {
+            let col = (i % 20) as f64;
+            let row = (i / 20) as f64;
+            let r = WorldRect::new(20.0 + col * 30.0, 20.0 + row * 32.0, 22.0, 22.0);
+            scene.push_drop_shadow(r, 5.0, [0.0, 3.0], 6.0, 0.0, Color::rgba(0, 0, 0, 110));
+            scene.push_rounded_rect(
+                r,
+                5.0,
+                Color::from_hex(0x1E293B),
+                1.5,
+                Color::from_hex(0x38BDF8),
+            );
+        }
+        for i in 0..100u32 {
+            let cx = 31.0 + (i % 20) as f64 * 30.0;
+            let cy = 31.0 + (i / 20) as f64 * 32.0;
+            scene.push_circle([cx, cy], 4.5, Color::from_hex(0x22C55E), 0.0, Color::TRANSPARENT);
+        }
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let frame = renderer.render(&scene, &cam, vp).unwrap();
+            let stats = renderer.last_frame_stats();
+            assert_eq!(stats.sdf_instances, 500, "all 500 SDF shapes must submit as instances");
+            assert_eq!(
+                stats.batch_count, 1,
+                "unclipped SDF instances must coalesce into a single hardware instanced draw call"
+            );
+            // Center of first circle (31, 31) must be bright emerald green
+            let c_px = frame.pixel(31, 31);
+            assert!(
+                c_px[1] > 170 && c_px[0] < 80,
+                "Adapter {:?}: expected emerald instanced circle at (31,31), got {c_px:?}",
+                renderer.adapter_summary()
+            );
+            // Border of row 6 rect (20, 212) must be cyan
+            let b_px = frame.pixel(20, 223);
+            assert!(
+                b_px[2] > 160 && b_px[1] > 120,
+                "Adapter {:?}: expected cyan instanced border, got {b_px:?}",
+                renderer.adapter_summary()
+            );
+        }
+    }
 }

@@ -547,6 +547,41 @@ class TestGessoPythonExamples(unittest.TestCase):
         self.assertTrue(callable(entry))
         self.assertEqual(entry(["--help"]), 0)
 
+    def test_spec019_example_4_bold_unicode_and_wire_events(self) -> None:
+        """Verify Python bold text + Unicode fallback symbols + Notebook edge_add/edge_remove events."""
+        import xml.etree.ElementTree as ET
+        from gesso import Camera, Color, Notebook, Renderer, Scene
+
+        with Renderer(software=True) as r, Scene(Color.from_hex(0x0B1020)) as scene:
+            scene.text(20, 30, "Gesso Bold → ✓ ⚠", font_size=26.0, bold=True)
+            scene.text(20, 80, "0.2.0 ∑ ≈ ≤ ≥", font_size=20.0, mono=True, bold=True)
+            cam = Camera((220.0, 70.0), 1.0)
+            png = r.render_png(scene, cam, 440, 140)
+            w, h, rgba = _decode_png_rgba(png)
+            self.assertEqual((w, h), (440, 140))
+            _, var = _region_stats(rgba, w, 15, 20, 380, 120, step=3)
+            self.assertGreater(var, 150.0)
+
+            svg = scene.export_svg(cam, 440, 140)
+            ET.fromstring(svg)
+            self.assertIn('font-weight="bold"', svg)
+
+        # Verify Notebook dispatches edge_add / edge_remove events cleanly
+        app = Notebook(title="Wire Test")
+        seen_edges: list[tuple[str, str, str]] = []
+
+        @app.on_event("edge_add")
+        def _on_add(_ctx: object, ev: dict[str, object]) -> None:
+            seen_edges.append(("add", str(ev["from_id"]), str(ev["to_id"])))
+
+        @app.on_event("edge_remove")
+        def _on_rem(_ctx: object, ev: dict[str, object]) -> None:
+            seen_edges.append(("remove", str(ev["from_id"]), str(ev["to_id"])))
+
+        app.handle_event({"type": "edge_add", "from_id": "a", "to_id": "b"})
+        app.handle_event({"type": "edge_remove", "from_id": "a", "to_id": "b"})
+        self.assertEqual(seen_edges, [("add", "a", "b"), ("remove", "a", "b")])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

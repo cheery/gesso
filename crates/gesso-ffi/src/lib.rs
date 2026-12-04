@@ -93,6 +93,8 @@ fn decode_font_family(v: u32) -> Result<FontFamily, (i32, String)> {
     match v {
         0 => Ok(FontFamily::Sans),
         1 => Ok(FontFamily::Mono),
+        2 => Ok(FontFamily::SansBold),
+        3 => Ok(FontFamily::MonoBold),
         _ => Err((GESSO_ERR_INVALID_ARG, format!("invalid font_family {v}"))),
     }
 }

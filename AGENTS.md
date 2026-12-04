@@ -10,10 +10,10 @@
 - `WORK.md` — WIP-1 work queue (`Now` <= 1 `WRK-NNN` card; every active card has `Because:`, `Postcondition:`, and `Spec:`).
 - `FIXME.md` — Numbered defect ledger (`BUG-NNN` assigned before any fix; `fixed` requires `Root cause:` and `Verification:`).
 - `JOURNAL.md` — Decision log (`DEC-NNN` with `Why:` + `Rejected:`) and 3-question Kaizen per session.
-- `specs/` — Spec-before-code contracts (`specs/001-architecture-and-headless-spike.md` through `specs/018-scale-instancing-packaging-and-readme.md`).
+- `specs/` — Spec-before-code contracts (`specs/001-architecture-and-headless-spike.md` through `specs/019-standalone-polish-typography-and-wire-authoring.md`).
 - `crates/` — Rust workspace (`crates/gesso-core/`, `crates/gesso-layout/`, `crates/gesso-window/`, `crates/gesso-ffi/`, `crates/gesso-taut/`).
 - `python/` — Zero-dep Python `ctypes` bindings (`python/gesso/`), curated examples (`python/examples/`), and headless tests (`python/tests/`).
-- `assets/` — Bundled `assets/drape_phase3b.drap` weights (optional; falls back to heuristic) and deterministic `assets/fonts/` (Liberation Sans/Mono).
+- `assets/` — Bundled `assets/drape_phase3b.drap` weights (optional; falls back to heuristic) and deterministic `assets/fonts/` (Liberation Sans/Mono Regular/Bold + DejaVuSans symbol fallback).
 - `tools/gate.py` — Sub-second, stdlib-only, repo-file-only structural & boundary gate (`.githooks/pre-commit`).
 
 ## Commands

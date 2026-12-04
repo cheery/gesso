@@ -29,6 +29,7 @@ pub const COMPACT_LOD_SCREEN_WIDTH_PX: f64 = 56.0;
 pub const MIN_CARD_WIDTH: f64 = 180.0;
 pub const MIN_CARD_HEIGHT: f64 = 120.0;
 pub const RESIZE_HANDLE_SIZE: f64 = 22.0;
+pub const PORT_HIT_RADIUS: f64 = 11.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardStatus {
@@ -124,6 +125,17 @@ pub enum CardHitZone {
     ResizeHandle,
     CodePane,
     Body,
+    InputPort,
+    OutputPort,
+}
+
+/// Active live Bezier wire preview while dragging from a card's output port (`SPEC-019`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WirePreview {
+    pub from_card: usize,
+    pub start: [f64; 2],
+    pub end: [f64; 2],
+    pub snapped_target: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1607,7 +1619,7 @@ impl CanvasCard {
                     scene.push_text(
                         [r.x + 6.0, text_y],
                         &self.title,
-                        FontFamily::Sans,
+                        FontFamily::SansBold,
                         font_size,
                         Color::from_hex(0xF8FAFC),
                         None,
@@ -1785,7 +1797,7 @@ impl CanvasCard {
                         scene.push_text(
                             [r.x + 8.0, r.y + 23.0],
                             &m.value,
-                            FontFamily::Mono,
+                            FontFamily::MonoBold,
                             14.0,
                             m.accent,
                             None,
@@ -1825,6 +1837,42 @@ impl CanvasCard {
         }
 
         scene.pop_clip();
+
+        // Crisp interactive left-input & right-output port sockets on Meso & Micro cards
+        if solved.tier != SemanticTier::Macro {
+            let in_pt = self.input_port_world();
+            let out_pt = self.output_port_world();
+            let sock_r = if is_selected { 5.5 } else { 4.5 };
+            let sock_border = if is_selected {
+                Color::from_hex(0x38BDF8)
+            } else {
+                Color::from_hex(0x475569)
+            };
+            scene.push_circle(in_pt, sock_r, Color::from_hex(0x0F172A), 1.5, sock_border);
+            scene.push_circle(
+                out_pt,
+                sock_r,
+                if is_selected {
+                    Color::from_hex(0x0284C7)
+                } else {
+                    Color::from_hex(0x1E293B)
+                },
+                1.5,
+                sock_border,
+            );
+        }
+    }
+
+    /// World coordinates of this card's left-center input port socket.
+    #[inline]
+    pub fn input_port_world(&self) -> [f64; 2] {
+        [self.rect.x, self.rect.y + self.rect.h * 0.5]
+    }
+
+    /// World coordinates of this card's right-center output port socket.
+    #[inline]
+    pub fn output_port_world(&self) -> [f64; 2] {
+        [self.rect.right(), self.rect.y + self.rect.h * 0.5]
     }
 
     /// Ultra-dense overview LOD (`screen_w < COMPACT_LOD_SCREEN_WIDTH_PX`): emits 3 unclipped
@@ -1878,6 +1926,22 @@ impl CanvasCard {
     }
 
     pub fn hit_test(&self, world_pt: [f64; 2]) -> Option<CardHitZone> {
+        if let Some(solved) = &self.last_solved {
+            if solved.tier != SemanticTier::Macro {
+                let out_pt = self.output_port_world();
+                let odx = world_pt[0] - out_pt[0];
+                let ody = world_pt[1] - out_pt[1];
+                if odx * odx + ody * ody <= PORT_HIT_RADIUS * PORT_HIT_RADIUS {
+                    return Some(CardHitZone::OutputPort);
+                }
+                let in_pt = self.input_port_world();
+                let idx = world_pt[0] - in_pt[0];
+                let idy = world_pt[1] - in_pt[1];
+                if idx * idx + idy * idy <= PORT_HIT_RADIUS * PORT_HIT_RADIUS {
+                    return Some(CardHitZone::InputPort);
+                }
+            }
+        }
         if !rect_contains(self.rect, world_pt) {
             return None;
         }
@@ -1922,6 +1986,8 @@ pub struct SpatialWorkspace {
     pub active_snap_guides: Vec<SnapGuide>,
     /// Active world-space marquee selection rectangle while `Shift+Drag`ging empty canvas.
     pub active_marquee: Option<WorldRect>,
+    /// Active glowing Bezier wire preview while dragging from a card's output port (`SPEC-019`).
+    pub active_wire_preview: Option<WirePreview>,
     spatial_index: SpatialGridIndex,
     last_camera_zoom: f64,
 }
@@ -1943,8 +2009,73 @@ impl SpatialWorkspace {
             editing_code_card: None,
             active_snap_guides: Vec::new(),
             active_marquee: None,
+            active_wire_preview: None,
             spatial_index: SpatialGridIndex::default(),
             last_camera_zoom: 1.0,
+        }
+    }
+
+    // --- Interactive Port-to-Port Bezier Wire Authoring (SPEC-019) ---
+
+    /// Connect `(from, to)` with a directed Bezier edge, or remove it if an identical edge
+    /// already exists (toggle semantics). Rejects self-loops and out-of-bounds indices.
+    /// Returns `Some(true)` if added, `Some(false)` if removed, or `None` if invalid.
+    pub fn connect_or_toggle_edge(
+        &mut self,
+        from: usize,
+        to: usize,
+        color: Color,
+        thickness: f64,
+    ) -> Option<bool> {
+        if from == to || from >= self.cards.len() || to >= self.cards.len() {
+            return None;
+        }
+        if let Some(pos) = self.edges.iter().position(|e| e.from == from && e.to == to) {
+            self.edges.remove(pos);
+            Some(false)
+        } else {
+            self.edges.push(CanvasEdge {
+                from,
+                to,
+                color,
+                thickness: thickness.max(1.0),
+            });
+            Some(true)
+        }
+    }
+
+    /// Find a target card whose `InputPort` is within snap radius of `world_pt` (excluding `exclude_card`).
+    pub fn hit_test_input_port(&self, world_pt: [f64; 2], exclude_card: usize) -> Option<usize> {
+        let snap_r2 = (PORT_HIT_RADIUS * 1.8) * (PORT_HIT_RADIUS * 1.8);
+        for (idx, card) in self.cards.iter().enumerate().rev() {
+            if idx == exclude_card {
+                continue;
+            }
+            let p = card.input_port_world();
+            let dx = world_pt[0] - p[0];
+            let dy = world_pt[1] - p[1];
+            if dx * dx + dy * dy <= snap_r2 {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn emit_wire_preview(preview: WirePreview, scene: &mut Scene) {
+        let p0 = preview.start;
+        let p3 = preview.end;
+        let dx = (p3[0] - p0[0]).abs().max(90.0) * 0.45;
+        let p1 = [p0[0] + dx, p0[1]];
+        let p2 = [p3[0] - dx, p3[1]];
+        let col = if preview.snapped_target.is_some() {
+            Color::from_hex(0x22C55E)
+        } else {
+            Color::from_hex(0x38BDF8)
+        };
+        scene.push_directed_cubic_bezier(p0, p1, p2, p3, 3.2, col, 13.0);
+        scene.push_circle(p0, 6.0, col, 1.8, Color::from_hex(0x0F172A));
+        if preview.snapped_target.is_some() {
+            scene.push_circle(p3, 7.5, col.with_alpha(95), 2.0, col);
         }
     }
 
@@ -2089,6 +2220,9 @@ impl SpatialWorkspace {
             }
         }
         emit_snap_guides(scene, &self.active_snap_guides, zoom);
+        if let Some(preview) = self.active_wire_preview {
+            Self::emit_wire_preview(preview, scene);
+        }
         if let Some(marquee) = self.active_marquee {
             emit_marquee(scene, marquee, zoom);
         }
@@ -2424,8 +2558,11 @@ impl SpatialWorkspace {
             }
         }
 
-        // 5. Active drag snap alignment guides and marquee selection rectangle on top
+        // 5. Active drag snap alignment guides, live wire preview, and marquee on top
         emit_snap_guides(scene, &self.active_snap_guides, self.last_camera_zoom);
+        if let Some(preview) = self.active_wire_preview {
+            Self::emit_wire_preview(preview, scene);
+        }
         if let Some(marquee) = self.active_marquee {
             emit_marquee(scene, marquee, self.last_camera_zoom);
         }

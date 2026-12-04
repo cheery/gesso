@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "gesso-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "gesso-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gesso-core",
  "gesso-layout",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "gesso-layout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "drape-core",
  "gesso-core",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "gesso-taut"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gesso-core",
  "gesso-layout",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "gesso-window"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gesso-core",
  "gesso-layout",

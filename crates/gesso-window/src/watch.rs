@@ -685,6 +685,8 @@ fn parse_scene_cmd_into(val: &JsonValue, scene: &mut Scene) {
             };
             let fam = match o.get("family").and_then(JsonValue::as_str).unwrap_or("sans") {
                 "mono" => FontFamily::Mono,
+                "sans_bold" => FontFamily::SansBold,
+                "mono_bold" => FontFamily::MonoBold,
                 _ => FontFamily::Sans,
             };
             let mw = req_f64("max_width").filter(|v| *v > 0.0);

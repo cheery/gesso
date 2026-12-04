@@ -13,7 +13,8 @@ pub use bridge::{DrapeLayoutEngine, LayoutMode, ShaderCompiler, TextMeasurer};
 pub use card::{
     COMPACT_LOD_SCREEN_WIDTH_PX, CanvasCard, CanvasEdge, CardHit, CardHitZone, CardMetric,
     CardSlot, CardStatus, LIVE_PLASMA_SHADER_WGSL, MIN_CARD_HEIGHT, MIN_CARD_WIDTH,
-    RESIZE_HANDLE_SIZE, STATUS_SHADER_WGSL, SolvedCardLayout, SpatialWorkspace,
+    PORT_HIT_RADIUS, RESIZE_HANDLE_SIZE, STATUS_SHADER_WGSL, SolvedCardLayout, SpatialWorkspace,
+    WirePreview,
 };
 pub use code::{
     CODE_FONT_SIZE, CODE_LINE_HEIGHT, CodeCursor, CodeHistory, CodeLanguage, CodeSelection,
@@ -34,9 +35,9 @@ pub use nav::{
     emit_search_palette,
 };
 pub use persist::{
-    CameraLayoutEntry, CardGroupEntry, CardLayoutEntry, JsonValue, LAYOUT_SNAPSHOT_VERSION,
-    MIN_PERSISTED_CARD_HEIGHT, MIN_PERSISTED_CARD_WIDTH, WorkspaceLayoutSnapshot,
-    encode_json_string, format_json_f64, parse_json,
+    CameraLayoutEntry, CardGroupEntry, CardLayoutEntry, EdgeLayoutEntry, JsonValue,
+    LAYOUT_SNAPSHOT_VERSION, MIN_PERSISTED_CARD_HEIGHT, MIN_PERSISTED_CARD_WIDTH,
+    WorkspaceLayoutSnapshot, encode_json_string, format_json_f64, parse_json,
 };
 pub use spatial::{DEFAULT_SPATIAL_CELL_SIZE, SpatialGridIndex};
 pub use zoom::{SemanticTier, SemanticZoomConfig, SemanticZoomTracker};
@@ -2033,6 +2034,146 @@ fn gesso_fragment(_uv: vec2<f32>, _p: vec2<f32>, _u: GessoUniforms) -> vec4<f32>
                 let _ = std::fs::create_dir_all("outputs/wrk020");
                 let _ = f_macro.write_png("outputs/wrk020/thousand_cards_macro.png");
                 let _ = f_micro.write_png("outputs/wrk020/thousand_cards_micro.png");
+            }
+        }
+    }
+
+    /// SPEC-019 Example 2: Interactive port socket hit-testing, wire connect/toggle, and edge persistence.
+    #[test]
+    fn spec019_example_2_port_hit_test_wire_toggle_and_edge_persistence() {
+        let mut engine = DrapeLayoutEngine::heuristic_only();
+        let mut ws = SpatialWorkspace::new();
+        ws.cards.push(CanvasCard::new(
+            "src",
+            "ingest → kafka",
+            "stream ✓",
+            WorldRect::new(-420.0, -140.0, 360.0, 280.0),
+            CardStatus::Running,
+        ));
+        ws.cards.push(CanvasCard::new(
+            "dst",
+            "compute ∑",
+            "ready ⚠",
+            WorldRect::new(100.0, -140.0, 360.0, 280.0),
+            CardStatus::Running,
+        ));
+
+        let cam = Camera2D::new([0.0, 0.0], 0.9); // Meso tier
+        let _ = ws.solve_all(&mut engine, &cam);
+
+        // OutputPort of `src` and InputPort of `dst` hit cleanly
+        let src_out = ws.cards[0].output_port_world();
+        let dst_in = ws.cards[1].input_port_world();
+        let h_out = ws.hit_test(src_out).expect("must hit src OutputPort");
+        assert_eq!(h_out, CardHit { card_index: 0, zone: CardHitZone::OutputPort });
+        let h_in = ws.hit_test(dst_in).expect("must hit dst InputPort");
+        assert_eq!(h_in, CardHit { card_index: 1, zone: CardHitZone::InputPort });
+        assert_eq!(ws.hit_test_input_port([dst_in[0] - 4.0, dst_in[1] + 2.0], 0), Some(1));
+
+        // Self-loop rejected, connect adds edge, second call toggles/removes edge
+        assert_eq!(ws.connect_or_toggle_edge(0, 0, Color::from_hex(0x38BDF8), 3.0), None);
+        assert_eq!(ws.connect_or_toggle_edge(0, 1, Color::from_hex(0x38BDF8), 3.0), Some(true));
+        assert_eq!(ws.edges.len(), 1);
+        assert_eq!(ws.connect_or_toggle_edge(0, 1, Color::from_hex(0x38BDF8), 3.0), Some(false));
+        assert!(ws.edges.is_empty());
+
+        // Re-add edge and verify JSON layout persistence round-trip + legacy v1 compatibility
+        assert_eq!(ws.connect_or_toggle_edge(0, 1, Color::from_hex(0x22C55E), 3.0), Some(true));
+        let json = ws.export_layout_json(&cam);
+        assert!(json.contains("\"edges\": ["));
+        assert!(json.contains("\"from_id\": \"src\""));
+
+        let mut ws2 = SpatialWorkspace::new();
+        ws2.cards.push(CanvasCard::new("src", "src", "sub", WorldRect::new(0.0, 0.0, 300.0, 200.0), CardStatus::Running));
+        ws2.cards.push(CanvasCard::new("dst", "dst", "sub", WorldRect::new(400.0, 0.0, 300.0, 200.0), CardStatus::Running));
+        ws2.import_layout_json(&json).expect("edge snapshot must import cleanly");
+        assert_eq!(ws2.edges.len(), 1);
+        assert_eq!((ws2.edges[0].from, ws2.edges[0].to), (0, 1));
+    }
+
+    /// SPEC-019 Example 3: Headless golden render of bold card titles/KPIs, Unicode fallback symbols
+    /// (`→ ✓ ⚠ ∑`), port sockets, and glowing live wire preview on Auto + SoftwareFallback.
+    #[test]
+    fn spec019_example_3_headless_golden_wire_authoring_and_bold_unicode() {
+        let mut engine = load_test_engine();
+        let vp = Viewport::new(1080, 560);
+        let cam = Camera2D::new([0.0, 0.0], 0.98);
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let status_id = renderer.register_shader(STATUS_SHADER_WGSL).unwrap();
+            let mut ws = SpatialWorkspace::new();
+
+            let mut c0 = CanvasCard::new(
+                "src",
+                "ingest → kafka ✓",
+                "rate ≈ 14.2k/s · αβγ",
+                WorldRect::new(-450.0, -155.0, 380.0, 310.0),
+                CardStatus::Running,
+            );
+            c0.shader_id = Some(status_id);
+            c0.badges = vec!["port out →".into()];
+            c0.metrics = vec![
+                CardMetric::new("THROUGHPUT", "14.2k/s ✓", Color::from_hex(0x22C55E)),
+                CardMetric::new("LATENCY", "≤ 1.4 ms", Color::from_hex(0x38BDF8)),
+            ];
+
+            let mut c1 = CanvasCard::new(
+                "dst",
+                "compute ∑ transform",
+                "backpressure ⚠ 0 drops",
+                WorldRect::new(70.0, -155.0, 380.0, 310.0),
+                CardStatus::Frozen,
+            );
+            c1.shader_id = Some(status_id);
+            c1.badges = vec!["← port in".into()];
+            c1.metrics = vec![
+                CardMetric::new("BATCH", "× 64", Color::from_hex(0xF59E0B)),
+                CardMetric::new("ERRORS", "0 ⚠", Color::from_hex(0x22C55E)),
+            ];
+
+            ws.cards = vec![c0, c1];
+            ws.select_single(0);
+            ws.active_wire_preview = Some(WirePreview {
+                from_card: 0,
+                start: ws.cards[0].output_port_world(),
+                end: ws.cards[1].input_port_world(),
+                snapped_target: Some(1),
+            });
+
+            let mut scene = Scene::new(Color::from_hex(0x0B1020));
+            ws.solve_and_emit(&mut engine, &cam, &mut scene);
+            for c in &ws.cards {
+                let s = c.last_solved().unwrap();
+                assert!(verify_hard_invariants(&s.tree, &s.result).is_empty());
+            }
+
+            let frame = renderer.render_at_time(&scene, &cam, vp, 1.0).unwrap();
+            assert!(frame.encode_png().unwrap().starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            // Verify bright green snapped wire preview pixels exist in the gap between cards (x ~ 540)
+            let mut green_wire_px = 0usize;
+            for y in 250..310 {
+                for x in 475..605 {
+                    let [r, g, b, _] = frame.pixel(x, y);
+                    if g > 165 && r < 95 && b < 130 {
+                        green_wire_px += 1;
+                    }
+                }
+            }
+            assert!(
+                green_wire_px > 180,
+                "Adapter {:?}: expected bright emerald snapped wire preview pixels, got {green_wire_px}",
+                renderer.adapter_summary()
+            );
+
+            if dump && pref == AdapterPreference::Auto {
+                let _ = std::fs::create_dir_all("outputs/wrk021");
+                let _ = frame.write_png("outputs/wrk021/wire_authoring_and_typography.png");
             }
         }
     }

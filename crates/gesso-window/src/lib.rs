@@ -27,7 +27,7 @@ use gesso_core::{
 };
 use gesso_layout::{
     CardHitZone, DrapeLayoutEngine, LayoutMode, MinimapLayout, MinimapPlacement,
-    STATUS_SHADER_WGSL, SearchPalette, SemanticTier, ShaderCompiler, SpatialWorkspace,
+    STATUS_SHADER_WGSL, SearchPalette, SemanticTier, ShaderCompiler, SpatialWorkspace, WirePreview,
     emit_minimap, emit_search_palette, rect_from_drag_points,
 };
 use winit::application::ApplicationHandler;
@@ -169,6 +169,9 @@ pub trait CanvasHook {
     /// Notified when a card's live code buffer is edited.
     fn on_code_edited(&mut self, _card_id: &str, _code: &str) {}
 
+    /// Notified when the user interactively connects or removes a port-to-port Bezier edge.
+    fn on_edge_changed(&mut self, _from_id: &str, _to_id: &str, _added: bool) {}
+
     /// Notified on a canvas left-click (world point, screen point, and hit card ID if any).
     fn on_canvas_click(
         &mut self,
@@ -243,6 +246,10 @@ enum DragMode {
     },
     SelectCodeText {
         card_index: usize,
+    },
+    ConnectEdge {
+        from_card: usize,
+        start_world: [f64; 2],
     },
 }
 
@@ -976,6 +983,25 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                             }
                             self.needs_redraw = true;
                         }
+                        DragMode::ConnectEdge {
+                            from_card,
+                            start_world,
+                        } => {
+                            let cur_world = self.camera.screen_to_world(new_screen, vp);
+                            let snapped_target =
+                                self.workspace.hit_test_input_port(cur_world, *from_card);
+                            let end = snapped_target
+                                .and_then(|ti| self.workspace.cards.get(ti))
+                                .map(|c| c.input_port_world())
+                                .unwrap_or(cur_world);
+                            self.workspace.active_wire_preview = Some(WirePreview {
+                                from_card: *from_card,
+                                start: *start_world,
+                                end,
+                                snapped_target,
+                            });
+                            self.needs_redraw = true;
+                        }
                     }
                 } else {
                     let ui_scale = self.effective_ui_scale();
@@ -1143,7 +1169,22 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                                     }
                                 }
                             }
-                            CardHitZone::CodePane | CardHitZone::Body => {
+                            CardHitZone::OutputPort => {
+                                self.last_header_click = None;
+                                self.workspace.editing_code_card = None;
+                                let start_world = self.workspace.cards[hit.card_index].output_port_world();
+                                self.workspace.active_wire_preview = Some(WirePreview {
+                                    from_card: hit.card_index,
+                                    start: start_world,
+                                    end: world_pt,
+                                    snapped_target: None,
+                                });
+                                self.drag = Some(DragMode::ConnectEdge {
+                                    from_card: hit.card_index,
+                                    start_world,
+                                });
+                            }
+                            CardHitZone::CodePane | CardHitZone::Body | CardHitZone::InputPort => {
                                 self.last_header_click = None;
                                 self.workspace.editing_code_card = None;
                                 if shift {
@@ -1253,6 +1294,7 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     self.hook.on_pointer_release();
                     self.workspace.active_snap_guides.clear();
                     self.workspace.active_marquee = None;
+                    let preview = self.workspace.active_wire_preview.take();
                     if let Some(drag) = self.drag.take() {
                         match drag {
                             DragMode::MoveCards { card_indices, .. } => {
@@ -1269,6 +1311,32 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                                     self.hook.on_card_transformed(&c.id, c.rect, true);
                                 }
                                 self.save_layout_if_configured();
+                                self.needs_redraw = true;
+                            }
+                            DragMode::ConnectEdge { from_card, .. } => {
+                                let vp = self.viewport();
+                                let world_pt = self.camera.screen_to_world(self.cursor_screen, vp);
+                                let target = preview
+                                    .and_then(|p| p.snapped_target)
+                                    .or_else(|| {
+                                        self.workspace
+                                            .hit_test(world_pt)
+                                            .map(|h| h.card_index)
+                                            .filter(|&ti| ti != from_card)
+                                    });
+                                if let Some(to_card) = target {
+                                    if let Some(added) = self.workspace.connect_or_toggle_edge(
+                                        from_card,
+                                        to_card,
+                                        Color::from_hex(0x38BDF8),
+                                        3.0,
+                                    ) {
+                                        let from_id = self.workspace.cards[from_card].id.clone();
+                                        let to_id = self.workspace.cards[to_card].id.clone();
+                                        self.hook.on_edge_changed(&from_id, &to_id, added);
+                                        self.save_layout_if_configured();
+                                    }
+                                }
                                 self.needs_redraw = true;
                             }
                             DragMode::Marquee { .. } => {

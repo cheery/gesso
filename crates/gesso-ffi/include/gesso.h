@@ -21,8 +21,10 @@ extern "C" {
 #define GESSO_ADAPTER_SOFTWARE_FALLBACK 1u
 
 /* Font family constants. */
-#define GESSO_FONT_SANS 0u
-#define GESSO_FONT_MONO 1u
+#define GESSO_FONT_SANS      0u
+#define GESSO_FONT_MONO      1u
+#define GESSO_FONT_SANS_BOLD 2u
+#define GESSO_FONT_MONO_BOLD 3u
 
 /* Image texture filter constants. */
 #define GESSO_IMAGE_FILTER_LINEAR  0u

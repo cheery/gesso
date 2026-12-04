@@ -12,10 +12,24 @@ pub const MAX_RASTER_PX: f32 = 128.0;
 
 static LIBERATION_SANS: &[u8] = include_bytes!("../../../assets/fonts/LiberationSans-Regular.ttf");
 static LIBERATION_MONO: &[u8] = include_bytes!("../../../assets/fonts/LiberationMono-Regular.ttf");
+static LIBERATION_SANS_BOLD: &[u8] =
+    include_bytes!("../../../assets/fonts/LiberationSans-Bold.ttf");
+static LIBERATION_MONO_BOLD: &[u8] =
+    include_bytes!("../../../assets/fonts/LiberationMono-Bold.ttf");
+static DEJAVU_FALLBACK: &[u8] = include_bytes!("../../../assets/fonts/DejaVuSans.ttf");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FontSlot {
+    Sans,
+    Mono,
+    SansBold,
+    MonoBold,
+    Fallback,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
-    family: FontFamily,
+    slot: FontSlot,
     ch: char,
     px: u16,
 }
@@ -41,6 +55,9 @@ pub struct PositionedGlyph {
 pub struct TextEngine {
     sans: Font,
     mono: Font,
+    sans_bold: Font,
+    mono_bold: Font,
+    fallback: Font,
     atlas_pixels: Vec<u8>,
     cache: HashMap<GlyphKey, CachedGlyph>,
     cursor_x: u32,
@@ -69,10 +86,19 @@ impl TextEngine {
             .expect("bundled LiberationSans-Regular.ttf must parse");
         let mono = Font::from_bytes(LIBERATION_MONO, settings)
             .expect("bundled LiberationMono-Regular.ttf must parse");
+        let sans_bold = Font::from_bytes(LIBERATION_SANS_BOLD, settings)
+            .expect("bundled LiberationSans-Bold.ttf must parse");
+        let mono_bold = Font::from_bytes(LIBERATION_MONO_BOLD, settings)
+            .expect("bundled LiberationMono-Bold.ttf must parse");
+        let fallback = Font::from_bytes(DEJAVU_FALLBACK, settings)
+            .expect("bundled DejaVuSans.ttf must parse");
 
         Self {
             sans,
             mono,
+            sans_bold,
+            mono_bold,
+            fallback,
             atlas_pixels: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE) as usize],
             cache: HashMap::with_capacity(512),
             cursor_x: 1,
@@ -109,11 +135,41 @@ impl TextEngine {
     }
 
     #[inline]
-    fn font(&self, family: FontFamily) -> &Font {
+    fn primary_slot(family: FontFamily) -> FontSlot {
         match family {
-            FontFamily::Sans => &self.sans,
-            FontFamily::Mono => &self.mono,
+            FontFamily::Sans => FontSlot::Sans,
+            FontFamily::Mono => FontSlot::Mono,
+            FontFamily::SansBold => FontSlot::SansBold,
+            FontFamily::MonoBold => FontSlot::MonoBold,
         }
+    }
+
+    #[inline]
+    fn font_by_slot(&self, slot: FontSlot) -> &Font {
+        match slot {
+            FontSlot::Sans => &self.sans,
+            FontSlot::Mono => &self.mono,
+            FontSlot::SansBold => &self.sans_bold,
+            FontSlot::MonoBold => &self.mono_bold,
+            FontSlot::Fallback => &self.fallback,
+        }
+    }
+
+    #[inline]
+    fn resolve_slot(&self, family: FontFamily, ch: char) -> FontSlot {
+        let primary = Self::primary_slot(family);
+        if ch == ' ' || self.font_by_slot(primary).lookup_glyph_index(ch) != 0 {
+            primary
+        } else if self.fallback.lookup_glyph_index(ch) != 0 {
+            FontSlot::Fallback
+        } else {
+            primary
+        }
+    }
+
+    #[inline]
+    fn font(&self, family: FontFamily) -> &Font {
+        self.font_by_slot(Self::primary_slot(family))
     }
 
     #[inline]
@@ -136,7 +192,8 @@ impl TextEngine {
     }
 
     pub fn has_cached_px(&self, family: FontFamily, ch: char, px: u16) -> bool {
-        self.cache.contains_key(&GlyphKey { family, ch, px })
+        let slot = self.resolve_slot(family, ch);
+        self.cache.contains_key(&GlyphKey { slot, ch, px })
     }
 
     /// Measure world-space bounding box `[width, height]` of `text` at `world_font_size`.
@@ -154,10 +211,10 @@ impl TextEngine {
             .map(|m| m.new_line_size as f64)
             .unwrap_or(world_font_size * 1.25);
 
-        let lines = wrap_lines(font, text, px, max_width);
+        let lines = wrap_lines(font, &self.fallback, text, px, max_width);
         let mut max_line_w = 0.0f64;
         for line in &lines {
-            let w = measure_single_line(font, line, px);
+            let w = measure_single_line(font, &self.fallback, line, px);
             if w > max_line_w {
                 max_line_w = w;
             }
@@ -194,7 +251,7 @@ impl TextEngine {
             let lm = font.horizontal_line_metrics(raster_px);
             let ascent = lm.map(|m| m.ascent).unwrap_or(raster_px * 0.8);
             let line_h = lm.map(|m| m.new_line_size).unwrap_or(raster_px * 1.25);
-            let lines = wrap_lines(font, text, raster_px, max_raster_width);
+            let lines = wrap_lines(font, &self.fallback, text, raster_px, max_raster_width);
             (ascent, line_h, lines)
         };
 
@@ -203,16 +260,21 @@ impl TextEngine {
 
         for line in lines {
             let mut pen_x = screen_origin[0] as f32;
-            let mut prev_ch: Option<char> = None;
+            let mut prev: Option<(FontSlot, char)> = None;
 
             for ch in line.chars() {
-                if let Some(prev) = prev_ch {
-                    if let Some(kern) = self.font(family).horizontal_kern(prev, ch, raster_px) {
-                        pen_x += kern * scale;
+                let slot = self.resolve_slot(family, ch);
+                if let Some((prev_slot, prev_ch)) = prev {
+                    if prev_slot == slot {
+                        if let Some(kern) =
+                            self.font_by_slot(slot).horizontal_kern(prev_ch, ch, raster_px)
+                        {
+                            pen_x += kern * scale;
+                        }
                     }
                 }
 
-                let cached = self.get_or_rasterize(family, ch, px_key);
+                let cached = self.get_or_rasterize(slot, ch, px_key);
                 let m = cached.metrics;
 
                 if m.width > 0 && m.height > 0 {
@@ -228,7 +290,7 @@ impl TextEngine {
                 }
 
                 pen_x += m.advance_width * scale;
-                prev_ch = Some(ch);
+                prev = Some((slot, ch));
             }
 
             pen_y += line_h * scale;
@@ -237,9 +299,9 @@ impl TextEngine {
         quads
     }
 
-    fn get_or_rasterize(&mut self, family: FontFamily, ch: char, px_key: u16) -> CachedGlyph {
+    fn get_or_rasterize(&mut self, slot: FontSlot, ch: char, px_key: u16) -> CachedGlyph {
         let key = GlyphKey {
-            family,
+            slot,
             ch,
             px: px_key,
         };
@@ -248,7 +310,7 @@ impl TextEngine {
             return *entry;
         }
 
-        let (metrics, bitmap) = self.font(family).rasterize(ch, px_key as f32);
+        let (metrics, bitmap) = self.font_by_slot(slot).rasterize(ch, px_key as f32);
         if metrics.width == 0 || metrics.height == 0 {
             let entry = CachedGlyph {
                 metrics,
@@ -358,7 +420,7 @@ impl TextEngine {
         // Pack taller glyphs first to minimize shelf waste.
         active_keys.sort_by(|a, b| b.px.cmp(&a.px));
         for k in active_keys {
-            let (metrics, bitmap) = self.font(k.family).rasterize(k.ch, k.px as f32);
+            let (metrics, bitmap) = self.font_by_slot(k.slot).rasterize(k.ch, k.px as f32);
             if metrics.width == 0 || metrics.height == 0 {
                 self.cache.insert(
                     k,
@@ -375,29 +437,43 @@ impl TextEngine {
     }
 }
 
-fn measure_single_line(font: &Font, line: &str, px: f32) -> f64 {
+fn measure_single_line(primary: &Font, fallback: &Font, line: &str, px: f32) -> f64 {
     let mut w = 0.0f64;
-    let mut prev: Option<char> = None;
+    let mut prev: Option<(bool, char)> = None;
     for ch in line.chars() {
-        if let Some(p) = prev {
-            if let Some(k) = font.horizontal_kern(p, ch, px) {
-                w += k as f64;
+        let use_fb = ch != ' '
+            && primary.lookup_glyph_index(ch) == 0
+            && fallback.lookup_glyph_index(ch) != 0;
+        let font = if use_fb { fallback } else { primary };
+        if let Some((prev_fb, p)) = prev {
+            if prev_fb == use_fb {
+                if let Some(k) = font.horizontal_kern(p, ch, px) {
+                    w += k as f64;
+                }
             }
         }
         w += font.metrics(ch, px).advance_width as f64;
-        prev = Some(ch);
+        prev = Some((use_fb, ch));
     }
     w
 }
 
-fn wrap_lines(font: &Font, text: &str, px: f32, max_width: Option<f64>) -> Vec<String> {
+fn wrap_lines(
+    primary: &Font,
+    fallback: &Font,
+    text: &str,
+    px: f32,
+    max_width: Option<f64>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     for raw_line in text.split('\n') {
         match max_width {
             None => lines.push(raw_line.to_string()),
             Some(limit) if limit <= 0.0 => lines.push(raw_line.to_string()),
             Some(limit) => {
-                if raw_line.is_empty() || measure_single_line(font, raw_line, px) <= limit {
+                if raw_line.is_empty()
+                    || measure_single_line(primary, fallback, raw_line, px) <= limit
+                {
                     lines.push(raw_line.to_string());
                     continue;
                 }
@@ -408,7 +484,9 @@ fn wrap_lines(font: &Font, text: &str, px: f32, max_width: Option<f64>) -> Vec<S
                     } else {
                         format!("{current} {word}")
                     };
-                    if !current.is_empty() && measure_single_line(font, &candidate, px) > limit {
+                    if !current.is_empty()
+                        && measure_single_line(primary, fallback, &candidate, px) > limit
+                    {
                         lines.push(current);
                         current = word.to_string();
                     } else {

@@ -824,10 +824,12 @@ def _replay_live_commands(
             )
         elif ty == "text":
             mw_raw = float(cmd.get("max_width", 0.0))  # type: ignore[arg-type]
+            fam = str(cmd.get("family", "sans"))
             scene.text(
                 float(cmd["x"]), float(cmd["y"]), str(cmd["text"]),  # type: ignore[arg-type]
                 font_size=float(cmd.get("size", 14.0)),  # type: ignore[arg-type]
                 color=_parse_hex(str(cmd.get("color", "#F8FAFC"))),
-                mono=(cmd.get("family") == "mono"),
+                mono=fam in ("mono", "mono_bold"),
+                bold=fam in ("sans_bold", "mono_bold"),
                 max_width=mw_raw if mw_raw > 0.0 else None,
             )

@@ -901,6 +901,11 @@ pub enum CanvasEvent {
         card_id: String,
         code: String,
     },
+    EdgeChanged {
+        from_id: String,
+        to_id: String,
+        added: bool,
+    },
     CanvasClick {
         world: [f64; 2],
         screen: [f64; 2],
@@ -976,6 +981,16 @@ impl CanvasEvent {
                 "{{\"type\":\"code_edit\",\"card_id\":{},\"code\":{}}}",
                 encode_json_string(card_id),
                 encode_json_string(code)
+            ),
+            Self::EdgeChanged {
+                from_id,
+                to_id,
+                added,
+            } => format!(
+                "{{\"type\":{},\"from_id\":{},\"to_id\":{}}}",
+                if *added { "\"edge_add\"" } else { "\"edge_remove\"" },
+                encode_json_string(from_id),
+                encode_json_string(to_id)
             ),
             Self::CanvasClick {
                 world,
@@ -1790,6 +1805,14 @@ impl CanvasHook for NotebookHook {
         self.send_event(&CanvasEvent::CodeEdit {
             card_id: card_id.to_string(),
             code: code.to_string(),
+        });
+    }
+
+    fn on_edge_changed(&mut self, from_id: &str, to_id: &str, added: bool) {
+        self.send_event(&CanvasEvent::EdgeChanged {
+            from_id: from_id.to_string(),
+            to_id: to_id.to_string(),
+            added,
         });
     }
 

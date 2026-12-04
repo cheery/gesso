@@ -446,3 +446,26 @@
 - **Learned:** Running a real 1,000-card benchmark with 250-card `CardGroup` clusters immediately uncovered an `O(groups * cards * group_size)` linear string-search bottleneck inside `CardGroup::compute_bounds` (`17.92 ms/frame` on just 9 visible Micro cards!). Switching `CardGroup::compute_bounds_and_count` to a `HashSet<&str>` lookup and reusing precomputed bounds via `emit_with_bounds` dropped Micro frame time from `17.92 ms` straight down to **`7.23 ms`**.
 - **Mistakes & mechanism:** First-pass `CardGroup::compute_bounds` scanned `self.card_ids.iter().any(...)` linearly inside a `for c in cards` loop and was invoked three times per group per frame in `emit_visible`. Mechanism: replaced with a single `O(N)` `compute_bounds_and_count` pass using `HashSet<&str>` + `emit_with_bounds`, enforced permanently by `spec018_example_3_thousand_card_60fps_benchmark_and_golden`'s strict `< 16.6 ms` hardware gate.
 - **Next:** All 20 milestones (`WRK-001` through `WRK-020`) are complete and verified. Ready to commit `WRK-020` and push `main` if desired!
+
+## 2026-12-04 — Standalone Readiness, Bold/Unicode Typography & Port-to-Port Wire Authoring (`WRK-021`)
+
+### Decisions
+
+- **DEC-025 — Add bundled `LiberationSans-Bold`/`LiberationMono-Bold` + automatic per-glyph `DejaVuSans` fallback in `TextEngine`, wire interactive `OutputPort -> InputPort` Bezier authoring through `SpatialWorkspace`/`CanvasHook`/`NotebookHook`, and align `v0.2.0` standalone lookup & docs**
+  - **Why:** Embedding `LiberationSans-Bold.ttf`, `LiberationMono-Bold.ttf`, and `DejaVuSans.ttf` (`assets/fonts/`) lets `TextEngine::resolve_slot` fall back per character whenever the primary Liberation font lacks a glyph (`lookup_glyph_index(ch) == 0`), eliminating `.notdef` tofu boxes for arrows (`→`, `←`), checkmarks (`✓`), warnings (`⚠`), Greek, and math symbols (`∑`, `≈`, `≤`, `≥`, `×`) while keeping exact Liberation ASCII metrics and zero new crates. Upgrading `CanvasCard` titles to `SansBold` and KPI values to `MonoBold` sharpens visual hierarchy at a glance. Exposing `CardHitZone::{InputPort, OutputPort}`, `WirePreview`, `SpatialWorkspace::connect_or_toggle_edge`, optional `"edges"` persistence in `WorkspaceLayoutSnapshot` (100% backwards-compatible with v1 JSON), and `CanvasHook::on_edge_changed` -> NDJSON `edge_add`/`edge_remove` turns static edges into direct spatial graph authoring across Rust and Python notebooks inside the single `wgpu::RenderPass`. Aligning root `Cargo.toml` to `0.2.0`, adding package-local and `PATH` resolution in `python/gesso/native.py` and `python/gesso/live.py`, verifying zero-warning `cargo doc --workspace --no-deps --offline`, and documenting standalone `drape` setup + `pip install -e ./python` in `README.md` prepares Gesso cleanly for real-world dogfooding.
+  - **Rejected:** Replacing Liberation entirely with DejaVuSans (changes existing ASCII glyph advance widths and breaks `CodeCursor`'s exact `LiberationMono` column geometry), adding external fontconfig/system-font discovery crates (breaks deterministic headless offline parity), or inventing a separate modal dialog to connect cards instead of direct port-to-port Bezier dragging.
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut`: **0 warnings (`v0.2.0`)**.
+- `cargo doc --workspace --no-deps --offline`: **0 warnings** across all 5 crates.
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release`: **76/76 Rust tests passed, 0 warnings** (`20` `gesso-core`, `3` `gesso-ffi`, `27` `gesso-layout`, `18` `gesso-taut`, `8` `gesso-window`), covering all 4 worked examples from `specs/019-standalone-polish-typography-and-wire-authoring.md` on both Intel Arc Vulkan (`Auto`) and Mesa `llvmpipe` (`SoftwareFallback`).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **13/13 Python tests passed** (including `bold=True` GPU PNG + SVG `font-weight="bold"`, `edge_add`/`edge_remove` notebook dispatch, and zero-third-party-import AST verification).
+- `python3 tools/gate.py`: **8/8 gates passed**.
+- Visually inspected rendered `wire_authoring_and_typography` PNG: bold card headers and mono KPI values, crisp `→`, `←`, `✓`, `⚠`, `∑`, `≈`, `≤`, `αβγ`, `×` glyphs with zero tofu, visible input/output port sockets, and glowing emerald snapped Bezier wire preview.
+
+### Kaizen
+
+- **Learned:** Per-glyph fallback via `fontdue::Font::lookup_glyph_index(ch) == 0` into a bundled `DejaVuSans` slot solves Unicode symbol coverage across both `measure_text` and `layout_screen_glyphs` in ~15 lines of code without perturbing existing ASCII layout metrics or glyph-atlas eviction.
+- **Mistakes & mechanism:** Backticked hypothetical `_lib` and `_bin` directory names with trailing slashes in `specs/019-standalone-polish-typography-and-wire-authoring.md` triggered `tools/gate.py`'s `path_references` check (same pattern noted earlier). Mechanism: removed trailing slashes from non-existent placeholder directory names in spec prose and verified `8/8` green gates.
+- **Next:** Ready to commit `WRK-021` (`v0.2.0` standalone polish), then pause feature work for Henri's real-world dogfooding sprint.

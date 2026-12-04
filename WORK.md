@@ -4,13 +4,19 @@
 
 ## Now
 
-*(Empty — all planned v0.2 milestones `WRK-001` through `WRK-020` complete.)*
+*(Empty — ready for Henri's real-world dogfooding sprint.)*
 
 ## Next
 
-*(Queue empty — ready to commit `WRK-020` and plan the next phase.)*
+*(Queue empty — ready to capture real-world dogfooding notes into `FIXME.md` and `WORK.md`.)*
 
 ## Done
+
+### WRK-021 — Standalone readiness, bold/Unicode symbol typography & interactive port-to-port wire authoring
+- **Because:** Preparing Gesso `v0.2.0` for daily-driver dogfooding and standalone installation benefits from bold/Unicode symbol font fallback (no `.notdef` tofu boxes for `→`/`✓`/`⚠`/math), visual port-to-port Bezier wire authoring, and standalone wheel/binary resolution.
+- **Postcondition:** `gesso-core` supports `SansBold`/`MonoBold` + automatic `DejaVuSans` symbol fallback across GPU and SVG, `gesso-layout` + `gesso-window` support interactive `OutputPort -> InputPort` wire dragging with live preview and Python `edge_add`/`edge_remove` events, workspace version is `0.2.0` with clean `cargo doc`, and all Rust, Python, and gate tests pass with visual PNG inspection.
+- **Spec:** `specs/019-standalone-polish-typography-and-wire-authoring.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut` (0 warnings, `v0.2.0`), `cargo doc --workspace --no-deps --offline` (0 warnings), `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release` (76/76 Rust tests passed, covering all 4 SPEC-019 worked examples: `SansBold`/`MonoBold` + `DejaVuSans` automatic Unicode fallback for `→`, `✓`, `⚠`, `∑`, `≈`, `≤`, `≥`, Greek + SVG `font-weight="bold"`, `OutputPort`/`InputPort` hit-testing + `connect_or_toggle_edge` self-loop guard & toggle + optional `"edges"` JSON persistence backwards-compatible with v1 snapshots, and Intel Arc Vulkan + Mesa `llvmpipe` golden renders), `python3 -m unittest discover -s python/tests -v` (13/13 Python tests passed including `bold=True` SVG/PNG, `edge_add`/`edge_remove` notebook events, and standalone lookup), `python3 tools/gate.py` (8/8 passed), and visual inspection of rendered `wire_authoring_and_typography` PNG. Bundled `LiberationSans-Bold.ttf`, `LiberationMono-Bold.ttf`, and `DejaVuSans.ttf` in `assets/fonts/`; upgraded `CanvasCard` titles to `SansBold` and KPI values to `MonoBold`; wired interactive port-to-port Bezier wire dragging (`DragMode::ConnectEdge`, live snapping preview, `CanvasHook::on_edge_changed`, and NDJSON `edge_add`/`edge_remove`) across `gesso-layout`, `gesso-window`, and `python/gesso/`; aligned workspace version to `0.2.0`; enhanced standalone `_lib`/`_bin`/`PATH` resolution in `python/gesso/native.py` and `python/gesso/live.py`; and updated `README.md` with standalone `drape` setup and `pip install -e ./python`.
 
 ### WRK-020 — 1,000+ card scale (spatial grid index + SDF instancing), Python packaging & root README
 - **Because:** Sustaining 60 FPS across 1,000+ card canvases requires sub-linear spatial indexing and instanced GPU draw submission, and clean packaging plus a visual root README makes Gesso directly installable and discoverable.

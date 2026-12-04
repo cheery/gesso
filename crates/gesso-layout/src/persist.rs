@@ -10,7 +10,7 @@ use std::path::Path;
 
 use gesso_core::{Camera2D, Color, WorldRect};
 
-use crate::card::SpatialWorkspace;
+use crate::card::{CanvasEdge, SpatialWorkspace};
 use crate::edit::{CardGroup, GROUP_DEFAULT_PADDING};
 
 pub const LAYOUT_SNAPSHOT_VERSION: u32 = 1;
@@ -43,11 +43,20 @@ pub struct CardGroupEntry {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct EdgeLayoutEntry {
+    pub from_id: String,
+    pub to_id: String,
+    pub color_hex: String,
+    pub thickness: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceLayoutSnapshot {
     pub version: u32,
     pub camera: CameraLayoutEntry,
     pub cards: Vec<CardLayoutEntry>,
     pub groups: Vec<CardGroupEntry>,
+    pub edges: Vec<EdgeLayoutEntry>,
 }
 
 impl WorkspaceLayoutSnapshot {
@@ -74,6 +83,20 @@ impl WorkspaceLayoutSnapshot {
                 padding: g.padding,
             })
             .collect();
+        let edges = workspace
+            .edges
+            .iter()
+            .filter_map(|e| {
+                let from_id = workspace.cards.get(e.from)?.id.clone();
+                let to_id = workspace.cards.get(e.to)?.id.clone();
+                Some(EdgeLayoutEntry {
+                    from_id,
+                    to_id,
+                    color_hex: format!("#{:02X}{:02X}{:02X}", e.color.r, e.color.g, e.color.b),
+                    thickness: e.thickness,
+                })
+            })
+            .collect();
         Self {
             version: LAYOUT_SNAPSHOT_VERSION,
             camera: CameraLayoutEntry {
@@ -83,12 +106,15 @@ impl WorkspaceLayoutSnapshot {
             },
             cards,
             groups,
+            edges,
         }
     }
 
     /// Encode this snapshot as formatted UTF-8 JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(256 + self.cards.len() * 96 + self.groups.len() * 128);
+        let mut out = String::with_capacity(
+            256 + self.cards.len() * 96 + self.groups.len() * 128 + self.edges.len() * 88,
+        );
         let _ = writeln!(out, "{{");
         let _ = writeln!(out, "  \"version\": {},", self.version);
         let _ = writeln!(
@@ -112,10 +138,14 @@ impl WorkspaceLayoutSnapshot {
                 comma,
             );
         }
-        if self.groups.is_empty() {
-            let _ = writeln!(out, "  ]");
-        } else {
-            let _ = writeln!(out, "  ],");
+        let has_groups = !self.groups.is_empty();
+        let has_edges = !self.edges.is_empty();
+        let _ = writeln!(
+            out,
+            "  ]{}",
+            if has_groups || has_edges { "," } else { "" }
+        );
+        if has_groups {
             let _ = writeln!(out, "  \"groups\": [");
             for (i, g) in self.groups.iter().enumerate() {
                 let comma = if i + 1 < self.groups.len() { "," } else { "" };
@@ -128,6 +158,22 @@ impl WorkspaceLayoutSnapshot {
                     encode_json_string(&g.accent_hex),
                     format_json_f64(g.padding),
                     ids.join(", "),
+                    comma,
+                );
+            }
+            let _ = writeln!(out, "  ]{}", if has_edges { "," } else { "" });
+        }
+        if has_edges {
+            let _ = writeln!(out, "  \"edges\": [");
+            for (i, e) in self.edges.iter().enumerate() {
+                let comma = if i + 1 < self.edges.len() { "," } else { "" };
+                let _ = writeln!(
+                    out,
+                    "    {{ \"from_id\": {}, \"to_id\": {}, \"color\": {}, \"thickness\": {} }}{}",
+                    encode_json_string(&e.from_id),
+                    encode_json_string(&e.to_id),
+                    encode_json_string(&e.color_hex),
+                    format_json_f64(e.thickness),
                     comma,
                 );
             }
@@ -252,11 +298,43 @@ impl WorkspaceLayoutSnapshot {
             }
         }
 
+        let mut edges = Vec::new();
+        if let Some(edges_arr) = obj.get("edges").and_then(JsonValue::as_array) {
+            for (idx, item) in edges_arr.iter().enumerate() {
+                let e_obj = item
+                    .as_object()
+                    .ok_or_else(|| format!("edges[{idx}] must be a JSON object"))?;
+                let Some(from_id) = e_obj.get("from_id").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let Some(to_id) = e_obj.get("to_id").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let color_hex = e_obj
+                    .get("color")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("#38BDF8")
+                    .to_string();
+                let thickness = e_obj
+                    .get("thickness")
+                    .and_then(JsonValue::as_f64)
+                    .unwrap_or(2.5)
+                    .max(0.5);
+                edges.push(EdgeLayoutEntry {
+                    from_id: from_id.to_string(),
+                    to_id: to_id.to_string(),
+                    color_hex,
+                    thickness,
+                });
+            }
+        }
+
         Ok(Self {
             version,
             camera,
             cards,
             groups,
+            edges,
         })
     }
 
@@ -314,6 +392,33 @@ impl WorkspaceLayoutSnapshot {
                     group
                 })
                 .collect();
+        }
+
+        if !self.edges.is_empty() {
+            let idx_by_id: BTreeMap<&str, usize> = workspace
+                .cards
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.id.as_str(), i))
+                .collect();
+            let mut restored_edges = Vec::new();
+            for e in &self.edges {
+                if let (Some(&from), Some(&to)) = (
+                    idx_by_id.get(e.from_id.as_str()),
+                    idx_by_id.get(e.to_id.as_str()),
+                ) {
+                    if from != to {
+                        restored_edges.push(CanvasEdge {
+                            from,
+                            to,
+                            color: parse_hex_rgb(&e.color_hex)
+                                .unwrap_or_else(|| Color::from_hex(0x38BDF8)),
+                            thickness: e.thickness.max(0.5),
+                        });
+                    }
+                }
+            }
+            workspace.edges = restored_edges;
         }
 
         Ok(Camera2D::new(

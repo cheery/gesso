@@ -22,6 +22,8 @@ ADAPTER_SOFTWARE_FALLBACK = 1
 
 FONT_SANS = 0
 FONT_MONO = 1
+FONT_SANS_BOLD = 2
+FONT_MONO_BOLD = 3
 
 IMAGE_FILTER_LINEAR = 0
 IMAGE_FILTER_NEAREST = 1
@@ -130,9 +132,11 @@ def find_library_path() -> Path:
             return p
         raise FileNotFoundError(f"GESSO_FFI_LIB does not exist: {p}")
 
-    repo_root = Path(__file__).resolve().parent.parent.parent
+    pkg_dir = Path(__file__).resolve().parent
+    repo_root = pkg_dir.parent.parent
     lib_name = _default_lib_name()
     candidates = [
+        pkg_dir / "_lib" / lib_name,
         repo_root / "target" / "release" / lib_name,
         repo_root / "target" / "debug" / lib_name,
     ]
@@ -528,9 +532,17 @@ class Scene:
         font_size: float = 14.0,
         color: Color = Color.from_hex(0xF8FAFC),
         mono: bool = False,
+        bold: bool = False,
         max_width: float | None = None,
     ) -> None:
-        fam = FONT_MONO if mono else FONT_SANS
+        if mono and bold:
+            fam, fam_name = FONT_MONO_BOLD, "mono_bold"
+        elif mono:
+            fam, fam_name = FONT_MONO, "mono"
+        elif bold:
+            fam, fam_name = FONT_SANS_BOLD, "sans_bold"
+        else:
+            fam, fam_name = FONT_SANS, "sans"
         mw = float(max_width) if max_width is not None else 0.0
         _check(
             self._lib,
@@ -542,7 +554,7 @@ class Scene:
         self._live_commands.append({
             "type": "text",
             "x": float(x), "y": float(y), "text": text,
-            "family": "mono" if mono else "sans",
+            "family": fam_name,
             "size": float(font_size), "color": color.to_hex(), "max_width": mw,
         })
 
@@ -970,9 +982,17 @@ class Renderer:
         *,
         font_size: float = 14.0,
         mono: bool = False,
+        bold: bool = False,
         max_width: float | None = None,
     ) -> tuple[float, float]:
-        fam = FONT_MONO if mono else FONT_SANS
+        if mono and bold:
+            fam = FONT_MONO_BOLD
+        elif mono:
+            fam = FONT_MONO
+        elif bold:
+            fam = FONT_SANS_BOLD
+        else:
+            fam = FONT_SANS
         mw = float(max_width) if max_width is not None else 0.0
         w = ctypes.c_double()
         h = ctypes.c_double()

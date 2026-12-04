@@ -354,9 +354,17 @@ pub fn export_scene_svg(scene: &Scene, camera: &Camera2D, viewport: Viewport) ->
                 if font_px < 1.5 {
                     continue;
                 }
-                let fam = match c.family {
-                    FontFamily::Sans => "Liberation Sans, sans-serif",
-                    FontFamily::Mono => "Liberation Mono, monospace",
+                let (fam, weight_attr) = match c.family {
+                    FontFamily::Sans => ("Liberation Sans, DejaVu Sans, sans-serif", ""),
+                    FontFamily::Mono => ("Liberation Mono, DejaVu Sans Mono, monospace", ""),
+                    FontFamily::SansBold => (
+                        "Liberation Sans, DejaVu Sans, sans-serif",
+                        " font-weight=\"bold\"",
+                    ),
+                    FontFamily::MonoBold => (
+                        "Liberation Mono, DejaVu Sans Mono, monospace",
+                        " font-weight=\"bold\"",
+                    ),
                 };
                 let baseline_y = sp[1] + font_px * 0.82;
                 let line_step = font_px * 1.25;
@@ -364,7 +372,7 @@ pub fn export_scene_svg(scene: &Scene, camera: &Camera2D, viewport: Viewport) ->
                 if lines.len() == 1 {
                     let _ = writeln!(
                         body,
-                        "  <text x=\"{:.2}\" y=\"{baseline_y:.2}\" font-family=\"{fam}\" font-size=\"{font_px:.2}\" fill=\"{}\"{}>{}</text>",
+                        "  <text x=\"{:.2}\" y=\"{baseline_y:.2}\" font-family=\"{fam}\"{weight_attr} font-size=\"{font_px:.2}\" fill=\"{}\"{}>{}</text>",
                         sp[0],
                         hex_rgb(c.color),
                         opacity_attr("fill-opacity", c.color.a),
@@ -373,7 +381,7 @@ pub fn export_scene_svg(scene: &Scene, camera: &Camera2D, viewport: Viewport) ->
                 } else {
                     let _ = write!(
                         body,
-                        "  <text x=\"{:.2}\" y=\"{baseline_y:.2}\" font-family=\"{fam}\" font-size=\"{font_px:.2}\" fill=\"{}\"{}>",
+                        "  <text x=\"{:.2}\" y=\"{baseline_y:.2}\" font-family=\"{fam}\"{weight_attr} font-size=\"{font_px:.2}\" fill=\"{}\"{}>",
                         sp[0],
                         hex_rgb(c.color),
                         opacity_attr("fill-opacity", c.color.a),

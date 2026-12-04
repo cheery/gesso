@@ -22,6 +22,8 @@ pub enum ImageFilter {
 pub enum FontFamily {
     Sans,
     Mono,
+    SansBold,
+    MonoBold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

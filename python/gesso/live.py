@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,7 @@ from .notebook import Notebook
 
 
 def find_watch_binary() -> Path:
-    """Locate the compiled `gesso_watch` binary (`GESSO_WATCH_BIN` or `target/{release,debug}`)."""
+    """Locate the compiled `gesso_watch` binary (`GESSO_WATCH_BIN`, bundled `_bin/`, `target/`, or `PATH`)."""
     env = os.environ.get("GESSO_WATCH_BIN")
     if env:
         p = Path(env)
@@ -23,12 +24,20 @@ def find_watch_binary() -> Path:
             return p
         raise FileNotFoundError(f"GESSO_WATCH_BIN does not exist: {p}")
 
-    repo_root = Path(__file__).resolve().parent.parent.parent
+    pkg_dir = Path(__file__).resolve().parent
+    repo_root = pkg_dir.parent.parent
     exe_name = "gesso_watch.exe" if os.name == "nt" else "gesso_watch"
-    for profile in ("release", "debug"):
-        cand = repo_root / "target" / profile / exe_name
+    candidates = [
+        pkg_dir / "_bin" / exe_name,
+        repo_root / "target" / "release" / exe_name,
+        repo_root / "target" / "debug" / exe_name,
+    ]
+    for cand in candidates:
         if cand.is_file():
             return cand
+    on_path = shutil.which(exe_name)
+    if on_path:
+        return Path(on_path)
     raise FileNotFoundError(
         "Could not locate `gesso_watch`; build with "
         "`cargo build --release -p gesso-window --bin gesso_watch`"

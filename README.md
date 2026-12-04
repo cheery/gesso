@@ -52,9 +52,14 @@ flowchart LR
 
 ## Quickstart
 
-### 1. Verify Everything Headlessly (Rust + Python + Structural Gates)
+### 1. Standalone Setup & Headless Verification (Rust + Python + Gates)
+
+Gesso links sibling `drape-core` (`../drape/rust/drape-core`) for sub-millisecond card layout:
 
 ```bash
+# Clone sibling drape alongside gesso (if not already present)
+git clone https://github.com/cheery/drape.git ../drape
+
 # Structural & architectural boundary gates (< 0.1s)
 python3 tools/gate.py
 
@@ -62,6 +67,9 @@ python3 tools/gate.py
 WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut
 WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release
 WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v
+
+# Optional: editable Python install (`gesso-watch` console script, zero third-party deps)
+pip install --no-build-isolation -e ./python
 ```
 
 ### 2. Interactive Desktop Apps (Wayland / X11)
@@ -120,6 +128,7 @@ See [python/examples/README.md](python/examples/README.md) for curated examples 
 | Card search / Minimap / Export PNG+SVG | `/` or `Ctrl+K` / `M` / `Ctrl+S` |
 | Multi-select & Marquee | `Shift+Click` cards, `Shift+Drag` empty canvas, `Ctrl+A` |
 | Card Groups & Alignment Snapping | `Ctrl+G` (group), `Ctrl+Shift+G` (ungroup), drag group header, hold `Alt` to bypass snap |
+| Port-to-Port Bezier Wire Authoring | Drag from a card's right output port socket to another card's input port (toggles edge) |
 | Live Code Pane (`Micro`) | Click code to edit, `Shift+Arrows`/drag to select, `Ctrl+C`/`X`/`V`, `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) |
 | HiDPI Overlay UI Scale / Pause shaders | `,` / `.` (`F1`/`F2`, `[`/`]`, `0` reset) / `Space` |
 
@@ -142,5 +151,5 @@ Measured via `spec018_example_3_thousand_card_60fps_benchmark_and_golden` (inclu
 
 - [docs/charter.md](docs/charter.md) — Founding thesis, scope boundaries, and known blind spots.
 - [docs/gates.md](docs/gates.md) — Sub-second mechanical gates and declared blind spots.
-- [specs/](specs/) — Spec-before-code contracts (`specs/001-architecture-and-headless-spike.md` through `specs/018-scale-instancing-packaging-and-readme.md`).
+- [specs/](specs/) — Spec-before-code contracts (`specs/001-architecture-and-headless-spike.md` through `specs/019-standalone-polish-typography-and-wire-authoring.md`).
 - [WORK.md](WORK.md), [FIXME.md](FIXME.md), [JOURNAL.md](JOURNAL.md) — WIP-1 queue, defect ledger, and architectural decision log.

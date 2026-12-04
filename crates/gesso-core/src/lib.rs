@@ -1321,4 +1321,74 @@ fn gesso_fragment(_uv: vec2<f32>, _local_px: vec2<f32>, _u: GessoUniforms) -> ve
             );
         }
     }
+
+    /// SPEC-019 Example 1: Bold fonts (`SansBold`/`MonoBold`), automatic `DejaVuSans` Unicode
+    /// symbol fallback (`→ ✓ ⚠ ∑ ≈ ≤ ≥`), and SVG `font-weight="bold"` parity.
+    #[test]
+    fn spec019_example_1_bold_fonts_unicode_fallback_and_svg() {
+        let mut te = TextEngine::new();
+        te.begin_frame();
+
+        let symbols = "→ ✓ ⚠ ∑ ≈ ≤ ≥";
+        let [sw, sh] = te.measure_text(symbols, FontFamily::Sans, 24.0, None);
+        assert!(sw > 80.0 && sh > 20.0, "Unicode symbols must measure non-zero: {sw:.1}x{sh:.1}");
+
+        let quads = te.layout_screen_glyphs(symbols, FontFamily::Mono, [10.0, 10.0], 24.0, 1.0, None);
+        assert_eq!(
+            quads.len(),
+            7,
+            "all 7 non-space Unicode symbols must rasterize via DejaVuSans fallback"
+        );
+        for q in &quads {
+            assert!(q.w > 2.0 && q.h > 2.0, "symbol glyph must have non-zero bitmap: {q:?}");
+        }
+
+        let vp = Viewport::new(420, 180);
+        let cam = Camera2D::new([210.0, 90.0], 1.0);
+        let mut scene_reg = Scene::new(Color::from_hex(0x0B1020));
+        scene_reg.push_text([20.0, 40.0], "Gesso Engine", FontFamily::Sans, 32.0, Color::from_hex(0xF8FAFC), None);
+        scene_reg.push_text([20.0, 100.0], symbols, FontFamily::Mono, 24.0, Color::from_hex(0x38BDF8), None);
+
+        let mut scene_bold = Scene::new(Color::from_hex(0x0B1020));
+        scene_bold.push_text([20.0, 40.0], "Gesso Engine", FontFamily::SansBold, 32.0, Color::from_hex(0xF8FAFC), None);
+        scene_bold.push_text([20.0, 100.0], "0.2.0", FontFamily::MonoBold, 24.0, Color::from_hex(0x22C55E), None);
+
+        let svg = export_scene_svg(&scene_bold, &cam, vp);
+        assert!(svg.contains("font-weight=\"bold\""), "SVG must emit font-weight=bold");
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let f_reg = renderer.render(&scene_reg, &cam, vp).unwrap();
+            let f_bold = renderer.render(&scene_bold, &cam, vp).unwrap();
+
+            let count_bright = |f: &RenderedFrame, y0: u32, y1: u32| -> usize {
+                let mut n = 0usize;
+                for y in y0..y1 {
+                    for x in 15..380 {
+                        let [r, g, b, _] = f.pixel(x, y);
+                        if r > 120 || g > 120 || b > 140 {
+                            n += 1;
+                        }
+                    }
+                }
+                n
+            };
+            let reg_ink = count_bright(&f_reg, 30, 85);
+            let bold_ink = count_bright(&f_bold, 30, 85);
+            let sym_ink = count_bright(&f_reg, 95, 145);
+            assert!(
+                bold_ink > reg_ink,
+                "Adapter {:?}: SansBold ink ({bold_ink}) must exceed regular Sans ink ({reg_ink})",
+                renderer.adapter_summary()
+            );
+            assert!(
+                sym_ink > 180,
+                "Adapter {:?}: Unicode fallback symbols must render visible ink, got {sym_ink}",
+                renderer.adapter_summary()
+            );
+        }
+    }
 }

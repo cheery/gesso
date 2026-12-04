@@ -178,6 +178,11 @@ impl HeadlessRenderer {
         self.pipeline.last_frame_stats()
     }
 
+    /// Expose mutable pipeline, device, and queue handles for hooks that upload live GPU resources.
+    pub fn pipeline_parts_mut(&mut self) -> (&mut GessoPipeline, &wgpu::Device, &wgpu::Queue) {
+        (&mut self.pipeline, &self.device, &self.queue)
+    }
+
     pub fn measure_text(
         &self,
         text: &str,

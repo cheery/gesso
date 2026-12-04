@@ -571,6 +571,19 @@ impl CanvasCard {
         Some(outcome)
     }
 
+    /// Preserve a previously compiled live WGSL `ShaderId` across hot-reloads or notebook scene updates,
+    /// avoiding redundant GPU recompilation and blank banner flashes when `code_lines` are unchanged.
+    pub fn preserve_compiled_shader_from(&mut self, prev: &CanvasCard) {
+        if self.live_shader_editor && prev.live_shader_editor && prev.shader_id.is_some() {
+            self.shader_id = prev.shader_id;
+            self.owns_shader = prev.owns_shader;
+            if self.code_lines == prev.code_lines {
+                self.shader_dirty = false;
+                self.shader_error = prev.shader_error.clone();
+            }
+        }
+    }
+
     fn effective_status_label(&self) -> &'static str {
         if self.live_shader_editor {
             if self.shader_error.is_some() {

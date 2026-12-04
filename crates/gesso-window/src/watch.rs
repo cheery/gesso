@@ -11,19 +11,22 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 use gesso_core::{
-    AdapterPreference, Camera2D, Color, DrawCmd, FontFamily, HeadlessRenderer, Scene, ShaderId,
-    SparklineSeries, Viewport, WorldRect, write_scene_svg,
+    AdapterPreference, Camera2D, Color, DrawCmd, FontFamily, HeadlessRenderer, ImageId,
+    ImageRectCmd, LinearGradientRectCmd, Scene, ShaderId, ShaderRectCmd, SparklineChartCmd,
+    SparklineSeries, VectorPathCmd, Viewport, WorldRect, write_scene_svg,
 };
 use gesso_layout::{
     CanvasCard, CanvasEdge, CardMetric, CardStatus, DrapeLayoutEngine, JsonValue, SpatialWorkspace,
     parse_json,
 };
 
+use crate::notebook::{NotebookWidget, parse_widgets_json};
 use crate::{CanvasHook, hud_bar_screen_rect};
 
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Parsed live canvas document produced by `python3 -m gesso._eval_script` or a JSON snapshot.
+/// Parsed live canvas document produced by `python3 -m gesso._eval_script`, a JSON snapshot,
+/// or a bidirectional `NotebookHook` (`SPEC-016`).
 #[derive(Debug, Clone)]
 pub struct LiveCanvasDoc {
     pub title: Option<String>,
@@ -32,6 +35,7 @@ pub struct LiveCanvasDoc {
     pub cards: Vec<CanvasCard>,
     pub edges: Vec<CanvasEdge>,
     pub extra_commands: Vec<DrawCmd>,
+    pub widgets: Vec<NotebookWidget>,
 }
 
 /// Source monitored by `PythonWatchHook`: either a live `.py` script or a static `.json` snapshot.
@@ -225,9 +229,13 @@ impl CanvasHook for PythonWatchHook {
     fn needs_periodic_tick(&self) -> bool {
         true
     }
+
+    fn background_color(&self) -> Option<Color> {
+        Some(self.background)
+    }
 }
 
-fn emit_reload_error_banner(
+pub(crate) fn emit_reload_error_banner(
     scene: &mut Scene,
     camera: &Camera2D,
     vp: Viewport,
@@ -288,7 +296,7 @@ fn emit_reload_error_banner(
     scene.pop_clip();
 }
 
-fn apply_doc_preserving_geometry(
+pub(crate) fn apply_doc_preserving_geometry(
     workspace: &mut SpatialWorkspace,
     doc: LiveCanvasDoc,
     status_shader: Option<ShaderId>,
@@ -297,10 +305,10 @@ fn apply_doc_preserving_geometry(
     initial_camera_out: &mut Option<Camera2D>,
     title_out: &mut Option<String>,
 ) {
-    let prev_rects: HashMap<String, WorldRect> = workspace
+    let prev_cards: HashMap<String, CanvasCard> = workspace
         .cards
         .iter()
-        .map(|c| (c.id.clone(), c.rect))
+        .map(|c| (c.id.clone(), c.clone()))
         .collect();
     let prev_selected_id = workspace
         .selected_card
@@ -309,8 +317,9 @@ fn apply_doc_preserving_geometry(
 
     let mut new_cards = doc.cards;
     for card in &mut new_cards {
-        if let Some(&saved_rect) = prev_rects.get(&card.id) {
-            card.rect = saved_rect;
+        if let Some(prev) = prev_cards.get(&card.id) {
+            card.rect = prev.rect;
+            card.preserve_compiled_shader_from(prev);
         }
         if !card.live_shader_editor && card.shader_id.is_none() {
             card.shader_id = status_shader;
@@ -333,7 +342,7 @@ fn apply_doc_preserving_geometry(
     }
 }
 
-fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+pub(crate) fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta.modified().ok()?;
     Some((mtime, meta.len()))
@@ -386,7 +395,7 @@ fn eval_watch_source(source: &WatchSource) -> Result<LiveCanvasDoc, String> {
     parse_live_canvas_doc(&json_text)
 }
 
-fn locate_repo_python_dir() -> Option<PathBuf> {
+pub(crate) fn locate_repo_python_dir() -> Option<PathBuf> {
     let cwd_py = PathBuf::from("python");
     if cwd_py.join("gesso").is_dir() {
         return Some(cwd_py);
@@ -407,9 +416,13 @@ fn condense_python_error(raw: &str) -> String {
     }
 }
 
-/// Parse a `LiveCanvasDoc` from JSON emitted by `python3 -m gesso._eval_script`.
+/// Parse a `LiveCanvasDoc` from JSON emitted by `python3 -m gesso._eval_script` or a live notebook.
 pub fn parse_live_canvas_doc(json_str: &str) -> Result<LiveCanvasDoc, String> {
     let root = parse_json(json_str)?;
+    parse_live_canvas_doc_value(&root)
+}
+
+pub(crate) fn parse_live_canvas_doc_value(root: &JsonValue) -> Result<LiveCanvasDoc, String> {
     let obj = root
         .as_object()
         .ok_or_else(|| "live canvas payload must be a JSON object".to_string())?;
@@ -565,14 +578,19 @@ pub fn parse_live_canvas_doc(json_str: &str) -> Result<LiveCanvasDoc, String> {
         }
     }
 
-    let mut extra_commands = Vec::new();
+    let mut temp_scene = Scene::new(background);
     if let Some(arr) = obj.get("commands").and_then(JsonValue::as_array) {
         for item in arr {
-            if let Some(cmd) = parse_scene_cmd(item) {
-                extra_commands.push(cmd);
-            }
+            parse_scene_cmd_into(item, &mut temp_scene);
         }
     }
+    let extra_commands = temp_scene.commands;
+
+    let widgets = obj
+        .get("widgets")
+        .and_then(JsonValue::as_array)
+        .map(|arr| parse_widgets_json(arr))
+        .unwrap_or_default();
 
     Ok(LiveCanvasDoc {
         title,
@@ -581,119 +599,381 @@ pub fn parse_live_canvas_doc(json_str: &str) -> Result<LiveCanvasDoc, String> {
         cards,
         edges,
         extra_commands,
+        widgets,
     })
 }
 
-fn parse_scene_cmd(val: &JsonValue) -> Option<DrawCmd> {
-    let o = val.as_object()?;
-    let ty = o.get("type")?.as_str()?;
+fn parse_scene_cmd_into(val: &JsonValue, scene: &mut Scene) {
+    let Some(o) = val.as_object() else { return };
+    let Some(ty) = o.get("type").and_then(JsonValue::as_str) else {
+        return;
+    };
+    let req_f64 = |k: &str| o.get(k).and_then(JsonValue::as_f64);
     match ty {
-        "rounded_rect" => Some(DrawCmd::RoundedRect(gesso_core::RoundedRectCmd {
-            rect: WorldRect::new(
-                o.get("x")?.as_f64()?,
-                o.get("y")?.as_f64()?,
-                o.get("w")?.as_f64()?,
-                o.get("h")?.as_f64()?,
-            ),
-            corner_radius: o.get("r").and_then(JsonValue::as_f64).unwrap_or(0.0).max(0.0),
-            fill: o
-                .get("fill")
-                .and_then(JsonValue::as_str)
-                .and_then(parse_hex_color)
-                .unwrap_or(Color::TRANSPARENT),
-            border_width: o
-                .get("bw")
-                .and_then(JsonValue::as_f64)
-                .unwrap_or(0.0)
-                .max(0.0),
-            border_color: o
-                .get("border")
-                .and_then(JsonValue::as_str)
-                .and_then(parse_hex_color)
-                .unwrap_or(Color::TRANSPARENT),
-        })),
-        "drop_shadow" => Some(DrawCmd::DropShadow(gesso_core::DropShadowCmd {
-            rect: WorldRect::new(
-                o.get("x")?.as_f64()?,
-                o.get("y")?.as_f64()?,
-                o.get("w")?.as_f64()?,
-                o.get("h")?.as_f64()?,
-            ),
-            corner_radius: o.get("r").and_then(JsonValue::as_f64).unwrap_or(0.0).max(0.0),
-            offset: [
-                o.get("ox").and_then(JsonValue::as_f64).unwrap_or(0.0),
-                o.get("oy").and_then(JsonValue::as_f64).unwrap_or(8.0),
-            ],
-            blur_radius: o
-                .get("blur")
-                .and_then(JsonValue::as_f64)
-                .unwrap_or(16.0)
-                .max(0.0),
-            spread: o.get("spread").and_then(JsonValue::as_f64).unwrap_or(0.0),
-            color: o
-                .get("color")
-                .and_then(JsonValue::as_str)
-                .and_then(parse_hex_color)
-                .unwrap_or_else(|| Color::rgba(0, 0, 0, 128)),
-        })),
+        "rounded_rect" => {
+            let (Some(x), Some(y), Some(w), Some(h)) =
+                (req_f64("x"), req_f64("y"), req_f64("w"), req_f64("h"))
+            else {
+                return;
+            };
+            scene.commands.push(DrawCmd::RoundedRect(gesso_core::RoundedRectCmd {
+                rect: WorldRect::new(x, y, w, h),
+                corner_radius: req_f64("r").unwrap_or(0.0).max(0.0),
+                fill: o
+                    .get("fill")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or(Color::TRANSPARENT),
+                border_width: req_f64("bw").unwrap_or(0.0).max(0.0),
+                border_color: o
+                    .get("border")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or(Color::TRANSPARENT),
+            }));
+        }
+        "drop_shadow" => {
+            let (Some(x), Some(y), Some(w), Some(h)) =
+                (req_f64("x"), req_f64("y"), req_f64("w"), req_f64("h"))
+            else {
+                return;
+            };
+            scene.commands.push(DrawCmd::DropShadow(gesso_core::DropShadowCmd {
+                rect: WorldRect::new(x, y, w, h),
+                corner_radius: req_f64("r").unwrap_or(0.0).max(0.0),
+                offset: [req_f64("ox").unwrap_or(0.0), req_f64("oy").unwrap_or(8.0)],
+                blur_radius: req_f64("blur").unwrap_or(16.0).max(0.0),
+                spread: req_f64("spread").unwrap_or(0.0),
+                color: o
+                    .get("color")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or_else(|| Color::rgba(0, 0, 0, 128)),
+            }));
+        }
         "bezier" => {
             let pt = |k: &str| -> Option<[f64; 2]> {
                 let a = o.get(k)?.as_array()?;
                 Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
             };
-            Some(DrawCmd::CubicBezier(gesso_core::CubicBezierCmd {
-                p0: pt("p0")?,
-                p1: pt("p1")?,
-                p2: pt("p2")?,
-                p3: pt("p3")?,
-                thickness: o
-                    .get("thickness")
-                    .and_then(JsonValue::as_f64)
-                    .unwrap_or(2.5)
-                    .max(0.5),
+            let (Some(p0), Some(p1), Some(p2), Some(p3)) =
+                (pt("p0"), pt("p1"), pt("p2"), pt("p3"))
+            else {
+                return;
+            };
+            scene.commands.push(DrawCmd::CubicBezier(gesso_core::CubicBezierCmd {
+                p0,
+                p1,
+                p2,
+                p3,
+                thickness: req_f64("thickness").unwrap_or(2.5).max(0.5),
                 color: o
                     .get("color")
                     .and_then(JsonValue::as_str)
                     .and_then(parse_hex_color)
                     .unwrap_or_else(|| Color::from_hex(0x38BDF8)),
-                arrow_end: o
-                    .get("arrow")
-                    .and_then(JsonValue::as_f64)
-                    .unwrap_or(0.0)
-                    .max(0.0),
-            }))
+                arrow_end: req_f64("arrow").unwrap_or(0.0).max(0.0),
+            }));
         }
         "text" => {
+            let (Some(x), Some(y), Some(text)) = (
+                req_f64("x"),
+                req_f64("y"),
+                o.get("text").and_then(JsonValue::as_str),
+            ) else {
+                return;
+            };
             let fam = match o.get("family").and_then(JsonValue::as_str).unwrap_or("sans") {
                 "mono" => FontFamily::Mono,
                 _ => FontFamily::Sans,
             };
-            let mw = o
-                .get("max_width")
-                .and_then(JsonValue::as_f64)
-                .filter(|v| *v > 0.0);
-            Some(DrawCmd::Text(gesso_core::TextCmd {
-                origin: [o.get("x")?.as_f64()?, o.get("y")?.as_f64()?],
-                text: o.get("text")?.as_str()?.to_string(),
+            let mw = req_f64("max_width").filter(|v| *v > 0.0);
+            scene.commands.push(DrawCmd::Text(gesso_core::TextCmd {
+                origin: [x, y],
+                text: text.to_string(),
                 family: fam,
-                font_size: o
-                    .get("size")
-                    .and_then(JsonValue::as_f64)
-                    .unwrap_or(14.0)
-                    .max(1.0),
+                font_size: req_f64("size").unwrap_or(14.0).max(1.0),
                 color: o
                     .get("color")
                     .and_then(JsonValue::as_str)
                     .and_then(parse_hex_color)
                     .unwrap_or_else(|| Color::from_hex(0xF8FAFC)),
                 max_width: mw,
-            }))
+            }));
         }
-        _ => None,
+        "linear_gradient_rect" => {
+            let (Some(x), Some(y), Some(w), Some(h)) =
+                (req_f64("x"), req_f64("y"), req_f64("w"), req_f64("h"))
+            else {
+                return;
+            };
+            scene.commands.push(DrawCmd::LinearGradientRect(LinearGradientRectCmd {
+                rect: WorldRect::new(x, y, w, h),
+                corner_radius: req_f64("r").unwrap_or(0.0).max(0.0),
+                start_color: o
+                    .get("start")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or_else(|| Color::from_hex(0x0284C7)),
+                end_color: o
+                    .get("end")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or_else(|| Color::from_hex(0x22C55E)),
+                angle_deg: req_f64("angle_deg").unwrap_or(0.0),
+                border_width: req_f64("bw").unwrap_or(0.0).max(0.0),
+                border_color: o
+                    .get("border")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or(Color::TRANSPARENT),
+            }));
+        }
+        "image_rect" => {
+            let (Some(x), Some(y), Some(w), Some(h), Some(img_id)) = (
+                req_f64("x"),
+                req_f64("y"),
+                req_f64("w"),
+                req_f64("h"),
+                req_f64("image_id"),
+            ) else {
+                return;
+            };
+            let uv_rect = o
+                .get("uv_rect")
+                .and_then(JsonValue::as_array)
+                .filter(|a| a.len() >= 4)
+                .map(|a| {
+                    [
+                        a[0].as_f64().unwrap_or(0.0) as f32,
+                        a[1].as_f64().unwrap_or(0.0) as f32,
+                        a[2].as_f64().unwrap_or(1.0) as f32,
+                        a[3].as_f64().unwrap_or(1.0) as f32,
+                    ]
+                })
+                .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            scene.commands.push(DrawCmd::ImageRect(ImageRectCmd {
+                rect: WorldRect::new(x, y, w, h),
+                corner_radius: req_f64("r").unwrap_or(0.0).max(0.0),
+                image_id: ImageId(img_id as u32),
+                uv_rect,
+                tint: o
+                    .get("tint")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or_else(|| Color::rgba(255, 255, 255, 255)),
+                border_width: req_f64("bw").unwrap_or(0.0).max(0.0),
+                border_color: o
+                    .get("border")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or(Color::TRANSPARENT),
+            }));
+        }
+        "shader_rect" => {
+            let (Some(x), Some(y), Some(w), Some(h), Some(sid)) = (
+                req_f64("x"),
+                req_f64("y"),
+                req_f64("w"),
+                req_f64("h"),
+                req_f64("shader_id"),
+            ) else {
+                return;
+            };
+            let params = o
+                .get("params")
+                .and_then(JsonValue::as_array)
+                .filter(|a| a.len() >= 4)
+                .map(|a| {
+                    [
+                        a[0].as_f64().unwrap_or(0.0) as f32,
+                        a[1].as_f64().unwrap_or(0.0) as f32,
+                        a[2].as_f64().unwrap_or(0.0) as f32,
+                        a[3].as_f64().unwrap_or(0.0) as f32,
+                    ]
+                })
+                .unwrap_or([0.0; 4]);
+            scene.commands.push(DrawCmd::ShaderRect(ShaderRectCmd {
+                rect: WorldRect::new(x, y, w, h),
+                corner_radius: req_f64("r").unwrap_or(0.0).max(0.0),
+                shader_id: ShaderId(sid as u32),
+                params,
+            }));
+        }
+        "vector_path" => {
+            let points: Vec<[f64; 2]> = o
+                .get("points")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let pa = p.as_array()?;
+                            Some([pa.first()?.as_f64()?, pa.get(1)?.as_f64()?])
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if points.len() < 2 {
+                return;
+            }
+            let dash_pattern: Vec<f64> = o
+                .get("dash")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().filter_map(JsonValue::as_f64).collect())
+                .unwrap_or_default();
+            scene.commands.push(DrawCmd::VectorPath(VectorPathCmd {
+                points,
+                closed: o.get("closed").and_then(JsonValue::as_bool).unwrap_or(false),
+                fill: o
+                    .get("fill")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or(Color::TRANSPARENT),
+                stroke_color: o
+                    .get("stroke")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or(Color::TRANSPARENT),
+                stroke_width: req_f64("stroke_width").unwrap_or(0.0).max(0.0),
+                dash_pattern,
+            }));
+        }
+        "arc" => {
+            let (Some(cx), Some(cy), Some(radius), Some(start), Some(sweep)) = (
+                req_f64("cx"),
+                req_f64("cy"),
+                req_f64("radius"),
+                req_f64("start"),
+                req_f64("sweep"),
+            ) else {
+                return;
+            };
+            let dash: Vec<f64> = o
+                .get("dash")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().filter_map(JsonValue::as_f64).collect())
+                .unwrap_or_default();
+            let color = o
+                .get("color")
+                .and_then(JsonValue::as_str)
+                .and_then(parse_hex_color)
+                .unwrap_or_else(|| Color::from_hex(0x38BDF8));
+            scene.push_arc(
+                [cx, cy],
+                radius,
+                start,
+                sweep,
+                req_f64("stroke_width").unwrap_or(2.0).max(0.5),
+                color,
+                dash,
+            );
+        }
+        "ring_sector" => {
+            let (Some(cx), Some(cy), Some(inner), Some(outer), Some(start), Some(sweep)) = (
+                req_f64("cx"),
+                req_f64("cy"),
+                req_f64("inner_radius"),
+                req_f64("outer_radius"),
+                req_f64("start"),
+                req_f64("sweep"),
+            ) else {
+                return;
+            };
+            let fill = o
+                .get("fill")
+                .and_then(JsonValue::as_str)
+                .and_then(parse_hex_color)
+                .unwrap_or_else(|| Color::from_hex(0x38BDF8));
+            let stroke = o
+                .get("stroke")
+                .and_then(JsonValue::as_str)
+                .and_then(parse_hex_color)
+                .unwrap_or(Color::TRANSPARENT);
+            scene.push_ring_sector(
+                [cx, cy],
+                inner,
+                outer,
+                start,
+                sweep,
+                fill,
+                req_f64("stroke_width").unwrap_or(0.0).max(0.0),
+                stroke,
+            );
+        }
+        "sparkline_chart" => {
+            let (Some(x), Some(y), Some(w), Some(h)) =
+                (req_f64("x"), req_f64("y"), req_f64("w"), req_f64("h"))
+            else {
+                return;
+            };
+            let mut series_vec = Vec::new();
+            if let Some(arr) = o.get("series").and_then(JsonValue::as_array) {
+                for sp in arr {
+                    if let Some(so) = sp.as_object() {
+                        let sl = so.get("label").and_then(JsonValue::as_str).unwrap_or("");
+                        let vals: Vec<f64> = so
+                            .get("values")
+                            .and_then(JsonValue::as_array)
+                            .map(|a| a.iter().filter_map(JsonValue::as_f64).collect())
+                            .unwrap_or_default();
+                        let stroke = so
+                            .get("stroke")
+                            .and_then(JsonValue::as_str)
+                            .and_then(parse_hex_color)
+                            .unwrap_or_else(|| Color::from_hex(0x38BDF8));
+                        let mut s = SparklineSeries::new(sl, vals, stroke);
+                        if let Some(fill) = so
+                            .get("fill")
+                            .and_then(JsonValue::as_str)
+                            .and_then(parse_hex_color)
+                        {
+                            s.fill_color = fill;
+                        }
+                        if let Some(sw) = so.get("width").and_then(JsonValue::as_f64) {
+                            s.stroke_width = sw.max(0.5);
+                        }
+                        series_vec.push(s);
+                    }
+                }
+            }
+            scene.commands.push(DrawCmd::SparklineChart(SparklineChartCmd {
+                rect: WorldRect::new(x, y, w, h),
+                corner_radius: req_f64("r").unwrap_or(8.0).max(0.0),
+                background: o
+                    .get("background")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or_else(|| Color::from_hex(0x0D1526)),
+                border_color: o
+                    .get("border")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or_else(|| Color::from_hex(0x263449)),
+                grid_color: o
+                    .get("grid")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_hex_color)
+                    .unwrap_or_else(|| Color::rgba(148, 163, 184, 38)),
+                grid_lines: req_f64("grid_lines").unwrap_or(3.0).max(0.0) as u32,
+                series: series_vec,
+            }));
+        }
+        "push_clip" => {
+            let (Some(x), Some(y), Some(w), Some(h)) =
+                (req_f64("x"), req_f64("y"), req_f64("w"), req_f64("h"))
+            else {
+                return;
+            };
+            scene.push_clip(WorldRect::new(x, y, w, h));
+        }
+        "pop_clip" => {
+            scene.pop_clip();
+        }
+        _ => {}
     }
 }
 
-fn parse_hex_color(s: &str) -> Option<Color> {
+pub(crate) fn parse_hex_color(s: &str) -> Option<Color> {
     let hex = s.trim().strip_prefix('#')?;
     match hex.len() {
         6 => {

@@ -4,14 +4,9 @@
 
 ## Now
 
-*(Empty — pull `WRK-018` after reviewing/committing `WRK-017`.)*
+*(Empty — pull `WRK-019` after reviewing/committing `WRK-018`.)*
 
 ## Next
-
-### WRK-018 — Bidirectional interactive Python spatial notebooks (`gesso.show` v2)
-- **Because:** `gesso_watch` currently hot-reloads one-way on file save; streaming canvas interactions (clicks, drags, sliders, text edits) back to a live Python process turns Gesso into a GPU-native spatial notebook framework.
-- **Postcondition:** Python scripts can register interactive widgets/callbacks with `gesso.show`, receive structured JSON-line canvas events in a persistent worker process, and push live scene/image/shader updates smoothly without restarting the Wayland window, verified by headless loopback protocol tests.
-- **Spec:** Pending (author spec 016 before pulling)
 
 ### WRK-019 — Canvas-scale spatial editing: multi-select, card grouping/frames, snap guides & live-code selection/undo
 - **Because:** Working with 15–100+ cards and authoring WGSL/code inside `Micro` cards requires marquee/`Shift+Click` multi-select, cluster frames with semantic zoom, alignment guides, and text selection plus undo/redo.
@@ -24,6 +19,12 @@
 - **Spec:** Pending (author spec 018 before pulling)
 
 ## Done
+
+### WRK-018 — Bidirectional interactive Python spatial notebooks (`gesso.show` v2)
+- **Because:** `gesso_watch` currently hot-reloads one-way on file save; streaming canvas interactions (clicks, drags, sliders, text edits) back to a live Python process turns Gesso into a GPU-native spatial notebook framework.
+- **Postcondition:** Python scripts can register interactive widgets/callbacks with `gesso.show`, receive structured JSON-line canvas events in a persistent worker process, and push live scene/image/shader updates smoothly without restarting the Wayland window, verified by headless loopback protocol tests.
+- **Spec:** `specs/016-bidirectional-python-spatial-notebooks.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi -p gesso-window -p gesso-taut && cargo test --workspace --offline --release` (65/65 Rust tests passed, 0 warnings, covering all 4 SPEC-016 worked examples: pure-Rust RFC 4648 base64 + NDJSON + bounded coalescing `InboundQueue`, single-source Controls widget panel layout/quantization/hit-testing/non-overlap across `ui_scale in [1.0..=2.5]`, real OS-pipe bidirectional `python3 -u -m gesso._worker python/examples/interactive_wave_notebook.py` loopback with live slider/toggle/text_input/button/`code_edit`/`shader_error` + GPU image/shader uploads on Intel Arc Vulkan and Mesa `llvmpipe`), `python3 -m unittest discover -s python/tests -v` (11/11 Python tests passed including in-process `Notebook.serve_stdio`, real `_worker` subprocess with `reload_script` state preservation, `--export-dir` PNG+SVG export, and zero-third-party-import AST verification), `python3 tools/gate.py` (8/8 passed), and visual inspection of `interactive_notebook_initial` and `interactive_notebook_8hz` PNGs. Added `crates/gesso-window/src/notebook.rs`, `CanvasCard::preserve_compiled_shader_from`, `HeadlessRenderer::pipeline_parts_mut`, `CanvasHook` GPU sync & interaction callbacks, `gesso_watch --stdio` / `--worker` modes, `python/gesso/notebook.py`, `python/gesso/_worker.py`, `gesso.show(app)` v2, and `python/examples/interactive_wave_notebook.py`.
 
 ### WRK-017 — Rich 2D visual primitives: GPU RGBA image/texture quads & general 2D vector paths/fills
 - **Because:** `docs/charter.md` (`## Scope Boundaries`) identifies GPU RGBA texture quads (for heatmaps, plots, and image arrays) and general 2D vector primitives (polygons, arcs/rings, dashed strokes, linear gradients) as the highest-leverage core expansion for both Rust and Python workflows.

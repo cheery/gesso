@@ -1,4 +1,4 @@
-"""Interactive Wayland/X11 live-reload launcher (`gesso.show`) for Python workflows (`SPEC-013`)."""
+"""Interactive Wayland/X11 live-reload & bidirectional notebook launcher (`SPEC-013` / `SPEC-016`)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import tempfile
 
 from ._eval_script import normalize_live_payload
 from .native import Camera, Color, Scene, Workspace
+from .notebook import Notebook
 
 
 def find_watch_binary() -> Path:
@@ -35,28 +36,85 @@ def find_watch_binary() -> Path:
 
 
 def show(
-    target: Workspace | Scene | str | Path | object,
+    target: Notebook | Workspace | Scene | str | Path | object,
     *,
     camera: Camera | None = None,
     title: str | None = None,
     background: Color = Color.from_hex(0x0B1020),
     layout_path: str | Path | None = None,
     export_dir: str | Path | None = None,
+    worker: bool = False,
 ) -> int:
     """Open `target` in Gesso's interactive `gesso_watch` Wayland/X11 canvas window.
 
-    - Pass a `.py` script path (defining `def build():`) for live hot-reload on file save.
+    - Pass a `gesso.Notebook` for full bidirectional interactive sessions (`gesso.show` v2):
+      spawns `gesso_watch --stdio` and streams structured NDJSON canvas/widget events back into
+      this live Python process while pushing scene, image, and WGSL shader updates smoothly.
+    - Pass a `.py` script path for live hot-reload on file save (auto-detects `Notebook` scripts
+      into persistent `--worker` mode, or pass `worker=True` explicitly).
     - Pass a `gesso.Workspace`, `gesso.Scene`, or callable returning one to inspect interactively
       (with pan, zoom, card dragging, minimap, search palette, and `Ctrl+S` PNG+SVG export).
     """
     watch_bin = find_watch_binary()
+    env = os.environ.copy()
+    py_root = str(Path(__file__).resolve().parent.parent)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{py_root}:{existing}" if existing else py_root
+
+    # Bidirectional in-process Python Notebook via `gesso_watch --stdio`
+    if isinstance(target, Notebook):
+        if title is not None:
+            target.title = title
+        if camera is not None:
+            target.camera = camera
+        cmd = [str(watch_bin), "--stdio"]
+        if layout_path is not None:
+            cmd.extend(["--layout", str(layout_path)])
+        if export_dir is not None:
+            cmd.extend(["--export-dir", str(export_dir)])
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            env=env,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            target.serve_stdio(in_stream=proc.stdout, out_stream=proc.stdin)
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            proc.wait()
+        return int(proc.returncode or 0)
+
     cmd = [str(watch_bin)]
     tmp_path: Path | None = None
 
     if isinstance(target, (str, Path)):
+        if worker:
+            cmd.append("--worker")
         cmd.append(str(Path(target).resolve()))
     else:
         resolved = target() if callable(target) else target
+        if isinstance(resolved, Notebook):
+            return show(
+                resolved,
+                camera=camera,
+                title=title,
+                background=background,
+                layout_path=layout_path,
+                export_dir=export_dir,
+            )
         payload = normalize_live_payload(
             resolved, title=title, camera=camera, background=background
         )
@@ -71,14 +129,9 @@ def show(
     if export_dir is not None:
         cmd.extend(["--export-dir", str(export_dir)])
 
-    env = os.environ.copy()
-    py_root = str(Path(__file__).resolve().parent.parent)
-    existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{py_root}:{existing}" if existing else py_root
-
     try:
-        proc = subprocess.run(cmd, env=env, check=False)
-        return int(proc.returncode)
+        proc_done = subprocess.run(cmd, env=env, check=False)
+        return int(proc_done.returncode)
     finally:
         if tmp_path is not None:
             try:

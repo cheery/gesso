@@ -1,4 +1,4 @@
-"""Gesso Python API: Headless & live-reloading 2D vector, text, shader, and Drape renderer."""
+"""Gesso Python API: Headless & bidirectional interactive 2D vector, text, shader, and Drape renderer."""
 
 from .live import find_watch_binary, show
 from .native import (
@@ -20,6 +20,7 @@ from .native import (
     find_library_path,
     load_library,
 )
+from .notebook import NOTEBOOK_PROTOCOL_VERSION, Notebook, NotebookContext, WidgetRef
 
 __all__ = [
     "ADAPTER_AUTO",
@@ -28,14 +29,18 @@ __all__ = [
     "FONT_SANS",
     "IMAGE_FILTER_LINEAR",
     "IMAGE_FILTER_NEAREST",
+    "NOTEBOOK_PROTOCOL_VERSION",
     "STATUS_SHADER_WGSL",
     "TRANSPARENT",
     "Camera",
     "Color",
     "GessoError",
+    "Notebook",
+    "NotebookContext",
     "Renderer",
     "Scene",
     "SparklineSeries",
+    "WidgetRef",
     "Workspace",
     "find_library_path",
     "find_watch_binary",

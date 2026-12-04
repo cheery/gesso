@@ -605,6 +605,12 @@ class Scene:
                 params[0], params[1], params[2], params[3],
             ),
         )
+        self._live_commands.append({
+            "type": "shader_rect",
+            "x": float(x), "y": float(y), "w": float(w), "h": float(h),
+            "r": float(corner_radius), "shader_id": int(shader_id),
+            "params": [float(params[0]), float(params[1]), float(params[2]), float(params[3])],
+        })
 
     def sparkline_chart(
         self,
@@ -621,6 +627,16 @@ class Scene:
         grid_lines: int = 3,
     ) -> None:
         n = len(series)
+        live_series = [
+            {
+                "label": s.label,
+                "values": [float(v) for v in s.values],
+                "stroke": s.stroke_color.to_hex(),
+                "fill": s.resolved_fill().to_hex(),
+                "width": float(s.stroke_width),
+            }
+            for s in series
+        ]
         if n == 0:
             _check(
                 self._lib,
@@ -631,6 +647,14 @@ class Scene:
                     0, None, None, None, None, None, None,
                 ),
             )
+            self._live_commands.append({
+                "type": "sparkline_chart",
+                "x": float(x), "y": float(y), "w": float(w), "h": float(h),
+                "r": float(corner_radius),
+                "background": background.to_hex(), "border": border_color.to_hex(),
+                "grid": grid_color.to_hex(), "grid_lines": int(grid_lines),
+                "series": [],
+            })
             return
 
         labels_bytes = [s.label.encode("utf-8") for s in series]
@@ -651,6 +675,14 @@ class Scene:
                 n, labels_arr, counts_arr, vals_arr, strokes_arr, fills_arr, widths_arr,
             ),
         )
+        self._live_commands.append({
+            "type": "sparkline_chart",
+            "x": float(x), "y": float(y), "w": float(w), "h": float(h),
+            "r": float(corner_radius),
+            "background": background.to_hex(), "border": border_color.to_hex(),
+            "grid": grid_color.to_hex(), "grid_lines": int(grid_lines),
+            "series": live_series,
+        })
 
     def image_rect(
         self,
@@ -675,6 +707,13 @@ class Scene:
                 tint.pack_u32(), border_width, border_color.pack_u32(),
             ),
         )
+        self._live_commands.append({
+            "type": "image_rect",
+            "x": float(x), "y": float(y), "w": float(w), "h": float(h),
+            "r": float(corner_radius), "image_id": int(image_id),
+            "uv_rect": [float(uv_rect[0]), float(uv_rect[1]), float(uv_rect[2]), float(uv_rect[3])],
+            "tint": tint.to_hex(), "bw": float(border_width), "border": border_color.to_hex(),
+        })
 
     def linear_gradient_rect(
         self,
@@ -699,6 +738,14 @@ class Scene:
                 border_width, border_color.pack_u32(),
             ),
         )
+        self._live_commands.append({
+            "type": "linear_gradient_rect",
+            "x": float(x), "y": float(y), "w": float(w), "h": float(h),
+            "r": float(corner_radius),
+            "start": start_color.to_hex(), "end": end_color.to_hex(),
+            "angle_deg": float(angle_deg),
+            "bw": float(border_width), "border": border_color.to_hex(),
+        })
 
     def polyline(
         self,
@@ -720,6 +767,15 @@ class Scene:
                 stroke_width, color.pack_u32(), dash_arr, len(dash_pattern),
             ),
         )
+        self._live_commands.append({
+            "type": "vector_path",
+            "points": [[float(pt[0]), float(pt[1])] for pt in points],
+            "closed": False,
+            "fill": TRANSPARENT.to_hex(),
+            "stroke": color.to_hex(),
+            "stroke_width": float(stroke_width),
+            "dash": [float(d) for d in dash_pattern],
+        })
 
     def polygon(
         self,
@@ -742,6 +798,15 @@ class Scene:
                 stroke_width, stroke_color.pack_u32(), dash_arr, len(dash_pattern),
             ),
         )
+        self._live_commands.append({
+            "type": "vector_path",
+            "points": [[float(pt[0]), float(pt[1])] for pt in points],
+            "closed": True,
+            "fill": fill.to_hex(),
+            "stroke": stroke_color.to_hex(),
+            "stroke_width": float(stroke_width),
+            "dash": [float(d) for d in dash_pattern],
+        })
 
     def arc(
         self,
@@ -764,6 +829,13 @@ class Scene:
                 stroke_width, color.pack_u32(), dash_arr, len(dash_pattern),
             ),
         )
+        self._live_commands.append({
+            "type": "arc",
+            "cx": float(cx), "cy": float(cy), "radius": float(radius),
+            "start": float(start_angle_rad), "sweep": float(sweep_angle_rad),
+            "stroke_width": float(stroke_width), "color": color.to_hex(),
+            "dash": [float(d) for d in dash_pattern],
+        })
 
     def ring_sector(
         self,
@@ -786,14 +858,26 @@ class Scene:
                 fill.pack_u32(), stroke_width, stroke_color.pack_u32(),
             ),
         )
+        self._live_commands.append({
+            "type": "ring_sector",
+            "cx": float(cx), "cy": float(cy),
+            "inner_radius": float(inner_radius), "outer_radius": float(outer_radius),
+            "start": float(start_angle_rad), "sweep": float(sweep_angle_rad),
+            "fill": fill.to_hex(), "stroke_width": float(stroke_width),
+            "stroke": stroke_color.to_hex(),
+        })
 
     @contextmanager
     def clip(self, x: float, y: float, w: float, h: float) -> Iterator[None]:
         _check(self._lib, self._lib.gesso_scene_push_clip(self._handle(), x, y, w, h))
+        self._live_commands.append({
+            "type": "push_clip", "x": float(x), "y": float(y), "w": float(w), "h": float(h),
+        })
         try:
             yield
         finally:
             _check(self._lib, self._lib.gesso_scene_pop_clip(self._handle()))
+            self._live_commands.append({"type": "pop_clip"})
 
 
 class Renderer:

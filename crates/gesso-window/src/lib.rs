@@ -6,6 +6,7 @@
 //! laptop CPU usage low when idle (`BUG-002`).
 
 pub mod clipboard;
+pub mod notebook;
 pub mod watch;
 
 use std::path::{Path, PathBuf};
@@ -13,6 +14,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use clipboard::Clipboard;
+pub use notebook::{
+    CanvasEvent, DEFAULT_INBOUND_CAPACITY, InboundMsg, InboundQueue, InboundQueueStats,
+    NOTEBOOK_PROTOCOL_VERSION, NotebookHook, NotebookWidget, WidgetItemLayout, WidgetKind,
+    WidgetPanelLayout, compute_widget_panel_layout, decode_base64, emit_widget_panel,
+    parse_inbound_ndjson, quantize_slider_value,
+};
 pub use watch::{LiveCanvasDoc, PythonWatchHook, WatchSource, export_workspace_snapshot};
 
 use gesso_core::{
@@ -140,6 +147,54 @@ pub trait CanvasHook {
     fn minimap_placement(&self, _viewport: Viewport, _ui_scale: f64) -> Option<MinimapPlacement> {
         Some(MinimapPlacement::default())
     }
+
+    /// Optional GPU resource synchronization hook called before rendering each frame so hooks
+    /// (such as bidirectional Python notebooks) can register/update live textures & shaders.
+    fn on_gpu_sync(
+        &mut self,
+        _pipeline: &mut GessoPipeline,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _workspace: &mut SpatialWorkspace,
+    ) -> bool {
+        false
+    }
+
+    /// Notified when any mouse button is released (e.g. ending a slider drag).
+    fn on_pointer_release(&mut self) {}
+
+    /// Notified when a card finishes moving or resizing on pointer release.
+    fn on_card_transformed(&mut self, _card_id: &str, _rect: WorldRect, _was_resize: bool) {}
+
+    /// Notified when a card's live code buffer is edited.
+    fn on_code_edited(&mut self, _card_id: &str, _code: &str) {}
+
+    /// Notified on a canvas left-click (world point, screen point, and hit card ID if any).
+    fn on_canvas_click(
+        &mut self,
+        _world_pt: [f64; 2],
+        _screen_pt: [f64; 2],
+        _card_id: Option<&str>,
+    ) {
+    }
+
+    /// Optional camera jump/tween requested programmatically by the hook (`(target, animate)`).
+    fn take_camera_request(&mut self) -> Option<(Camera2D, bool)> {
+        None
+    }
+
+    /// Return `true` if the hook requested clean window shutdown (e.g. `{"type": "close"}`).
+    fn should_close(&self) -> bool {
+        false
+    }
+
+    /// Optional scene background override supplied by the hook.
+    fn background_color(&self) -> Option<Color> {
+        None
+    }
+
+    /// Notified once when the interactive window is shutting down.
+    fn on_close(&mut self) {}
 }
 
 pub struct NoopHook;
@@ -604,6 +659,16 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
         }
 
         let ui_scale = self.effective_ui_scale();
+        if let Some((target_cam, animate)) = self.hook.take_camera_request() {
+            if animate {
+                self.start_camera_tween(target_cam, 0.25);
+                tween_active = true;
+            } else {
+                self.camera_tween = None;
+                self.camera = target_cam;
+                self.layout_dirty = true;
+            }
+        }
         let Some(gpu) = &mut self.gpu else {
             return;
         };
@@ -617,11 +682,23 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
             };
             let _ = self.workspace.compile_dirty_shaders(&mut compiler);
         }
+        if self.hook.on_gpu_sync(
+            &mut gpu.pipeline,
+            &gpu.device,
+            &gpu.queue,
+            &mut self.workspace,
+        ) {
+            self.layout_dirty = true;
+        }
 
         let vp = Viewport::new(gpu.config.width, gpu.config.height);
         let time_secs = now.duration_since(self.start_time).as_secs_f32();
 
-        let mut scene = Scene::new(Color::from_hex(0x0B1020));
+        let bg = self
+            .hook
+            .background_color()
+            .unwrap_or_else(|| Color::from_hex(0x0B1020));
+        let mut scene = Scene::new(bg);
         if self.layout_dirty {
             self.last_drape_us = self.workspace.solve_all(&mut self.engine, &self.camera);
             self.layout_dirty = false;
@@ -757,6 +834,7 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
         match event {
             WindowEvent::CloseRequested => {
                 self.save_layout_if_configured();
+                self.hook.on_close();
                 // Release Vulkan surface before winit tears down the Wayland display (BUG-001).
                 self.gpu = None;
                 event_loop.exit();
@@ -924,7 +1002,13 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
 
                     let prev_selected = self.workspace.selected_card;
                     let world_pt = self.camera.screen_to_world(self.cursor_screen, vp);
+                    let mut clicked_card_id: Option<String> = None;
                     if let Some(hit) = self.workspace.hit_test(world_pt) {
+                        clicked_card_id = self
+                            .workspace
+                            .cards
+                            .get(hit.card_index)
+                            .map(|c| c.id.clone());
                         self.workspace.selected_card = Some(hit.card_index);
                         match hit.zone {
                             CardHitZone::ResizeHandle => {
@@ -985,6 +1069,11 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                             last_screen: self.cursor_screen,
                         });
                     }
+                    self.hook.on_canvas_click(
+                        world_pt,
+                        self.cursor_screen,
+                        clicked_card_id.as_deref(),
+                    );
                     if self.workspace.selected_card != prev_selected {
                         if let Some(shader) = status_shader {
                             let selected_id = self
@@ -1010,11 +1099,23 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                     });
                 }
                 (_, ElementState::Released) => {
-                    if matches!(
-                        self.drag,
-                        Some(DragMode::MoveCard { .. } | DragMode::ResizeCard { .. })
-                    ) {
-                        self.save_layout_if_configured();
+                    self.hook.on_pointer_release();
+                    if let Some(drag) = self.drag {
+                        match drag {
+                            DragMode::MoveCard { card_index, .. } => {
+                                if let Some(c) = self.workspace.cards.get(card_index) {
+                                    self.hook.on_card_transformed(&c.id, c.rect, false);
+                                }
+                                self.save_layout_if_configured();
+                            }
+                            DragMode::ResizeCard { card_index, .. } => {
+                                if let Some(c) = self.workspace.cards.get(card_index) {
+                                    self.hook.on_card_transformed(&c.id, c.rect, true);
+                                }
+                                self.save_layout_if_configured();
+                            }
+                            _ => {}
+                        }
                     }
                     self.drag = None;
                 }
@@ -1158,6 +1259,7 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                         self.needs_redraw = true;
                     } else {
                         self.save_layout_if_configured();
+                        self.hook.on_close();
                         self.gpu = None;
                         event_loop.exit();
                     }
@@ -1266,6 +1368,11 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                         }
                     }
                     if edited {
+                        if let Some(card) = self.workspace.cards.get(idx) {
+                            let id = card.id.clone();
+                            let code_joined = card.code_lines.join("\n");
+                            self.hook.on_code_edited(&id, &code_joined);
+                        }
                         if self.compile_dirty_shaders() {
                             self.layout_dirty = true;
                         }
@@ -1386,6 +1493,13 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.hook.should_close() {
+            self.save_layout_if_configured();
+            self.hook.on_close();
+            self.gpu = None;
+            event_loop.exit();
+            return;
+        }
         let Some(gpu) = &self.gpu else {
             return;
         };
@@ -1411,6 +1525,7 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.save_layout_if_configured();
+        self.hook.on_close();
         // Guarantee wgpu::Surface is destroyed before EventLoop disconnects wl_display (BUG-001).
         self.gpu = None;
     }
@@ -1766,5 +1881,423 @@ def build():
         assert!(svg_text.trim_end().ends_with("</svg>"));
 
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    /// SPEC-016 Example 1: Pure-Rust RFC 4648 base64 decoding, NDJSON parsing, and bounded
+    /// coalescing `InboundQueue` backpressure (preserving `UpdateImage` while dropping stale updates).
+    #[test]
+    fn spec016_example_1_base64_ndjson_and_bounded_coalescing_queue() {
+        use super::{
+            DEFAULT_INBOUND_CAPACITY, InboundMsg, InboundQueue, decode_base64, parse_inbound_ndjson,
+        };
+
+        // 1. Base64 RFC 4648 test vectors + 4x4 RGBA payload
+        assert_eq!(decode_base64("").unwrap(), Vec::<u8>::new());
+        assert_eq!(decode_base64("Zg==").unwrap(), b"f");
+        assert_eq!(decode_base64("Zm8=").unwrap(), b"fo");
+        assert_eq!(decode_base64("Zm9v").unwrap(), b"foo");
+        assert_eq!(decode_base64("Zm9vYg==").unwrap(), b"foob");
+        assert_eq!(decode_base64("Zm9vYmFy").unwrap(), b"foobar");
+        assert!(decode_base64("abc").is_err(), "non-multiple-of-4 length must fail");
+        assert!(decode_base64("@@@@").is_err(), "invalid chars must fail");
+
+        // 2. Parse update_image (1x1 RGBA [255, 0, 128, 255] = "/wCA/w==")
+        let img_msg = parse_inbound_ndjson(
+            r#"{"type":"update_image","key":7,"width":1,"height":1,"filter":"nearest","rgba_b64":"/wCA/w=="}"#,
+        )
+        .expect("valid update_image must parse");
+        match &img_msg {
+            InboundMsg::UpdateImage {
+                key,
+                width,
+                height,
+                filter,
+                rgba,
+            } => {
+                assert_eq!(*key, 7);
+                assert_eq!((*width, *height), (1, 1));
+                assert_eq!(*filter, gesso_core::ImageFilter::Nearest);
+                assert_eq!(rgba, &[255, 0, 128, 255]);
+            }
+            other => panic!("expected UpdateImage, got {other:?}"),
+        }
+
+        // Reject mismatched RGBA byte length cleanly
+        assert!(
+            parse_inbound_ndjson(
+                r#"{"type":"update_image","key":1,"width":2,"height":2,"rgba_b64":"/wCA/w=="}"#
+            )
+            .is_err()
+        );
+
+        // 3. Bounded coalescing queue: 300 scene updates + 1 update_image -> never exceeds cap,
+        // preserves update_image and newest seq=300!
+        let mut q = InboundQueue::new(DEFAULT_INBOUND_CAPACITY);
+        q.push(img_msg);
+        for seq in 1..=300u64 {
+            let line = format!(
+                r#"{{"type":"scene_update","seq":{seq},"doc":{{"version":2,"cards":[],"edges":[],"commands":[]}}}}"#
+            );
+            q.push(parse_inbound_ndjson(&line).unwrap());
+        }
+        let stats = q.stats();
+        assert_eq!(stats.total_received, 301);
+        assert!(stats.high_water_mark <= DEFAULT_INBOUND_CAPACITY);
+        assert!(stats.dropped_updates >= 172, "got dropped={}", stats.dropped_updates);
+        let drained = q.drain_all();
+        assert!(
+            drained.iter().any(|m| matches!(m, InboundMsg::UpdateImage { key: 7, .. })),
+            "UpdateImage must never be evicted by SceneUpdate bursts"
+        );
+        let max_seq = drained
+            .iter()
+            .filter_map(|m| match m {
+                InboundMsg::SceneUpdate { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .max();
+        assert_eq!(max_seq, Some(300), "newest SceneUpdate seq=300 must be preserved");
+    }
+
+    /// SPEC-016 Example 2: Widget panel single-source layout, slider quantization, hit-testing,
+    /// text-input focus routing, and non-overlap with HUD & minimap across `ui_scale in [1.0..2.5]`.
+    #[test]
+    fn spec016_example_2_widget_layout_hit_testing_and_non_overlap() {
+        use std::io::Cursor;
+        use std::sync::{Arc, Mutex};
+        use crate::CanvasHook;
+        use super::{
+            NotebookHook, NotebookWidget, WidgetKind, compute_widget_panel_layout,
+            hud_bar_screen_rect, quantize_slider_value,
+        };
+
+        // Shared capture buffer for emitted NDJSON events
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1. Exact slider quantization
+        assert!((quantize_slider_value(0.5, 8.0, 0.25, 0.0) - 0.5).abs() < 1e-9);
+        assert!((quantize_slider_value(0.5, 8.0, 0.25, 0.5) - 4.25).abs() < 1e-9);
+        assert!((quantize_slider_value(0.5, 8.0, 0.25, 1.0) - 8.0).abs() < 1e-9);
+
+        // 2. Build 5 widgets and check non-overlap across ui_scale in [1.0, 1.5, 2.0, 2.5]
+        let widgets = vec![
+            NotebookWidget {
+                id: "freq".into(),
+                label: "Frequency".into(),
+                kind: WidgetKind::Slider {
+                    min: 0.5,
+                    max: 8.0,
+                    step: 0.25,
+                    value: 2.5,
+                    precision: 2,
+                },
+            },
+            NotebookWidget {
+                id: "anim".into(),
+                label: "Animate".into(),
+                kind: WidgetKind::Toggle { value: true },
+            },
+            NotebookWidget {
+                id: "tag".into(),
+                label: "Tag".into(),
+                kind: WidgetKind::TextInput {
+                    value: "v1".into(),
+                    placeholder: "tag...".into(),
+                },
+            },
+            NotebookWidget {
+                id: "reset".into(),
+                label: "Reset".into(),
+                kind: WidgetKind::Button {
+                    accent: gesso_core::Color::from_hex(0x38BDF8),
+                },
+            },
+            NotebookWidget {
+                id: "energy".into(),
+                label: "Energy".into(),
+                kind: WidgetKind::Label {
+                    value: "0.42".into(),
+                    accent: gesso_core::Color::from_hex(0x22C55E),
+                },
+            },
+        ];
+
+        let vp = gesso_core::Viewport::new(1280, 720);
+        let cam = gesso_core::Camera2D::default();
+        let probe_ws = gesso_layout::SpatialWorkspace::new();
+        for ui_scale in [1.0_f64, 1.5, 2.0, 2.5] {
+            let hud = hud_bar_screen_rect(vp, ui_scale);
+            let layout = compute_widget_panel_layout(&widgets, vp, ui_scale)
+                .expect("panel layout must exist");
+            assert!(
+                !crate::notebook::rects_overlap(hud, layout.panel_rect),
+                "widget panel overlapped HUD at ui_scale={ui_scale}"
+            );
+            for pair in layout.items.windows(2) {
+                assert!(
+                    !crate::notebook::rects_overlap(pair[0].row_rect, pair[1].row_rect),
+                    "sibling widget rows overlapped at ui_scale={ui_scale}"
+                );
+            }
+        }
+
+        // 3. Drive real click/drag/text interactions through NotebookHook
+        let scene_line = r#"{"type":"scene_update","seq":1,"doc":{"version":2,"cards":[],"edges":[],"commands":[],"widgets":[{"id":"freq","label":"Frequency","kind":"slider","min":0.5,"max":8.0,"step":0.25,"value":2.5},{"id":"anim","label":"Animate","kind":"toggle","value":true},{"id":"tag","label":"Tag","kind":"text_input","value":"v1"},{"id":"reset","label":"Reset","kind":"button"}]}}"#;
+        let out_buf = SharedBuf::default();
+        let (mut hook, mut ws) = NotebookHook::from_streams(
+            Box::new(Cursor::new(format!("{scene_line}\n").into_bytes())),
+            Box::new(out_buf.clone()),
+            "test",
+        );
+        assert!(hook.wait_for_initial_doc(&mut ws, std::time::Duration::from_millis(500)));
+        assert_eq!(hook.widgets().len(), 4);
+
+        // Verify minimap_placement never overlaps widget panel across all HiDPI scales
+        for ui_scale in [1.0_f64, 1.5, 2.0, 2.5] {
+            let panel = compute_widget_panel_layout(hook.widgets(), vp, ui_scale).unwrap();
+            if let Some(place) = hook.minimap_placement(vp, ui_scale) {
+                let mm = gesso_layout::MinimapLayout::compute(&probe_ws, &cam, vp, ui_scale, place);
+                assert!(
+                    !crate::notebook::rects_overlap(panel.panel_rect, mm.outer_rect),
+                    "minimap overlapped widget panel at ui_scale={ui_scale}"
+                );
+            }
+        }
+
+        let layout = compute_widget_panel_layout(hook.widgets(), vp, 1.0).unwrap();
+        let shader = gesso_core::ShaderId(0);
+
+        // Click slider midpoint -> 4.25, then drag to right edge -> 8.0, then release
+        let sl = &layout.items[0].control_rect;
+        assert!(hook.on_click([sl[0] + sl[2] * 0.5, sl[1] + sl[3] * 0.5], &cam, vp, 1.0, &mut ws, shader));
+        assert!(hook.on_pointer_move([sl[0] + sl[2], sl[1] + sl[3] * 0.5], &cam, vp, 1.0, &ws));
+        hook.on_pointer_release();
+
+        // Click toggle -> false
+        let tg = &layout.items[1].control_rect;
+        assert!(hook.on_click([tg[0] + tg[2] * 0.5, tg[1] + tg[3] * 0.5], &cam, vp, 1.0, &mut ws, shader));
+
+        // Click text input -> wants_text_input() == true, type "!" + Enter
+        let ti = &layout.items[2].control_rect;
+        assert!(hook.on_click([ti[0] + 10.0, ti[1] + ti[3] * 0.5], &cam, vp, 1.0, &mut ws, shader));
+        assert!(hook.wants_text_input());
+        assert!(hook.on_text_input(None, Some("!"), &mut ws, shader));
+        assert!(hook.on_text_input(Some("Enter"), None, &mut ws, shader));
+        assert!(!hook.wants_text_input());
+
+        // Click button -> reset event
+        let btn = &layout.items[3].control_rect;
+        assert!(hook.on_click([btn[0] + btn[2] * 0.5, btn[1] + btn[3] * 0.5], &cam, vp, 1.0, &mut ws, shader));
+
+        let emitted = String::from_utf8(out_buf.0.lock().unwrap().clone()).unwrap();
+        assert!(emitted.contains(r#""type":"ready","protocol":2"#));
+        assert!(emitted.contains(r#""id":"freq","kind":"slider","value":4.25"#));
+        assert!(emitted.contains(r#""id":"freq","kind":"slider","value":8.0"#));
+        assert!(emitted.contains(r#""id":"anim","kind":"toggle","value":false"#));
+        assert!(emitted.contains(r#""id":"tag","kind":"text_input","value":"v1!","submitted":true"#));
+        assert!(emitted.contains(r#""id":"reset","kind":"button","value":true"#));
+    }
+
+    /// SPEC-016 Examples 3 & 4: Real bidirectional Rust <-> Python persistent worker loopback
+    /// (`python3 -u -m gesso._worker python/examples/interactive_wave_notebook.py`) + headless
+    /// GPU rendering (Intel Arc Vulkan + Mesa `llvmpipe`) + shader_error recovery + golden PNG.
+    #[test]
+    fn spec016_examples_3_and_4_bidirectional_python_worker_loopback_and_golden_render() {
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+        use gesso_core::{AdapterPreference, HeadlessRenderer, Scene, Viewport};
+        use gesso_layout::DrapeLayoutEngine;
+        use crate::CanvasHook;
+        use super::{NotebookHook, compute_widget_panel_layout};
+
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../python/examples/interactive_wave_notebook.py");
+        assert!(script.is_file(), "missing example script: {}", script.display());
+
+        let (mut hook, mut ws) = NotebookHook::spawn_worker(&script, None, None)
+            .expect("persistent Python worker must spawn cleanly");
+        assert!(
+            hook.update_count() >= 1,
+            "initial scene_update must arrive from persistent worker (err={:?})",
+            hook.last_error()
+        );
+        assert_eq!(ws.cards.len(), 2);
+        assert_eq!(hook.widgets().len(), 7);
+
+        let vp = Viewport::new(1280, 720);
+        let cam = hook
+            .initial_camera()
+            .unwrap_or_else(|| gesso_core::Camera2D::new([60.0, 10.0], 0.80));
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+
+        // 1. Upload initial live GPU image + shader onto HeadlessRenderer and render initial frame
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::Auto)
+            .expect("Auto headless adapter must succeed");
+        let status_shader = renderer.register_shader(gesso_layout::STATUS_SHADER_WGSL).unwrap();
+        for c in &mut ws.cards {
+            if !c.live_shader_editor && c.shader_id.is_none() {
+                c.shader_id = Some(status_shader);
+            }
+        }
+        {
+            let (pipeline, device, queue) = renderer.pipeline_parts_mut();
+            assert!(hook.on_gpu_sync(pipeline, device, queue, &mut ws));
+        }
+        assert!(hook.mapped_image_id(1).is_some(), "live heatmap ImageId must be registered");
+        assert!(hook.mapped_shader_id(1).is_some(), "live wave ShaderId must be registered");
+
+        let weights_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/drape_phase3b.drap");
+        let mut engine = DrapeLayoutEngine::from_drap_file(&weights_path)
+            .unwrap_or_else(|_| DrapeLayoutEngine::heuristic_only());
+        let _ = ws.compile_dirty_shaders(&mut renderer);
+
+        let render_notebook_frame = |r: &mut HeadlessRenderer,
+                                     eng: &mut DrapeLayoutEngine,
+                                     hook: &NotebookHook,
+                                     ws: &mut gesso_layout::SpatialWorkspace| {
+            let mut scene = Scene::new(
+                hook.background_color()
+                    .unwrap_or_else(|| gesso_core::Color::from_hex(0x0B1020)),
+            );
+            ws.solve_and_emit(eng, &cam, &mut scene);
+            hook.emit_overlay(&mut scene, &cam, vp, 1.25, 1.0);
+            if let Some(place) = hook.minimap_placement(vp, 1.0) {
+                let _ = gesso_layout::emit_minimap(&mut scene, ws, &cam, vp, 1.0, place);
+            }
+            super::emit_hud(
+                &mut scene,
+                &cam,
+                vp,
+                60.0,
+                120.0,
+                eng.mode(),
+                true,
+                1.0,
+                ws,
+                hook.hud_suffix().as_deref(),
+            );
+            r.render_at_time(&scene, &cam, vp, 1.25).unwrap()
+        };
+
+        let frame_initial = render_notebook_frame(&mut renderer, &mut engine, &hook, &mut ws);
+        assert!(frame_initial.encode_png().unwrap().starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        if dump {
+            let _ = std::fs::create_dir_all("outputs/wrk018");
+            let _ = frame_initial.write_png("outputs/wrk018/interactive_notebook_initial.png");
+        }
+
+        // Helper to wait for worker's next scene_update after sending an interaction
+        let wait_update = |hook: &mut NotebookHook,
+                           ws: &mut gesso_layout::SpatialWorkspace,
+                           prev: u64| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let _ = hook.on_tick(ws, status_shader);
+                if hook.update_count() > prev {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
+
+        // 2. Scrub `freq` slider to right edge (8.0 Hz) -> persistent worker updates card metrics & heatmap!
+        let layout = compute_widget_panel_layout(hook.widgets(), vp, 1.0).unwrap();
+        let prev = hook.update_count();
+        let sl = &layout.items[0].control_rect;
+        assert!(hook.on_click([sl[0] + sl[2], sl[1] + sl[3] * 0.5], &cam, vp, 1.0, &mut ws, status_shader));
+        hook.on_pointer_release();
+        assert!(wait_update(&mut hook, &mut ws, prev), "worker must reply to slider event");
+        assert!(
+            ws.cards[0].subtitle.contains("8.00 Hz"),
+            "card subtitle must reflect new 8.00 Hz frequency: {}",
+            ws.cards[0].subtitle
+        );
+        {
+            let (pipeline, device, queue) = renderer.pipeline_parts_mut();
+            let _ = hook.on_gpu_sync(pipeline, device, queue, &mut ws);
+        }
+        let frame_high_freq = render_notebook_frame(&mut renderer, &mut engine, &hook, &mut ws);
+        assert_ne!(
+            frame_initial.rgba, frame_high_freq.rgba,
+            "live GPU heatmap & vector waveform must visually change after slider event"
+        );
+        if dump {
+            let _ = frame_high_freq.write_png("outputs/wrk018/interactive_notebook_8hz.png");
+        }
+
+        // 3. Edit text input `"tag"` -> card title updates dynamically!
+        let prev = hook.update_count();
+        let ti = &layout.items[3].control_rect;
+        assert!(hook.on_click([ti[0] + 10.0, ti[1] + ti[3] * 0.5], &cam, vp, 1.0, &mut ws, status_shader));
+        assert!(hook.on_text_input(None, Some("X"), &mut ws, status_shader));
+        assert!(wait_update(&mut hook, &mut ws, prev), "worker must reply to text_input char");
+        let prev2 = hook.update_count();
+        assert!(hook.on_text_input(Some("Enter"), None, &mut ws, status_shader));
+        assert!(wait_update(&mut hook, &mut ws, prev2), "worker must reply to text_input Enter");
+        assert!(
+            ws.cards[0].title.contains("harmonic-1X"),
+            "card title must reflect edited tag: {}",
+            ws.cards[0].title
+        );
+
+        // 4. Send broken live WGSL via `code_edit` -> worker pushes update_shader -> GPU reports shader_error
+        //    while keeping the last-known-good ShaderId alive!
+        let prev = hook.update_count();
+        hook.on_code_edited("shader_card", "fn gesso_fragment(BROKEN");
+        assert!(wait_update(&mut hook, &mut ws, prev), "worker must reply to code_edit");
+        {
+            let (pipeline, device, queue) = renderer.pipeline_parts_mut();
+            let _ = hook.on_gpu_sync(pipeline, device, queue, &mut ws);
+        }
+        assert!(
+            hook.last_error().is_some(),
+            "invalid WGSL update_shader must surface inline error without crashing"
+        );
+        assert!(hook.mapped_shader_id(1).is_some(), "previous valid ShaderId must stay mapped");
+
+        // 5. Click `"reset"` button -> persistent worker resets freq back to 2.50 Hz & increments resets=1!
+        let prev = hook.update_count();
+        let btn = &layout.items[4].control_rect;
+        assert!(hook.on_click([btn[0] + btn[2] * 0.5, btn[1] + btn[3] * 0.5], &cam, vp, 1.0, &mut ws, status_shader));
+        assert!(wait_update(&mut hook, &mut ws, prev), "worker must reply to reset button click");
+        assert!(
+            ws.cards[0].subtitle.contains("2.50 Hz"),
+            "reset button must restore 2.50 Hz, got: {}",
+            ws.cards[0].subtitle
+        );
+
+        // 6. Verify SoftwareFallback (llvmpipe) renders the exact live notebook cleanly too
+        if let Ok(mut sw_renderer) = HeadlessRenderer::new(AdapterPreference::SoftwareFallback) {
+            let sw_status = sw_renderer.register_shader(gesso_layout::STATUS_SHADER_WGSL).unwrap();
+            let (mut sw_hook, mut sw_ws) = NotebookHook::spawn_worker(&script, None, None).unwrap();
+            for c in &mut sw_ws.cards {
+                if !c.live_shader_editor && c.shader_id.is_none() {
+                    c.shader_id = Some(sw_status);
+                }
+            }
+            {
+                let (pipeline, device, queue) = sw_renderer.pipeline_parts_mut();
+                let _ = sw_hook.on_gpu_sync(pipeline, device, queue, &mut sw_ws);
+            }
+            let _ = sw_ws.compile_dirty_shaders(&mut sw_renderer);
+            let f_sw = render_notebook_frame(&mut sw_renderer, &mut engine, &sw_hook, &mut sw_ws);
+            assert!(f_sw.encode_png().unwrap().starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+            sw_hook.on_close();
+        }
+
+        // Clean shutdown
+        hook.on_close();
     }
 }

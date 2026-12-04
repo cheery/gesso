@@ -424,6 +424,110 @@ class TestGessoPythonExamples(unittest.TestCase):
                 self.assertIn("<polyline ", svg_text)
                 self.assertIn("stroke-dasharray=", svg_text)
 
+    def test_spec016_bidirectional_notebook_protocol_worker_and_export(self) -> None:
+        """Verify Notebook NDJSON v2 loopback, persistent _worker subprocess, reload, and export."""
+        import io
+        import json
+        import os
+        import subprocess
+        import xml.etree.ElementTree as ET
+
+        from gesso import Camera, Color, Notebook, Scene
+
+        # 1. In-process NDJSON loopback with slider, toggle, button, text_input, and error recovery
+        app = Notebook(title="Unit Loopback", camera=Camera((0.0, 0.0), 1.0))
+        app.slider("gain", "Gain", 0.0, 10.0, value=2.0, step=0.5)
+        app.toggle("enabled", "Enabled", value=True)
+        app.text_input("note", "Note", value="init")
+        app.button("boom", "Trigger Error")
+        clicks: list[str] = []
+
+        @app.on_click("boom")
+        def _boom(ctx: object) -> None:
+            clicks.append("boom")
+            raise RuntimeError("intentional callback error")
+
+        @app.render
+        def _draw(ctx: object) -> Scene:
+            s = Scene(Color.from_hex(0x0B1020))
+            s.rounded_rect(-50, -50, 100, 100, fill=Color.from_hex(0x38BDF8))
+            return s
+
+        in_lines = "\n".join([
+            json.dumps({"type": "ready", "protocol": 2, "viewport": [1280, 720]}),
+            json.dumps({"type": "widget_event", "id": "gain", "kind": "slider", "value": 7.5}),
+            json.dumps({"type": "widget_event", "id": "enabled", "kind": "toggle", "value": False}),
+            json.dumps({"type": "widget_event", "id": "note", "kind": "text_input", "value": "hi", "submitted": True}),
+            json.dumps({"type": "widget_event", "id": "boom", "kind": "button", "value": True}),
+            json.dumps({"type": "close"}),
+        ]) + "\n"
+        out_buf = io.StringIO()
+        rc = app.serve_stdio(io.StringIO(in_lines), out_buf)
+        self.assertEqual(rc, 0)
+        self.assertEqual(app.value("gain"), 7.5)
+        self.assertEqual(app.value("enabled"), False)
+        self.assertEqual(app.value("note"), "hi")
+        self.assertEqual(clicks, ["boom"])
+
+        out_msgs = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+        types = [m["type"] for m in out_msgs]
+        self.assertEqual(types.count("scene_update"), 4)
+        self.assertIn("error", types)
+        err_msg = next(m for m in out_msgs if m["type"] == "error")
+        self.assertIn("intentional callback error", err_msg["message"])
+
+        # 2. Persistent subprocess worker (`python3 -u -m gesso._worker interactive_wave_notebook.py`)
+        script_path = REPO_ROOT / "python" / "examples" / "interactive_wave_notebook.py"
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_ROOT / "python")
+        worker_in = "\n".join([
+            json.dumps({"type": "ready", "protocol": 2, "viewport": [1280, 720]}),
+            json.dumps({"type": "widget_event", "id": "freq", "kind": "slider", "value": 6.0}),
+            json.dumps({"type": "reload_script"}),
+            json.dumps({"type": "close"}),
+        ]) + "\n"
+        proc = subprocess.run(
+            [sys.executable, "-u", "-m", "gesso._worker", str(script_path)],
+            input=worker_in,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"worker failed: {proc.stderr}")
+        w_msgs = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+        scene_updates = [m for m in w_msgs if m["type"] == "scene_update"]
+        image_updates = [m for m in w_msgs if m["type"] == "update_image"]
+        shader_updates = [m for m in w_msgs if m["type"] == "update_shader"]
+        self.assertGreaterEqual(len(scene_updates), 3)
+        self.assertGreaterEqual(len(image_updates), 3)
+        # Shader is uploaded on initial ready + reload_script, skipping redundant recompile on slider drag!
+        self.assertEqual(len(shader_updates), 2)
+        # Reload must preserve live slider value `6.0`!
+        last_widgets = {w["id"]: w for w in scene_updates[-1]["doc"]["widgets"]}
+        self.assertAlmostEqual(float(last_widgets["freq"]["value"]), 6.0, places=5)
+        self.assertIn("6.00 Hz", scene_updates[-1]["doc"]["cards"][0]["subtitle"])
+
+        # 3. Export PNG + SVG directly from interactive_wave_notebook.py --export-dir
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_exp = subprocess.run(
+                [sys.executable, str(script_path), "--export-dir", tmp],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc_exp.returncode, 0, f"export failed: {proc_exp.stderr}")
+            png_path = Path(tmp) / "interactive_wave.png"
+            svg_path = Path(tmp) / "interactive_wave.svg"
+            self.assertTrue(png_path.is_file() and svg_path.is_file())
+            w, h, rgba = _decode_png_rgba(png_path.read_bytes())
+            self.assertEqual((w, h), (1280, 720))
+            _, var = _region_stats(rgba, w, 120, 120, 1160, 660, step=8)
+            self.assertGreater(var, 400.0)
+            root = ET.fromstring(svg_path.read_text(encoding="utf-8"))
+            self.assertTrue(root.tag.endswith("svg"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

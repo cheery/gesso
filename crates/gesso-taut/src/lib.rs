@@ -5,11 +5,13 @@ pub mod client;
 pub mod mapper;
 pub mod overlay;
 pub mod protocol;
+pub mod telemetry;
 
 pub use app::{TautBackend, TautCanvasHook};
 pub use client::{TautSocketClient, default_socket_path, named_socket_path};
 pub use mapper::{
-    EdgeMeta, MicroPaneMode, sync_snapshot_to_workspace, sync_snapshot_to_workspace_with_mode,
+    EdgeMeta, MicroPaneMode, sync_snapshot_to_workspace, sync_snapshot_to_workspace_full,
+    sync_snapshot_to_workspace_with_mode,
 };
 pub use overlay::{
     ActiveDrawer, OverlayButton, OverlayScreenLayout, WorkbenchAction, WorkbenchUiState,
@@ -23,6 +25,7 @@ pub use protocol::{
     parse_diff, parse_event, parse_faults, parse_graph, parse_inspect, parse_logs,
     parse_review_detail, parse_reviews, parse_snapshots, parse_status,
 };
+pub use telemetry::{DEFAULT_HISTORY_CAP, NodeTelemetryBuffer, TelemetryHistory};
 
 #[cfg(test)]
 mod tests {
@@ -1029,6 +1032,140 @@ warning: [WARN] grants host write access to /etc";
                 let _ = frame_micro.write_png("outputs/wrk008/micro_inspect.png");
                 let _ = frame_diff.write_png("outputs/wrk008/diff_drawer.png");
                 let _ = frame_snaps.write_png("outputs/wrk008/snapshots_drawer.png");
+            }
+        }
+    }
+
+    /// SPEC-008 Example 3: Bounded `TelemetryHistory` ring buffer & `drape-core` mapping.
+    #[test]
+    fn spec008_example_3_telemetry_history_ring_buffer_and_mapping() {
+        let mut engine = load_drape_engine();
+        let mut hist = TelemetryHistory::new(48);
+
+        for step in 1..=60u64 {
+            let mut snap = demo_diamond_snapshot(false);
+            for st in &mut snap.status.nodes {
+                st.cpu_usage_usec = Some(step * 100);
+                st.memory_current = Some(step * 1024 * 1024);
+            }
+            hist.record_snapshot(&snap);
+        }
+
+        let src_buf = hist.get("source").expect("source telemetry recorded");
+        assert_eq!(src_buf.cpu_ms.len(), 48);
+        assert_eq!(src_buf.mem_mb.len(), 48);
+        assert!((src_buf.cpu_ms.back().copied().unwrap() - 6.0).abs() < 1e-6);
+        assert!((src_buf.mem_mb.back().copied().unwrap() - 60.0).abs() < 1e-6);
+
+        let snap = demo_diamond_snapshot(false);
+        let mut ws = SpatialWorkspace::new();
+        let _ = sync_snapshot_to_workspace_full(
+            &snap,
+            &mut ws,
+            None,
+            MicroPaneMode::Combined,
+            Some(&hist),
+        );
+        for card in &ws.cards {
+            assert_eq!(card.sparklines.len(), 2);
+            assert_eq!(card.sparklines[0].label, "CPU");
+            assert_eq!(card.sparklines[1].label, "MEM");
+        }
+        for zoom in [0.68, 1.35] {
+            let cam = Camera2D::new([0.0, 0.0], zoom);
+            let _ = ws.solve_all(&mut engine, &cam);
+            for card in &ws.cards {
+                let s = card.last_solved().unwrap();
+                assert!(verify_hard_invariants(&s.tree, &s.result).is_empty());
+                assert!(s.sparkline_rect.is_some());
+            }
+        }
+    }
+
+    /// SPEC-008 Example 4: Headless golden renders of Taut Meso/Micro telemetry sparkline cards.
+    #[test]
+    fn spec008_example_4_headless_golden_taut_sparkline_cards() {
+        let mut engine = load_drape_engine();
+        let vp = Viewport::new(1280, 720);
+        let ui_scale = 1.25;
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let shader_id = renderer.register_shader(STATUS_SHADER_WGSL).unwrap();
+            let snap = demo_diamond_snapshot(false);
+            let hist = TelemetryHistory::seeded_for_demo(&snap);
+
+            let mut ws = SpatialWorkspace::new();
+            let edges = sync_snapshot_to_workspace_full(
+                &snap,
+                &mut ws,
+                Some(shader_id),
+                MicroPaneMode::Combined,
+                Some(&hist),
+            );
+            let ui = WorkbenchUiState::default();
+
+            for (label, zoom, center, expected_tier) in [
+                ("taut_sparkline_meso", 0.65, [0.0, 0.0], SemanticTier::Meso),
+                ("taut_sparkline_micro", 1.32, [-450.0, 0.0], SemanticTier::Micro),
+            ] {
+                let cam = Camera2D::new(center, zoom);
+                let mut scene = Scene::new(Color::from_hex(0x0B1020));
+                ws.solve_and_emit(&mut engine, &cam, &mut scene);
+                emit_taut_workbench(
+                    &mut scene,
+                    &ws,
+                    &snap,
+                    &edges,
+                    &cam,
+                    vp,
+                    0.9,
+                    ui_scale,
+                    Some("source"),
+                    &ui,
+                );
+                assert_eq!(ws.cards[0].last_solved().unwrap().tier, expected_tier);
+
+                let frame = renderer.render_at_time(&scene, &cam, vp, 0.9).unwrap();
+                assert!(frame
+                    .encode_png()
+                    .unwrap()
+                    .starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+                // Confirm distinct cyan (CPU) & emerald (MEM) sparkline pixels inside source card's sparkline_rect
+                let sr = ws.cards[0].last_solved().unwrap().sparkline_rect.unwrap();
+                let tl = cam.world_to_screen([sr.x, sr.y], vp);
+                let br = cam.world_to_screen([sr.x + sr.w, sr.y + sr.h], vp);
+                let x0 = (tl[0].max(0.0) as u32).min(vp.width - 1);
+                let y0 = (tl[1].max(0.0) as u32).min(vp.height - 1);
+                let x1 = (br[0].max(0.0) as u32).min(vp.width);
+                let y1 = (br[1].max(0.0) as u32).min(vp.height);
+                let mut cyan_px = 0usize;
+                let mut green_px = 0usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let [r, g, b, _] = frame.pixel(x, y);
+                        if b > 140 && g > 110 && r < 110 {
+                            cyan_px += 1;
+                        }
+                        if g > 130 && r < 100 && b < 130 {
+                            green_px += 1;
+                        }
+                    }
+                }
+                assert!(
+                    cyan_px > 40 && green_px > 40,
+                    "{label}: expected cyan ({cyan_px}) and green ({green_px}) sparkline pixels inside {sr:?}"
+                );
+
+                if dump && pref == AdapterPreference::Auto {
+                    let _ = std::fs::create_dir_all("outputs/wrk010");
+                    let _ = frame.write_png(format!("outputs/wrk010/{label}.png"));
+                }
             }
         }
     }

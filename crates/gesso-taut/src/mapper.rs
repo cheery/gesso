@@ -6,11 +6,12 @@ use gesso_core::{Color, ShaderId, WorldRect};
 use gesso_layout::{CanvasCard, CanvasEdge, CardMetric, CardStatus, SpatialWorkspace};
 
 use crate::protocol::{TautGraphNode, TautNodeStatus, TautSnapshot};
+use crate::telemetry::TelemetryHistory;
 
 const DEFAULT_CARD_W: f64 = 380.0;
-const DEFAULT_CARD_H: f64 = 310.0;
+const DEFAULT_CARD_H: f64 = 365.0;
 const LEVEL_COL_STEP: f64 = 480.0;
-const LEVEL_ROW_STEP: f64 = 370.0;
+const LEVEL_ROW_STEP: f64 = 415.0;
 
 /// Controls what `Micro`-tier node cards display inside their Drape-solved detail pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,6 +69,17 @@ pub fn sync_snapshot_to_workspace_with_mode(
     workspace: &mut SpatialWorkspace,
     status_shader: Option<ShaderId>,
     pane_mode: MicroPaneMode,
+) -> Vec<EdgeMeta> {
+    sync_snapshot_to_workspace_full(snapshot, workspace, status_shader, pane_mode, None)
+}
+
+/// Apply `snapshot` + optional `TelemetryHistory` sparklines into `workspace`.
+pub fn sync_snapshot_to_workspace_full(
+    snapshot: &TautSnapshot,
+    workspace: &mut SpatialWorkspace,
+    status_shader: Option<ShaderId>,
+    pane_mode: MicroPaneMode,
+    telemetry: Option<&TelemetryHistory>,
 ) -> Vec<EdgeMeta> {
     // Preserve existing user-positioned WorldRects by node id
     let prev_rects: HashMap<String, WorldRect> = workspace
@@ -166,6 +178,11 @@ pub fn sync_snapshot_to_workspace_with_mode(
                     Color::from_hex(0xF59E0B),
                 ),
             ];
+
+            if let Some(hist) = telemetry {
+                card.sparklines =
+                    hist.sparkline_series_for(&g.node, card_status == CardStatus::Fault);
+            }
 
             // Build Micro detail pane lines according to MicroPaneMode (INSPECT + LOGS)
             let log_lines: Vec<String> = if let Some(lines) = snapshot.logs.get(&g.node) {

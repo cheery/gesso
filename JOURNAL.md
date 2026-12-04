@@ -195,3 +195,24 @@
 - **Learned:** `wgpu 24`'s `Error::Validation` formats `naga` diagnostics under `Shader '' parsing error: ...` and `┌─ wgsl:<line>:<col>` rather than a bare `error:` prefix; parsing both `"parsing error:"` / `"validation error:"` and subtracting the template line offset turns raw `wgpu` validation dumps into crisp inline user-line diagnostics (`WGSL line 7:2: expected ...`).
 - **Mistakes & mechanism:** First-pass `format_wgsl_validation_error` fell back to `"Validation Error | In Device::create_shader_module"` (caught immediately by visual inspection of `live_wgsl_error` PNG), and an overly broad `edit_file` target in `crates/gesso-window/src/lib.rs` matched the `bug_001` test's literal string. Mechanism: keep visual PNG inspection mandatory for every visual milestone, and include surrounding context lines in `edit_file` targets whenever a symbol name may appear in source-guard tests.
 - **Next:** Ready to commit `WRK-008` + `WRK-009` (or test `gesso_demo` / `gesso_taut` interactively) and proceed to `WRK-010` (unified GPU telemetry sparklines inside canvas cards) or `WRK-011` (Python spatial scripting examples).
+
+## 2026-12-04 — Unified GPU Telemetry Sparklines & Time-Series Charts (`WRK-010`)
+
+### Decisions
+
+- **DEC-013 — First-class `DrawCmd::SparklineChart` + hardware gradient `crates/gesso-core/src/shaders/area_fill.wgsl` inside `GessoPipeline`'s single render pass, paired with `CardSlot::Sparkline` and bounded `TelemetryHistory`**
+  - **Why:** Composing rounded SDF chart shells, horizontal gridlines, smooth hardware-interpolated vertical-gradient area fills (`crates/gesso-core/src/shaders/area_fill.wgsl`), anti-aliased SDF capsule polylines (`crates/gesso-core/src/shaders/bezier_edge.wgsl`), and terminal reading dots inside `GessoPipeline`'s existing single `wgpu::RenderPass` preserves strict painter's order, million-unit `f64` precision, and zero display dependency across Intel Arc Vulkan and `llvmpipe`. Treating the sparkline as a `NodeRole::Media` child (`CardSlot::Sparkline`) inside `CanvasCard`'s `UiTree` guarantees `0.0%` `drape-core` violations at both `Meso` and `Micro` zoom. Bounding `TelemetryHistory` to 48 samples per node and sampling live `STATUS` at 1 Hz keeps memory constant and laptop CPU quiet.
+  - **Rejected:** Rasterizing sparklines to CPU bitmaps/textures per frame (breaks Gesso's unified GPU pipeline invariant and degrades under deep zoom) or drawing charts outside `drape-core`'s `UiTree` (risks overlapping KPI cards when resizing).
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release`: **36/36 Rust tests passed, 0 warnings** (`10` `gesso-core`, `1` `gesso-ffi`, `10` `gesso-layout`, `13` `gesso-taut`, `2` `gesso-window`).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **3/3 Python tests passed**.
+- `python3 tools/gate.py`: **8/8 gates passed**.
+- Visual PNG inspection of rendered `taut_sparkline_meso` and `taut_sparkline_micro` caught and fixed vertical KPI stacking in `Meso` cards (`MetricsPanel` `max_h: 136.0`).
+
+### Kaizen
+
+- **Learned:** Adding a `CardSlot::Sparkline` above `MetricsPanel` in `Meso` cards reduced remaining vertical space enough that `MetricsPanel`'s unbounded `max_h: INFINITY` caused `drape-core` to pick a 3-row `Column` topology (clipping the 3rd KPI card); capping `MetricsPanel`'s `Meso` `pref_h: 76.0` and `max_h: 136.0` restored clean 2-column grid layout with zero clipping.
+- **Mistakes & mechanism:** Bare WGSL filenames in `specs/008-gpu-telemetry-sparklines.md` tripped `path_references` on first check, and `Meso` `MetricsPanel` stacked vertically until spotted in the rendered PNG. Mechanism: always cite full repo-relative shader paths in markdown and keep visual PNG inspection mandatory for every layout/rendering change.
+- **Next:** Ready to commit `WRK-010` and pull `WRK-011` (Python spatial scripting & diagram/UI generation examples) as the final queued milestone.

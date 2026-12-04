@@ -103,6 +103,44 @@ pub struct ShaderRectCmd {
     pub params: [f32; 4],
 }
 
+/// One time-series trace rendered inside a `SparklineChartCmd`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparklineSeries {
+    pub label: String,
+    pub values: Vec<f64>,
+    pub stroke_color: Color,
+    /// Translucent vertical-gradient fill beneath the curve (`alpha == 0` disables area fill).
+    pub fill_color: Color,
+    pub stroke_width: f64,
+    /// Optional explicit `[min, max]` Y-axis domain; when `None`, auto-scales from finite samples.
+    pub domain: Option<[f64; 2]>,
+}
+
+impl SparklineSeries {
+    pub fn new(label: impl Into<String>, values: Vec<f64>, stroke_color: Color) -> Self {
+        Self {
+            label: label.into(),
+            values,
+            stroke_color,
+            fill_color: stroke_color.with_alpha(64),
+            stroke_width: 2.0,
+            domain: None,
+        }
+    }
+}
+
+/// Anti-aliased multi-series GPU sparkline / area chart primitive executed in the unified pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparklineChartCmd {
+    pub rect: WorldRect,
+    pub corner_radius: f64,
+    pub background: Color,
+    pub border_color: Color,
+    pub grid_color: Color,
+    pub grid_lines: u32,
+    pub series: Vec<SparklineSeries>,
+}
+
 /// Ordered draw commands executed in painter's order inside a single `wgpu::RenderPass`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DrawCmd {
@@ -110,6 +148,7 @@ pub enum DrawCmd {
     CubicBezier(CubicBezierCmd),
     Text(TextCmd),
     ShaderRect(ShaderRectCmd),
+    SparklineChart(SparklineChartCmd),
     PushClip(WorldRect),
     PopClip,
 }
@@ -238,6 +277,10 @@ impl Scene {
             shader_id,
             params,
         }));
+    }
+
+    pub fn push_sparkline_chart(&mut self, cmd: SparklineChartCmd) {
+        self.commands.push(DrawCmd::SparklineChart(cmd));
     }
 
     pub fn push_clip(&mut self, rect: WorldRect) {

@@ -4,24 +4,30 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use gesso_core::{Camera2D, Scene, ShaderId, Viewport};
 use gesso_layout::SpatialWorkspace;
 use gesso_window::CanvasHook;
 
 use crate::client::TautSocketClient;
-use crate::mapper::{EdgeMeta, sync_snapshot_to_workspace_with_mode};
+use crate::mapper::{EdgeMeta, sync_snapshot_to_workspace_full};
 use crate::overlay::{
     ActiveDrawer, WorkbenchAction, WorkbenchUiState, emit_taut_workbench, hit_test_workbench,
     point_hits_overlay_panel,
 };
-use crate::protocol::{TautEvent, TautSnapshot, TautSnapshotEntry, demo_diamond_snapshot};
+use crate::protocol::{TautEvent, TautSnapshot, TautSnapshotEntry, demo_diamond_snapshot, parse_status};
+use crate::telemetry::TelemetryHistory;
+
+/// Lightweight live `STATUS` telemetry sample interval (1 Hz keeps laptop CPU quiet).
+const LIVE_TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 pub enum TautBackend {
     Live {
         client: TautSocketClient,
         watch_rx: Option<mpsc::Receiver<TautEvent>>,
         canvas_path: Option<PathBuf>,
+        last_telemetry_sample: Instant,
     },
     OfflineDemo {
         seq_counter: u64,
@@ -34,6 +40,7 @@ pub enum TautBackend {
 pub struct TautCanvasHook {
     backend: TautBackend,
     snapshot: TautSnapshot,
+    telemetry: TelemetryHistory,
     edges: Vec<EdgeMeta>,
     ui_state: WorkbenchUiState,
     last_action_msg: String,
@@ -52,10 +59,17 @@ impl TautCanvasHook {
     ) -> Result<(Self, SpatialWorkspace), String> {
         let watch_rx = client.spawn_watch().ok();
         let snapshot = client.fetch_snapshot_with_canvas(Vec::new(), canvas_path.as_deref())?;
+        let mut telemetry = TelemetryHistory::default();
+        telemetry.record_snapshot(&snapshot);
         let ui_state = WorkbenchUiState::default();
         let mut ws = SpatialWorkspace::new();
-        let edges =
-            sync_snapshot_to_workspace_with_mode(&snapshot, &mut ws, None, ui_state.micro_pane_mode);
+        let edges = sync_snapshot_to_workspace_full(
+            &snapshot,
+            &mut ws,
+            None,
+            ui_state.micro_pane_mode,
+            Some(&telemetry),
+        );
         let msg = format!(
             "LIVE {} ({})",
             client.sock_path().display(),
@@ -72,8 +86,10 @@ impl TautCanvasHook {
                     client,
                     watch_rx,
                     canvas_path,
+                    last_telemetry_sample: Instant::now(),
                 },
                 snapshot,
+                telemetry,
                 edges,
                 ui_state,
                 last_action_msg: msg,
@@ -86,10 +102,16 @@ impl TautCanvasHook {
 
     pub fn offline_demo() -> (Self, SpatialWorkspace) {
         let snapshot = demo_diamond_snapshot(false);
+        let telemetry = TelemetryHistory::seeded_for_demo(&snapshot);
         let ui_state = WorkbenchUiState::default();
         let mut ws = SpatialWorkspace::new();
-        let edges =
-            sync_snapshot_to_workspace_with_mode(&snapshot, &mut ws, None, ui_state.micro_pane_mode);
+        let edges = sync_snapshot_to_workspace_full(
+            &snapshot,
+            &mut ws,
+            None,
+            ui_state.micro_pane_mode,
+            Some(&telemetry),
+        );
         let selected_node_cache = ws
             .selected_card
             .and_then(|i| ws.cards.get(i))
@@ -104,6 +126,7 @@ impl TautCanvasHook {
                     reload_applied: false,
                 },
                 snapshot,
+                telemetry,
                 edges,
                 ui_state,
                 last_action_msg: "DEMO | Click controls or P/I/S/T/D/F/A/X/!".to_string(),
@@ -116,6 +139,10 @@ impl TautCanvasHook {
 
     pub fn snapshot(&self) -> &TautSnapshot {
         &self.snapshot
+    }
+
+    pub fn telemetry(&self) -> &TelemetryHistory {
+        &self.telemetry
     }
 
     pub fn ui_state(&self) -> &WorkbenchUiState {
@@ -139,11 +166,12 @@ impl TautCanvasHook {
     }
 
     fn resync_workspace(&mut self, workspace: &mut SpatialWorkspace, status_shader: ShaderId) {
-        self.edges = sync_snapshot_to_workspace_with_mode(
+        self.edges = sync_snapshot_to_workspace_full(
             &self.snapshot,
             workspace,
             Some(status_shader),
             self.ui_state.micro_pane_mode,
+            Some(&self.telemetry),
         );
         self.sync_workspace_cache(workspace);
     }
@@ -152,18 +180,48 @@ impl TautCanvasHook {
         if let TautBackend::Live {
             client,
             canvas_path,
+            last_telemetry_sample,
             ..
-        } = &self.backend
+        } = &mut self.backend
         {
             let events = self.snapshot.recent_events.clone();
             match client.fetch_snapshot_with_canvas(events, canvas_path.as_deref()) {
                 Ok(snap) => {
+                    *last_telemetry_sample = Instant::now();
                     self.snapshot = snap;
+                    self.telemetry.record_snapshot(&self.snapshot);
                     self.resync_workspace(workspace, status_shader);
                     return true;
                 }
                 Err(e) => {
                     self.last_action_msg = format!("refresh err: {e}");
+                }
+            }
+        }
+        false
+    }
+
+    fn refresh_live_telemetry(
+        &mut self,
+        workspace: &mut SpatialWorkspace,
+        status_shader: ShaderId,
+    ) -> bool {
+        if let TautBackend::Live {
+            client,
+            last_telemetry_sample,
+            ..
+        } = &mut self.backend
+        {
+            if last_telemetry_sample.elapsed() < LIVE_TELEMETRY_INTERVAL {
+                return false;
+            }
+            *last_telemetry_sample = Instant::now();
+            if let Ok(raw) = client.send_command("STATUS") {
+                if let Ok(status) = parse_status(&raw) {
+                    self.snapshot.status = status;
+                    self.telemetry.record_snapshot(&self.snapshot);
+                    self.resync_workspace(workspace, status_shader);
+                    return true;
                 }
             }
         }
@@ -353,6 +411,7 @@ impl TautCanvasHook {
                             }),
                         });
                         self.snapshot = next;
+                        self.telemetry = TelemetryHistory::seeded_for_demo(&self.snapshot);
                         self.resync_workspace(workspace, status_shader);
                         self.last_action_msg = if was_halted {
                             "ANDON cleared".to_string()
@@ -851,7 +910,7 @@ impl CanvasHook for TautCanvasHook {
             }
             return self.refresh_live(workspace, status_shader);
         }
-        false
+        self.refresh_live_telemetry(workspace, status_shader)
     }
 
     fn on_pointer_move(
@@ -1030,6 +1089,8 @@ impl CanvasHook for TautCanvasHook {
                             to: Some("left".into()),
                             detail: Some("x=42".into()),
                         });
+                        self.telemetry.record_demo_pulse(&self.snapshot, seq);
+                        self.resync_workspace(workspace, status_shader);
                         self.last_action_msg = format!("WATCH pulse #{seq}");
                     }
                 }

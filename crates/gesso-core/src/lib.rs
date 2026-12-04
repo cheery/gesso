@@ -13,7 +13,7 @@ pub use headless::{AdapterPreference, AdapterSummary, HeadlessRenderer, Rendered
 pub use pipeline::GessoPipeline;
 pub use scene::{
     Color, CubicBezierCmd, DrawCmd, FontFamily, RoundedRectCmd, Scene, ShaderId, ShaderRectCmd,
-    TextCmd,
+    SparklineChartCmd, SparklineSeries, TextCmd,
 };
 pub use text::TextEngine;
 
@@ -478,6 +478,111 @@ fn gesso_fragment(_uv: vec2<f32>, _local_px: vec2<f32>, _u: GessoUniforms) -> ve
             assert!(
                 px_keep[2] > 210 && px_keep[1] < 90,
                 "last-known-good blue pipeline must survive invalid update, got {px_keep:?}"
+            );
+        }
+    }
+
+    /// SPEC-008 Example 1: Single-pass multi-series GPU sparkline rendering, clipping & edge cases.
+    #[test]
+    fn spec008_example_1_gpu_sparkline_multi_series_and_edge_cases() {
+        let bg = Color::from_hex(0x0B1020);
+        let bg_px = [0x0B, 0x10, 0x20, 0xFF];
+        let chart_rect = WorldRect::new(-160.0, -80.0, 320.0, 160.0);
+        let chart_cmd = SparklineChartCmd {
+            rect: chart_rect,
+            corner_radius: 8.0,
+            background: Color::from_hex(0x111827),
+            border_color: Color::from_hex(0x334155),
+            grid_color: Color::rgba(148, 163, 184, 38),
+            grid_lines: 3,
+            series: vec![
+                SparklineSeries::new(
+                    "CPU",
+                    vec![1.0, 3.0, 2.0, 5.0, 8.0, 6.5, 9.2],
+                    Color::from_hex(0x38BDF8),
+                ),
+                SparklineSeries::new(
+                    "MEM",
+                    vec![6.0, 4.0, 5.0, 3.0, 4.0, 4.5, 3.8],
+                    Color::from_hex(0x22C55E),
+                ),
+            ],
+        };
+
+        let mut scene = Scene::new(bg);
+        scene.push_sparkline_chart(chart_cmd.clone());
+
+        let vp = Viewport::new(400, 240);
+        let cam = Camera2D::new([0.0, 0.0], 1.0);
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut r) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let frame = r.render(&scene, &cam, vp).unwrap();
+            let png = frame.encode_png().unwrap();
+            assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            // Check cyan and emerald series pixels appear strictly inside the chart bounds
+            let mut cyan_inside = 0usize;
+            let mut green_inside = 0usize;
+            for y in 42..198 {
+                for x in 42..358 {
+                    let [rv, gv, bv, _] = frame.pixel(x, y);
+                    if bv > 140 && gv > 110 && rv < 110 {
+                        cyan_inside += 1;
+                    }
+                    if gv > 130 && rv < 100 && bv < 130 {
+                        green_inside += 1;
+                    }
+                }
+            }
+            assert!(
+                cyan_inside > 80 && green_inside > 80,
+                "Adapter {:?}: expected both cyan ({cyan_inside}) and green ({green_inside}) sparkline pixels",
+                r.adapter_summary()
+            );
+
+            // Verify zero pixel leak outside chart rect
+            assert_pixel_near(frame.pixel(5, 5), bg_px, 2, "outside top-left");
+            assert_pixel_near(frame.pixel(394, 234), bg_px, 2, "outside bottom-right");
+
+            // Edge cases: empty, single sample, constant flat line, and NaN/Inf values
+            let mut edge_scene = Scene::new(bg);
+            edge_scene.push_sparkline_chart(SparklineChartCmd {
+                rect: chart_rect,
+                corner_radius: 6.0,
+                background: Color::from_hex(0x111827),
+                border_color: Color::from_hex(0x334155),
+                grid_color: Color::TRANSPARENT,
+                grid_lines: 0,
+                series: vec![
+                    SparklineSeries::new("empty", vec![], Color::from_hex(0x38BDF8)),
+                    SparklineSeries::new("single", vec![42.0], Color::from_hex(0x22C55E)),
+                    SparklineSeries::new("flat", vec![5.0, 5.0, 5.0], Color::from_hex(0xF59E0B)),
+                    SparklineSeries::new(
+                        "nan_safe",
+                        vec![1.0, f64::NAN, f64::INFINITY, 2.0],
+                        Color::from_hex(0xEF4444),
+                    ),
+                ],
+            });
+            let f_edge = r.render(&edge_scene, &cam, vp).unwrap();
+            assert!(count_non_bg_pixels(&f_edge, bg_px, 6) > 500);
+
+            // Million-offset world-space precision test
+            let mut far_scene = Scene::new(bg);
+            let mut far_cmd = chart_cmd.clone();
+            far_cmd.rect = WorldRect::new(1_000_000.0 - 160.0, -500_000.0 - 80.0, 320.0, 160.0);
+            far_scene.push_sparkline_chart(far_cmd);
+            let cam_far = Camera2D::new([1_000_000.0, -500_000.0], 1.0);
+            let f_far = r.render(&far_scene, &cam_far, vp).unwrap();
+            let c_orig = count_non_bg_pixels(&frame, bg_px, 6);
+            let c_far = count_non_bg_pixels(&f_far, bg_px, 6);
+            assert!(
+                c_orig.abs_diff(c_far) < 250,
+                "million-offset sparkline coverage drifted: orig={c_orig} vs far={c_far}"
             );
         }
     }

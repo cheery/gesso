@@ -551,4 +551,63 @@ fn gesso_fragment(_uv: vec2<f32>, _p: vec2<f32>, _u: GessoUniforms) -> vec4<f32>
             }
         }
     }
+
+    /// SPEC-008 Example 2: `drape-core` card slot reflow with multi-series sparklines across tiers.
+    #[test]
+    fn spec008_example_2_drape_card_sparkline_slot_zero_violations() {
+        let mut engine = load_test_engine();
+        let mut card = CanvasCard::new(
+            "tele",
+            "taut::worker",
+            "lvl 1 · live telemetry",
+            WorldRect::new(0.0, 0.0, 380.0, 360.0),
+            CardStatus::Running,
+        );
+        card.metrics = vec![
+            CardMetric::new("CPU", "2.1 ms", Color::from_hex(0x38BDF8)),
+            CardMetric::new("MEM", "14.2 MB", Color::from_hex(0x22C55E)),
+            CardMetric::new("LEASES", "2 in", Color::from_hex(0xF59E0B)),
+        ];
+        card.sparklines = vec![
+            gesso_core::SparklineSeries::new(
+                "CPU",
+                vec![0.4, 0.9, 1.5, 2.3, 1.9, 2.1],
+                Color::from_hex(0x38BDF8),
+            ),
+            gesso_core::SparklineSeries::new(
+                "MEM",
+                vec![11.0, 12.1, 13.4, 13.9, 14.0, 14.2],
+                Color::from_hex(0x22C55E),
+            ),
+        ];
+        card.code_lines = vec!["[00:01] running".into(), "[00:02] react(0,0) ok".into()];
+
+        // Macro omits sparkline slot
+        let s_macro = card.solve(&mut engine, &Camera2D::new([0.0, 0.0], 0.35));
+        assert_eq!(s_macro.tier, SemanticTier::Macro);
+        assert!(s_macro.sparkline_rect.is_none());
+        assert!(verify_hard_invariants(&s_macro.tree, &s_macro.result).is_empty());
+
+        // Meso & Micro both allocate non-overlapping sparkline_rect inside card.rect
+        for (zoom, expected) in [(0.85, SemanticTier::Meso), (1.50, SemanticTier::Micro)] {
+            let s = card.solve(&mut engine, &Camera2D::new([0.0, 0.0], zoom));
+            assert_eq!(s.tier, expected);
+            assert!(verify_hard_invariants(&s.tree, &s.result).is_empty());
+            let sr = s.sparkline_rect.expect("Meso/Micro must allocate sparkline_rect");
+            assert!(sr.x >= card.rect.x && sr.y >= card.rect.y);
+            assert!(sr.x + sr.w <= card.rect.x + card.rect.w + 0.5);
+            assert!(sr.y + sr.h <= card.rect.y + card.rect.h + 0.5);
+            assert!(sr.h >= 48.0);
+        }
+
+        // Resize sweep across [240..=640] in Micro -> 0 drape-core violations
+        let cam_micro = Camera2D::new([0.0, 0.0], 2.5);
+        for w in (240..=640).step_by(20) {
+            card.resize_to(w as f64, 380.0);
+            let s = card.solve(&mut engine, &cam_micro);
+            let v = verify_hard_invariants(&s.tree, &s.result);
+            assert!(v.is_empty(), "width={w}: violations={v:?}");
+            assert!(s.sparkline_rect.is_some());
+        }
+    }
 }

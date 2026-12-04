@@ -4,14 +4,9 @@
 
 ## Now
 
-*(Empty — `WRK-008` and `WRK-009` verified! Ready for Henri's review and next milestone.)*
+*(Empty — `WRK-010` GPU telemetry sparklines verified! Ready for review or `WRK-011`.)*
 
 ## Next
-
-### WRK-010 — Unified GPU telemetry sparklines and time-series charts inside canvas cards
-- **Because:** Diagrams and charts are first-class primitives in Gesso's unified pipeline, and live `cpu_usage_usec` / `memory_current` sparklines make Taut node cards immediately informative at `Meso` and `Micro` zoom.
-- **Postcondition:** Single-pass `GessoPipeline` renders anti-aliased multi-series sparklines/area charts inside `drape`-solved card slots with zero display dependency, verified by headless golden tests and wired to live Taut telemetry history.
-- **Spec:** Pending (author spec 008 before pulling)
 
 ### WRK-011 — Python spatial scripting & diagram/UI generation examples
 - **Because:** Exposing runnable, well-documented Python workflows (`python/gesso/`) demonstrates Gesso as a scriptable visual engine for diagrams, dashboards, and automated visual regression pipelines.
@@ -19,6 +14,12 @@
 - **Spec:** Pending (author spec 009 before pulling)
 
 ## Done
+
+### WRK-010 — Unified GPU telemetry sparklines and time-series charts inside canvas cards
+- **Because:** Diagrams and charts are first-class primitives in Gesso's unified pipeline, and live `cpu_usage_usec` / `memory_current` sparklines make Taut node cards immediately informative at `Meso` and `Micro` zoom.
+- **Postcondition:** Single-pass `GessoPipeline` renders anti-aliased multi-series sparklines/area charts inside `drape`-solved card slots with zero display dependency, verified by headless golden tests and wired to live Taut telemetry history.
+- **Spec:** `specs/008-gpu-telemetry-sparklines.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release` (36/36 Rust tests passed, 0 warnings, including all 4 SPEC-008 worked examples across `gesso-core`, `gesso-layout`, and `gesso-taut` on Intel Arc Vulkan and Mesa `llvmpipe`), `python3 -m unittest discover -s python/tests -v` (3/3 passed), `python3 tools/gate.py` (8/8 passed), and visual inspection of rendered `taut_sparkline_meso` and `taut_sparkline_micro` PNGs. Added first-class `DrawCmd::SparklineChart` + `crates/gesso-core/src/shaders/area_fill.wgsl` vertical-gradient area-fill pipeline inside `GessoPipeline`'s single `wgpu::RenderPass`, `CardSlot::Sparkline` (`NodeRole::Media`) in `gesso-layout`, and bounded 48-sample `TelemetryHistory` (`crates/gesso-taut/src/telemetry.rs`) wired to both 1 Hz live `STATUS` telemetry sampling and deterministic `--demo` replay.
 
 ### WRK-009 — Live WGSL shader editor cards & real text-measurement callback into `drape-core`
 - **Because:** Gesso's founding thesis puts live code and custom shaders inside the same pipeline, and coupling Gesso's real `fontdue` text metrics back into `drape-core` eliminates analytical wrap-height approximations.

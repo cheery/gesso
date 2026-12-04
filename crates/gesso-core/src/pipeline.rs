@@ -12,7 +12,7 @@ use wgpu::util::DeviceExt;
 
 use crate::bezier::flatten_cubic_bezier;
 use crate::camera::{Camera2D, Viewport, WorldRect};
-use crate::scene::{DrawCmd, FontFamily, Scene, ShaderId};
+use crate::scene::{Color, DrawCmd, FontFamily, Scene, ShaderId};
 use crate::text::{ATLAS_SIZE, TextEngine};
 
 const CUSTOM_SHADER_TEMPLATE: &str = include_str!("shaders/custom_shader_template.wgsl");
@@ -188,6 +188,32 @@ impl GlyphVertex {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct AreaVertex {
+    pos_ndc: [f32; 2],
+    color: [f32; 4],
+}
+
+impl AreaVertex {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<AreaVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 8,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ],
+    };
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GessoUniforms {
     viewport_size: [f32; 2],
     time: f32,
@@ -203,6 +229,7 @@ struct GessoUniforms {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatchKind {
     Sdf,
+    Area,
     Bezier,
     Glyph,
     CustomShader { shader_id: ShaderId, slot: u32 },
@@ -219,6 +246,7 @@ struct DrawBatch {
 pub struct GessoPipeline {
     target_format: wgpu::TextureFormat,
     sdf_pipeline: wgpu::RenderPipeline,
+    area_pipeline: wgpu::RenderPipeline,
     bezier_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
     atlas_texture: wgpu::Texture,
@@ -259,6 +287,33 @@ impl GessoPipeline {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &sdf_shader,
+                entry_point: Some("fs_main"),
+                targets: &blend_target,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // 1b. Smooth vertical-gradient area-fill pipeline (for sparklines & time-series charts)
+        let area_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gesso-area-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/area_fill.wgsl").into()),
+        });
+        let area_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gesso-area-pipeline"),
+            layout: Some(&empty_layout),
+            vertex: wgpu::VertexState {
+                module: &area_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[AreaVertex::LAYOUT],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &area_shader,
                 entry_point: Some("fs_main"),
                 targets: &blend_target,
                 compilation_options: Default::default(),
@@ -417,6 +472,7 @@ impl GessoPipeline {
         Self {
             target_format,
             sdf_pipeline,
+            area_pipeline,
             bezier_pipeline,
             glyph_pipeline,
             atlas_texture,
@@ -556,6 +612,7 @@ impl GessoPipeline {
         let mut clip_stack: Vec<Option<ScissorRect>> = vec![Some(root_scissor)];
 
         let mut sdf_verts: Vec<SdfVertex> = Vec::new();
+        let mut area_verts: Vec<AreaVertex> = Vec::new();
         let mut bezier_verts: Vec<BezierVertex> = Vec::new();
         let mut glyph_verts: Vec<GlyphVertex> = Vec::new();
         let mut custom_uniform_bytes: Vec<u8> = Vec::new();
@@ -787,6 +844,208 @@ impl GessoPipeline {
                         range: 0..6,
                     });
                 }
+                DrawCmd::SparklineChart(c) => {
+                    let Some(scissor) = clip_stack.last().copied().flatten() else {
+                        continue;
+                    };
+                    let [sx, sy, sw, sh] = camera.world_rect_to_screen_f32(c.rect, viewport);
+                    if sw <= 2.0 || sh <= 2.0 {
+                        continue;
+                    }
+
+                    // 1. Rounded chart shell via SDF batch
+                    let radius = ((c.corner_radius * camera.zoom) as f32)
+                        .clamp(0.0, (sw * 0.5).min(sh * 0.5));
+                    let border_w = (1.0 * camera.zoom as f32).max(0.75);
+                    let start_bg = sdf_verts.len() as u32;
+                    push_sdf_rect_verts(
+                        &mut sdf_verts,
+                        [sx, sy, sw, sh],
+                        radius,
+                        border_w,
+                        c.background.to_rgba_f32(),
+                        c.border_color.to_rgba_f32(),
+                        vp_w,
+                        vp_h,
+                    );
+                    push_batch(
+                        &mut batches,
+                        scissor,
+                        BatchKind::Sdf,
+                        start_bg..sdf_verts.len() as u32,
+                    );
+
+                    // Clip all chart internals tightly inside chart rect
+                    let Some(plot_scissor) =
+                        project_scissor(c.rect, camera, viewport).and_then(|r| scissor.intersect(r))
+                    else {
+                        continue;
+                    };
+
+                    let pad_x = (6.0 * camera.zoom as f32).clamp(2.0, sw * 0.12);
+                    let pad_top = (15.0 * camera.zoom as f32).clamp(4.0, sh * 0.32);
+                    let pad_bot = (6.0 * camera.zoom as f32).clamp(2.0, sh * 0.16);
+                    let plot_x0 = sx + pad_x;
+                    let plot_w = (sw - pad_x * 2.0).max(2.0);
+                    let plot_y0 = sy + pad_top;
+                    let plot_h = (sh - pad_top - pad_bot).max(2.0);
+                    let plot_y1 = plot_y0 + plot_h;
+
+                    // 2. Subtle horizontal gridlines
+                    if c.grid_lines > 0 && c.grid_color.a > 0 {
+                        let gc = c.grid_color.to_rgba_f32();
+                        let start_g = bezier_verts.len() as u32;
+                        for gi in 1..=c.grid_lines {
+                            let t = gi as f32 / (c.grid_lines + 1) as f32;
+                            let gy = plot_y0 + t * plot_h;
+                            push_capsule_segment_verts(
+                                &mut bezier_verts,
+                                [plot_x0, gy],
+                                [plot_x0 + plot_w, gy],
+                                0.5,
+                                gc,
+                                vp_w,
+                                vp_h,
+                            );
+                        }
+                        if bezier_verts.len() as u32 > start_g {
+                            push_batch(
+                                &mut batches,
+                                plot_scissor,
+                                BatchKind::Bezier,
+                                start_g..bezier_verts.len() as u32,
+                            );
+                        }
+                    }
+
+                    // 3. Per-series smooth gradient area fills, AA polylines, and terminal dots
+                    for series in &c.series {
+                        let finite: Vec<f64> = series
+                            .values
+                            .iter()
+                            .copied()
+                            .filter(|v| v.is_finite())
+                            .collect();
+                        if finite.is_empty() {
+                            continue;
+                        }
+
+                        let (lo, hi) = match series.domain {
+                            Some([d_lo, d_hi])
+                                if d_lo.is_finite() && d_hi.is_finite() && d_hi > d_lo =>
+                            {
+                                (d_lo, d_hi)
+                            }
+                            _ => {
+                                let mut min_v = f64::INFINITY;
+                                let mut max_v = f64::NEG_INFINITY;
+                                for &v in &finite {
+                                    min_v = min_v.min(v);
+                                    max_v = max_v.max(v);
+                                }
+                                let span = max_v - min_v;
+                                if span.abs() < 1e-9 {
+                                    (min_v - 1.0, max_v + 1.0)
+                                } else {
+                                    (min_v - span * 0.08, max_v + span * 0.08)
+                                }
+                            }
+                        };
+                        let inv_span = 1.0 / (hi - lo);
+
+                        let n = finite.len();
+                        let mut pts: Vec<[f32; 2]> = Vec::with_capacity(n);
+                        for (i, &val) in finite.iter().enumerate() {
+                            let tx = if n == 1 {
+                                0.5
+                            } else {
+                                i as f32 / (n - 1) as f32
+                            };
+                            let norm = ((val - lo) * inv_span).clamp(0.0, 1.0) as f32;
+                            pts.push([plot_x0 + tx * plot_w, plot_y1 - norm * plot_h]);
+                        }
+
+                        // 3a. Smooth vertical-gradient area fill beneath polyline
+                        if series.fill_color.a > 0 && pts.len() >= 2 {
+                            let top_col = series.fill_color.to_rgba_f32();
+                            let bot_col = [top_col[0], top_col[1], top_col[2], 0.0];
+                            let start_a = area_verts.len() as u32;
+                            for seg in pts.windows(2) {
+                                let a = seg[0];
+                                let b = seg[1];
+                                let a_ndc = screen_to_ndc(a[0], a[1], vp_w, vp_h);
+                                let b_ndc = screen_to_ndc(b[0], b[1], vp_w, vp_h);
+                                let ab_ndc = screen_to_ndc(a[0], plot_y1, vp_w, vp_h);
+                                let bb_ndc = screen_to_ndc(b[0], plot_y1, vp_w, vp_h);
+                                area_verts.extend_from_slice(&[
+                                    AreaVertex { pos_ndc: a_ndc, color: top_col },
+                                    AreaVertex { pos_ndc: ab_ndc, color: bot_col },
+                                    AreaVertex { pos_ndc: bb_ndc, color: bot_col },
+                                    AreaVertex { pos_ndc: a_ndc, color: top_col },
+                                    AreaVertex { pos_ndc: bb_ndc, color: bot_col },
+                                    AreaVertex { pos_ndc: b_ndc, color: top_col },
+                                ]);
+                            }
+                            if area_verts.len() as u32 > start_a {
+                                push_batch(
+                                    &mut batches,
+                                    plot_scissor,
+                                    BatchKind::Area,
+                                    start_a..area_verts.len() as u32,
+                                );
+                            }
+                        }
+
+                        // 3b. Anti-aliased SDF capsule polyline
+                        if pts.len() >= 2 {
+                            let stroke_col = series.stroke_color.to_rgba_f32();
+                            let half_w = ((series.stroke_width * camera.zoom) * 0.5).max(0.75) as f32;
+                            let start_b = bezier_verts.len() as u32;
+                            for seg in pts.windows(2) {
+                                push_capsule_segment_verts(
+                                    &mut bezier_verts,
+                                    seg[0],
+                                    seg[1],
+                                    half_w,
+                                    stroke_col,
+                                    vp_w,
+                                    vp_h,
+                                );
+                            }
+                            if bezier_verts.len() as u32 > start_b {
+                                push_batch(
+                                    &mut batches,
+                                    plot_scissor,
+                                    BatchKind::Bezier,
+                                    start_b..bezier_verts.len() as u32,
+                                );
+                            }
+                        }
+
+                        // 3c. Terminal reading dot at latest sample
+                        if let Some(&last) = pts.last() {
+                            let dot_r = ((series.stroke_width * 1.45) * camera.zoom)
+                                .clamp(2.2, 5.5) as f32;
+                            let start_d = sdf_verts.len() as u32;
+                            push_sdf_rect_verts(
+                                &mut sdf_verts,
+                                [last[0] - dot_r, last[1] - dot_r, dot_r * 2.0, dot_r * 2.0],
+                                dot_r,
+                                1.0,
+                                series.stroke_color.to_rgba_f32(),
+                                Color::from_hex(0x0F172A).to_rgba_f32(),
+                                vp_w,
+                                vp_h,
+                            );
+                            push_batch(
+                                &mut batches,
+                                plot_scissor,
+                                BatchKind::Sdf,
+                                start_d..sdf_verts.len() as u32,
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -818,6 +1077,13 @@ impl GessoPipeline {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("gesso-sdf-vb"),
                 contents: bytemuck::cast_slice(&sdf_verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+        let area_vb = (!area_verts.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gesso-area-vb"),
+                contents: bytemuck::cast_slice(&area_verts),
                 usage: wgpu::BufferUsages::VERTEX,
             })
         });
@@ -891,6 +1157,13 @@ impl GessoPipeline {
                         pass.draw(batch.range.clone(), 0..1);
                     }
                 }
+                BatchKind::Area => {
+                    if let Some(vb) = &area_vb {
+                        pass.set_pipeline(&self.area_pipeline);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.draw(batch.range.clone(), 0..1);
+                    }
+                }
                 BatchKind::Bezier => {
                     if let Some(vb) = &bezier_vb {
                         pass.set_pipeline(&self.bezier_pipeline);
@@ -924,6 +1197,92 @@ impl GessoPipeline {
 #[inline]
 fn screen_to_ndc(px: f32, py: f32, vp_w: f32, vp_h: f32) -> [f32; 2] {
     [(px / vp_w) * 2.0 - 1.0, 1.0 - (py / vp_h) * 2.0]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_sdf_rect_verts(
+    out: &mut Vec<SdfVertex>,
+    rect_px: [f32; 4],
+    radius: f32,
+    border_w: f32,
+    fill: [f32; 4],
+    border: [f32; 4],
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let [sx, sy, sw, sh] = rect_px;
+    let half_w = sw * 0.5;
+    let half_h = sh * 0.5;
+    let pad = 1.5f32;
+    let cx = sx + half_w;
+    let cy = sy + half_h;
+    let x0 = sx - pad;
+    let y0 = sy - pad;
+    let x1 = sx + sw + pad;
+    let y1 = sy + sh + pad;
+
+    let make_v = |px: f32, py: f32| SdfVertex {
+        pos_ndc: screen_to_ndc(px, py, vp_w, vp_h),
+        local_px: [px - cx, py - cy],
+        half_size_px: [half_w, half_h],
+        radius_border: [radius, border_w],
+        fill_color: fill,
+        border_color: border,
+    };
+
+    out.extend_from_slice(&[
+        make_v(x0, y0),
+        make_v(x0, y1),
+        make_v(x1, y1),
+        make_v(x0, y0),
+        make_v(x1, y1),
+        make_v(x1, y0),
+    ]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_capsule_segment_verts(
+    out: &mut Vec<BezierVertex>,
+    a: [f32; 2],
+    b: [f32; 2],
+    half_w: f32,
+    color: [f32; 4],
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    let (tx, ty) = if len > 1e-4 {
+        (dx / len, dy / len)
+    } else {
+        (1.0, 0.0)
+    };
+    let nx = -ty;
+    let ny = tx;
+    let pad = half_w + 1.5;
+
+    let p0 = [a[0] - tx * pad - nx * pad, a[1] - ty * pad - ny * pad];
+    let p1 = [a[0] - tx * pad + nx * pad, a[1] - ty * pad + ny * pad];
+    let p2 = [b[0] + tx * pad + nx * pad, b[1] + ty * pad + ny * pad];
+    let p3 = [b[0] + tx * pad - nx * pad, b[1] + ty * pad - ny * pad];
+
+    let make_v = |p: [f32; 2]| BezierVertex {
+        pos_ndc: screen_to_ndc(p[0], p[1], vp_w, vp_h),
+        p_px: p,
+        a_px: a,
+        b_px: b,
+        half_width_px: half_w,
+        color,
+    };
+    out.extend_from_slice(&[
+        make_v(p0),
+        make_v(p1),
+        make_v(p2),
+        make_v(p0),
+        make_v(p2),
+        make_v(p3),
+    ]);
 }
 
 fn project_scissor(rect: WorldRect, camera: &Camera2D, vp: Viewport) -> Option<ScissorRect> {

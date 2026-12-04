@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use drape_core::solver::{LayoutHistory, verify_hard_invariants};
 use drape_core::types::{LayoutRect, LayoutResult, NodeRole, UiNode, UiTree};
-use gesso_core::{Camera2D, Color, FontFamily, Scene, ShaderId, WorldRect};
+use gesso_core::{
+    Camera2D, Color, FontFamily, Scene, ShaderId, SparklineChartCmd, SparklineSeries, WorldRect,
+};
 
 use crate::bridge::{DrapeLayoutEngine, ShaderCompiler, TextMeasurer};
 use crate::zoom::{SemanticTier, SemanticZoomConfig, SemanticZoomTracker};
@@ -76,6 +78,7 @@ pub enum CardSlot {
     ExtraBadge(usize),
     ShaderBanner,
     ShaderErrorBanner,
+    Sparkline,
     MetricsPanel,
     MetricCard(usize),
     CodePane,
@@ -92,6 +95,7 @@ pub struct SolvedCardLayout {
     pub extra_badge_rect: Option<WorldRect>,
     pub shader_banner_rect: Option<WorldRect>,
     pub shader_error_rect: Option<WorldRect>,
+    pub sparkline_rect: Option<WorldRect>,
     pub code_pane_rect: Option<WorldRect>,
     pub resize_handle_rect: WorldRect,
     pub text_measurement_calls: usize,
@@ -124,6 +128,8 @@ pub struct CanvasCard {
     pub badges: Vec<String>,
     pub extra_badge_accent: Option<Color>,
     pub metrics: Vec<CardMetric>,
+    /// Multi-series telemetry sparklines rendered inside a `drape-core`-solved slot in Meso & Micro.
+    pub sparklines: Vec<SparklineSeries>,
     pub code_lines: Vec<String>,
     pub read_only_code: bool,
     pub shader_id: Option<ShaderId>,
@@ -163,6 +169,7 @@ impl CanvasCard {
             badges: Vec::new(),
             extra_badge_accent: None,
             metrics: Vec::new(),
+            sparklines: Vec::new(),
             code_lines: vec![String::new()],
             read_only_code: false,
             shader_id: None,
@@ -527,6 +534,22 @@ impl CanvasCard {
                     slots.push(CardSlot::ShaderBanner);
                 }
 
+                if !self.sparklines.is_empty() {
+                    nodes.push(UiNode {
+                        parent: Some(0),
+                        role: NodeRole::Media,
+                        min_w: 120.0,
+                        min_h: 50.0,
+                        pref_w: (cw - 24.0).max(120.0),
+                        pref_h: 64.0,
+                        max_w: f32::INFINITY,
+                        max_h: 96.0,
+                        priority: 0.84,
+                        can_scroll: false,
+                    });
+                    slots.push(CardSlot::Sparkline);
+                }
+
                 if !self.metrics.is_empty() {
                     let panel_idx = nodes.len();
                     nodes.push(UiNode {
@@ -535,9 +558,9 @@ impl CanvasCard {
                         min_w: 140.0,
                         min_h: 64.0,
                         pref_w: (cw - 24.0).max(140.0),
-                        pref_h: 96.0,
+                        pref_h: 76.0,
                         max_w: f32::INFINITY,
-                        max_h: f32::INFINITY,
+                        max_h: 136.0,
                         priority: 0.85,
                         can_scroll: false,
                     });
@@ -662,6 +685,22 @@ impl CanvasCard {
                         can_scroll: false,
                     });
                     slots.push(CardSlot::ShaderErrorBanner);
+                }
+
+                if !self.sparklines.is_empty() {
+                    nodes.push(UiNode {
+                        parent: Some(0),
+                        role: NodeRole::Media,
+                        min_w: 140.0,
+                        min_h: 54.0,
+                        pref_w: (cw - 24.0).max(140.0),
+                        pref_h: 70.0,
+                        max_w: f32::INFINITY,
+                        max_h: 112.0,
+                        priority: 0.86,
+                        can_scroll: false,
+                    });
+                    slots.push(CardSlot::Sparkline);
                 }
 
                 if !self.metrics.is_empty() {
@@ -895,6 +934,7 @@ impl CanvasCard {
         let mut extra_badge_rect = None;
         let mut shader_banner_rect = None;
         let mut shader_error_rect = None;
+        let mut sparkline_rect = None;
         let mut code_pane_rect = None;
         for (idx, &slot) in slots.iter().enumerate() {
             let wr = local_to_world(self.rect, result.rects[idx]);
@@ -904,6 +944,7 @@ impl CanvasCard {
                 CardSlot::ExtraBadge(0) => extra_badge_rect = Some(wr),
                 CardSlot::ShaderBanner => shader_banner_rect = Some(wr),
                 CardSlot::ShaderErrorBanner => shader_error_rect = Some(wr),
+                CardSlot::Sparkline => sparkline_rect = Some(wr),
                 CardSlot::CodePane => code_pane_rect = Some(wr),
                 _ => {}
             }
@@ -926,6 +967,7 @@ impl CanvasCard {
             extra_badge_rect,
             shader_banner_rect,
             shader_error_rect,
+            sparkline_rect,
             code_pane_rect,
             resize_handle_rect,
             text_measurement_calls,
@@ -1104,6 +1146,45 @@ impl CanvasCard {
                             Color::from_hex(0xFEE2E2),
                             Some((r.w - 16.0).max(40.0)),
                         );
+                        scene.pop_clip();
+                    }
+                }
+                CardSlot::Sparkline => {
+                    if !self.sparklines.is_empty() {
+                        scene.push_sparkline_chart(SparklineChartCmd {
+                            rect: r,
+                            corner_radius: 7.0,
+                            background: Color::from_hex(0x0D1526),
+                            border_color: Color::from_hex(0x263449),
+                            grid_color: Color::rgba(148, 163, 184, 34),
+                            grid_lines: 2,
+                            series: self.sparklines.clone(),
+                        });
+                        // Compact color-coded legend along top edge of sparkline slot
+                        scene.push_clip(r);
+                        let mut lx = r.x + 8.0;
+                        let ly = r.y + 3.0;
+                        for s in &self.sparklines {
+                            if lx + 28.0 > r.x + r.w {
+                                break;
+                            }
+                            scene.push_circle(
+                                [lx + 3.5, ly + 5.0],
+                                3.0,
+                                s.stroke_color,
+                                0.0,
+                                Color::TRANSPARENT,
+                            );
+                            scene.push_text(
+                                [lx + 9.0, ly],
+                                &s.label,
+                                FontFamily::Mono,
+                                9.5,
+                                Color::from_hex(0xCBD5E1),
+                                None,
+                            );
+                            lx += (s.label.chars().count() as f64) * 6.2 + 20.0;
+                        }
                         scene.pop_clip();
                     }
                 }
@@ -1334,7 +1415,7 @@ impl SpatialWorkspace {
             "source",
             "taut::source",
             "reactor lvl 0 · landlock baseline",
-            WorldRect::new(-610.0, -155.0, 380.0, 310.0),
+            WorldRect::new(-610.0, -185.0, 380.0, 370.0),
             CardStatus::Running,
         );
         c0.badges = vec!["pid 4821".into(), "root".into()];
@@ -1342,6 +1423,18 @@ impl SpatialWorkspace {
             CardMetric::new("CPU", "1.4 ms", Color::from_hex(0x38BDF8)),
             CardMetric::new("MEM", "12.8 MB", Color::from_hex(0x22C55E)),
             CardMetric::new("LEASES", "2 active", Color::from_hex(0xF59E0B)),
+        ];
+        c0.sparklines = vec![
+            SparklineSeries::new(
+                "CPU",
+                vec![0.8, 1.1, 1.0, 1.6, 2.2, 1.8, 1.3, 1.9, 1.4, 1.5, 1.4],
+                Color::from_hex(0x38BDF8),
+            ),
+            SparklineSeries::new(
+                "MEM",
+                vec![10.4, 10.9, 11.2, 11.8, 12.1, 12.0, 12.4, 12.6, 12.7, 12.8, 12.8],
+                Color::from_hex(0x22C55E),
+            ),
         ];
         c0.code_lines = vec![
             "pull_granted -> transform".into(),

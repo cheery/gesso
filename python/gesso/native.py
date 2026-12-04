@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import sys
-from typing import Iterator
+from typing import Iterator, Sequence
 
 GESSO_OK = 0
 GESSO_ERR_NULL = 1
@@ -92,6 +92,20 @@ class Camera:
     zoom: float = 1.0
 
 
+@dataclass(frozen=True)
+class SparklineSeries:
+    label: str
+    values: Sequence[float]
+    stroke_color: Color
+    fill_color: Color | None = None
+    stroke_width: float = 2.0
+
+    def resolved_fill(self) -> Color:
+        if self.fill_color is not None:
+            return self.fill_color
+        return Color(self.stroke_color.r, self.stroke_color.g, self.stroke_color.b, 60)
+
+
 def _default_lib_name() -> str:
     if sys.platform == "darwin":
         return "libgesso_ffi.dylib"
@@ -163,6 +177,9 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.gesso_renderer_register_shader.argtypes = [c_vp, c_cp, ctypes.POINTER(c_u32)]
     lib.gesso_renderer_register_shader.restype = c_i32
 
+    lib.gesso_renderer_update_shader.argtypes = [c_vp, c_u32, c_cp]
+    lib.gesso_renderer_update_shader.restype = c_i32
+
     lib.gesso_renderer_measure_text.argtypes = [
         c_vp, c_cp, c_u32, c_f64, c_f64, ctypes.POINTER(c_f64), ctypes.POINTER(c_f64)
     ]
@@ -207,6 +224,20 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.gesso_scene_push_shader_rect.restype = c_i32
 
+    lib.gesso_scene_push_sparkline_chart.argtypes = [
+        c_vp,
+        c_f64, c_f64, c_f64, c_f64, c_f64,
+        c_u32, c_u32, c_u32, c_u32,
+        c_sz,
+        ctypes.POINTER(c_cp),
+        ctypes.POINTER(c_sz),
+        ctypes.POINTER(c_f64),
+        ctypes.POINTER(c_u32),
+        ctypes.POINTER(c_u32),
+        ctypes.POINTER(c_f64),
+    ]
+    lib.gesso_scene_push_sparkline_chart.restype = c_i32
+
     lib.gesso_scene_push_clip.argtypes = [c_vp, c_f64, c_f64, c_f64, c_f64]
     lib.gesso_scene_push_clip.restype = c_i32
     lib.gesso_scene_pop_clip.argtypes = [c_vp]
@@ -230,6 +261,11 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
 
     lib.gesso_workspace_card_set_code.argtypes = [c_vp, c_u32, c_cp]
     lib.gesso_workspace_card_set_code.restype = c_i32
+
+    lib.gesso_workspace_card_add_sparkline.argtypes = [
+        c_vp, c_u32, c_cp, ctypes.POINTER(c_f64), c_sz, c_u32, c_u32, c_f64
+    ]
+    lib.gesso_workspace_card_add_sparkline.restype = c_i32
 
     lib.gesso_workspace_add_edge.argtypes = [c_vp, c_u32, c_u32, c_u32, c_f64]
     lib.gesso_workspace_add_edge.restype = c_i32
@@ -382,6 +418,52 @@ class Scene:
             ),
         )
 
+    def sparkline_chart(
+        self,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        series: Sequence[SparklineSeries],
+        *,
+        corner_radius: float = 8.0,
+        background: Color = Color.from_hex(0x0D1526),
+        border_color: Color = Color.from_hex(0x263449),
+        grid_color: Color = Color(148, 163, 184, 38),
+        grid_lines: int = 3,
+    ) -> None:
+        n = len(series)
+        if n == 0:
+            _check(
+                self._lib,
+                self._lib.gesso_scene_push_sparkline_chart(
+                    self._handle(),
+                    x, y, w, h, corner_radius,
+                    background.pack_u32(), border_color.pack_u32(), grid_color.pack_u32(), grid_lines,
+                    0, None, None, None, None, None, None,
+                ),
+            )
+            return
+
+        labels_bytes = [s.label.encode("utf-8") for s in series]
+        labels_arr = (ctypes.c_char_p * n)(*labels_bytes)
+        counts_arr = (ctypes.c_size_t * n)(*(len(s.values) for s in series))
+        flat_vals = [float(v) for s in series for v in s.values]
+        vals_arr = (ctypes.c_double * len(flat_vals))(*flat_vals) if flat_vals else None
+        strokes_arr = (ctypes.c_uint32 * n)(*(s.stroke_color.pack_u32() for s in series))
+        fills_arr = (ctypes.c_uint32 * n)(*(s.resolved_fill().pack_u32() for s in series))
+        widths_arr = (ctypes.c_double * n)(*(float(s.stroke_width) for s in series))
+
+        _check(
+            self._lib,
+            self._lib.gesso_scene_push_sparkline_chart(
+                self._handle(),
+                x, y, w, h, corner_radius,
+                background.pack_u32(), border_color.pack_u32(), grid_color.pack_u32(), grid_lines,
+                n, labels_arr, counts_arr, vals_arr, strokes_arr, fills_arr, widths_arr,
+            ),
+        )
+
     @contextmanager
     def clip(self, x: float, y: float, w: float, h: float) -> Iterator[None]:
         _check(self._lib, self._lib.gesso_scene_push_clip(self._handle(), x, y, w, h))
@@ -429,6 +511,14 @@ class Renderer:
             ),
         )
         return int(out_id.value)
+
+    def update_shader(self, shader_id: int, wgsl_fragment: str) -> None:
+        _check(
+            self._lib,
+            self._lib.gesso_renderer_update_shader(
+                self._handle(), int(shader_id), wgsl_fragment.encode("utf-8")
+            ),
+        )
 
     def measure_text(
         self,
@@ -622,6 +712,37 @@ class Workspace:
             self._lib,
             self._lib.gesso_workspace_card_set_code(
                 self._handle(), card_index, code.encode("utf-8")
+            ),
+        )
+
+    def add_sparkline(
+        self,
+        card_index: int,
+        label: str,
+        values: Sequence[float],
+        *,
+        stroke_color: Color = Color.from_hex(0x38BDF8),
+        fill_color: Color | None = None,
+        stroke_width: float = 2.0,
+    ) -> None:
+        resolved_fill = (
+            fill_color
+            if fill_color is not None
+            else Color(stroke_color.r, stroke_color.g, stroke_color.b, 58)
+        )
+        n = len(values)
+        vals_arr = (ctypes.c_double * n)(*(float(v) for v in values)) if n > 0 else None
+        _check(
+            self._lib,
+            self._lib.gesso_workspace_card_add_sparkline(
+                self._handle(),
+                card_index,
+                label.encode("utf-8"),
+                vals_arr,
+                n,
+                stroke_color.pack_u32(),
+                resolved_fill.pack_u32(),
+                float(stroke_width),
             ),
         )
 

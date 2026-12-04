@@ -55,6 +55,12 @@ int32_t gesso_renderer_register_shader(
     uint32_t *out_shader_id
 );
 
+int32_t gesso_renderer_update_shader(
+    GessoRenderer *renderer,
+    uint32_t shader_id,
+    const char *wgsl_fragment_utf8
+);
+
 int32_t gesso_renderer_measure_text(
     const GessoRenderer *renderer,
     const char *text_utf8,
@@ -157,6 +163,26 @@ int32_t gesso_scene_push_shader_rect(
     float p3
 );
 
+int32_t gesso_scene_push_sparkline_chart(
+    GessoScene *scene,
+    double x,
+    double y,
+    double w,
+    double h,
+    double corner_radius,
+    uint32_t bg_rgba,
+    uint32_t border_rgba,
+    uint32_t grid_rgba,
+    uint32_t grid_lines,
+    size_t series_count,
+    const char *const *labels_utf8,
+    const size_t *counts,
+    const double *values_flat,
+    const uint32_t *stroke_rgbas,
+    const uint32_t *fill_rgbas,
+    const double *stroke_widths
+);
+
 int32_t gesso_scene_push_clip(GessoScene *scene, double x, double y, double w, double h);
 int32_t gesso_scene_pop_clip(GessoScene *scene);
 
@@ -196,6 +222,17 @@ int32_t gesso_workspace_card_set_code(
     GessoWorkspace *workspace,
     uint32_t card_index,
     const char *code_utf8
+);
+
+int32_t gesso_workspace_card_add_sparkline(
+    GessoWorkspace *workspace,
+    uint32_t card_index,
+    const char *label_utf8,
+    const double *values_ptr,
+    size_t values_len,
+    uint32_t stroke_rgba,
+    uint32_t fill_rgba,
+    double stroke_width
 );
 
 int32_t gesso_workspace_add_edge(

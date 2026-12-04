@@ -10,9 +10,9 @@
 - `WORK.md` — WIP-1 work queue (`Now` <= 1 `WRK-NNN` card; every active card has `Because:`, `Postcondition:`, and `Spec:`).
 - `FIXME.md` — Numbered defect ledger (`BUG-NNN` assigned before any fix; `fixed` requires `Root cause:` and `Verification:`).
 - `JOURNAL.md` — Decision log (`DEC-NNN` with `Why:` + `Rejected:`) and 3-question Kaizen per session.
-- `specs/` — Spec-before-code contracts (`specs/001-architecture-and-headless-spike.md` through `specs/008-gpu-telemetry-sparklines.md`).
+- `specs/` — Spec-before-code contracts (`specs/001-architecture-and-headless-spike.md` through `specs/009-python-spatial-scripting-examples.md`).
 - `crates/` — Rust workspace (`crates/gesso-core/`, `crates/gesso-layout/`, `crates/gesso-window/`, `crates/gesso-ffi/`, `crates/gesso-taut/`).
-- `python/` — Zero-dep Python `ctypes` bindings (`python/gesso/`) and headless parity tests (`python/tests/`).
+- `python/` — Zero-dep Python `ctypes` bindings (`python/gesso/`), curated examples (`python/examples/`), and headless tests (`python/tests/`).
 - `assets/` — Bundled `assets/drape_phase3b.drap` weights (optional; falls back to heuristic) and deterministic `assets/fonts/` (Liberation Sans/Mono).
 - `tools/gate.py` — Sub-second, stdlib-only, repo-file-only structural & boundary gate (`.githooks/pre-commit`).
 

@@ -4,16 +4,19 @@
 
 ## Now
 
-*(Empty — `WRK-010` GPU telemetry sparklines verified! Ready for review or `WRK-011`.)*
+*(Empty — all queued milestones completed!)*
 
 ## Next
+
+*(Empty — ready to scope new milestones with Henri.)*
+
+## Done
 
 ### WRK-011 — Python spatial scripting & diagram/UI generation examples
 - **Because:** Exposing runnable, well-documented Python workflows (`python/gesso/`) demonstrates Gesso as a scriptable visual engine for diagrams, dashboards, and automated visual regression pipelines.
 - **Postcondition:** Curated zero-dep Python examples generate multi-card `drape` dashboards, Bezier architecture graphs, and custom WGSL shader visualizations headlessly to PNG, all executed and verified in the automated test suite.
-- **Spec:** Pending (author spec 009 before pulling)
-
-## Done
+- **Spec:** `specs/009-python-spatial-scripting-examples.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi`, `cargo test --workspace --offline --release` (37/37 Rust tests passed, 0 warnings, including `spec009_update_shader_and_sparkline_c_abi` in `crates/gesso-ffi/src/lib.rs`), `python3 -m unittest discover -s python/tests -v` (8/8 Python tests passed in `2.82s` covering all 4 SPEC-009 worked examples, stdlib-only PNG pixel verification, and AST zero-third-party-import verification), `python3 tools/gate.py` (8/8 passed), and visual inspection of all 5 rendered PNGs (`dashboard_macro`, `dashboard_meso`, `dashboard_micro`, `arch_graph`, `shader_gallery`). Extended the C ABI + Python bindings with `Renderer.update_shader`, `Scene.sparkline_chart`, and `Workspace.add_sparkline`, and added 3 curated zero-dep examples plus `python/examples/README.md`.
 
 ### WRK-010 — Unified GPU telemetry sparklines and time-series charts inside canvas cards
 - **Because:** Diagrams and charts are first-class primitives in Gesso's unified pipeline, and live `cpu_usage_usec` / `memory_current` sparklines make Taut node cards immediately informative at `Meso` and `Micro` zoom.

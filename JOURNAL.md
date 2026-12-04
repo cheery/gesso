@@ -216,3 +216,24 @@
 - **Learned:** Adding a `CardSlot::Sparkline` above `MetricsPanel` in `Meso` cards reduced remaining vertical space enough that `MetricsPanel`'s unbounded `max_h: INFINITY` caused `drape-core` to pick a 3-row `Column` topology (clipping the 3rd KPI card); capping `MetricsPanel`'s `Meso` `pref_h: 76.0` and `max_h: 136.0` restored clean 2-column grid layout with zero clipping.
 - **Mistakes & mechanism:** Bare WGSL filenames in `specs/008-gpu-telemetry-sparklines.md` tripped `path_references` on first check, and `Meso` `MetricsPanel` stacked vertically until spotted in the rendered PNG. Mechanism: always cite full repo-relative shader paths in markdown and keep visual PNG inspection mandatory for every layout/rendering change.
 - **Next:** Ready to commit `WRK-010` and pull `WRK-011` (Python spatial scripting & diagram/UI generation examples) as the final queued milestone.
+
+## 2026-12-04 — Python Spatial Scripting & Diagram/UI Examples (`WRK-011`)
+
+### Decisions
+
+- **DEC-014 — Expose `update_shader`, `sparkline_chart`, and `Workspace.add_sparkline` over the panic-safe C ABI and verify curated zero-dep Python examples end-to-end with pure-stdlib PNG decoding**
+  - **Why:** Bringing `WRK-009` (`gesso_renderer_update_shader`) and `WRK-010` (`gesso_scene_push_sparkline_chart`, `gesso_workspace_card_add_sparkline`) into `crates/gesso-ffi/` and `python/gesso/` gives Python scripts full parity with Gesso's unified GPU pipeline while preserving zero third-party Python dependencies (`ctypes` + stdlib only). Writing a 60-line pure-stdlib `zlib` PNG decoder inside `python/tests/test_examples.py` lets the automated test suite inspect real rendered pixel regions and color distributions directly from the example scripts' generated PNG files without adding Pillow or NumPy.
+  - **Rejected:** Adding Pillow/NumPy as test dependencies (violates Gesso's zero-dep Python guarantee on Python `3.14.4`) or only checking non-empty PNG file sizes (misses blank renders or identical shader quadrants).
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo build --release --offline -p gesso-ffi && cargo test --workspace --offline --release`: **37/37 Rust tests passed, 0 warnings** (`10` `gesso-core`, `2` `gesso-ffi`, `10` `gesso-layout`, `13` `gesso-taut`, `2` `gesso-window`).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **8/8 Python tests passed in `2.82s`** (3 SPEC-004 parity tests + 5 SPEC-009 example/binding/zero-third-party-import tests).
+- `python3 tools/gate.py`: **8/8 gates passed**.
+- Visual inspection of all 5 rendered example PNGs (`dashboard_macro`, `dashboard_meso`, `dashboard_micro`, `arch_graph`, `shader_gallery`) caught and fixed right-edge banner/chart alignment and sparkline header separation in `python/examples/bezier_architecture_graph.py`, plus bottom code-panel breathing room (`h: 370 -> 400`) in `python/examples/drape_telemetry_dashboard.py`.
+
+### Kaizen
+
+- **Learned:** A tiny pure-stdlib `zlib` PNG scanline unfilterer in `python/tests/test_examples.py` turns headless example scripts into real pixel-level regression tests (verifying distinct variance across all 4 WGSL shader quadrants and dual-series cyan/emerald sparkline pixels) with zero external packages.
+- **Mistakes & mechanism:** First-pass `python/examples/bezier_architecture_graph.py` had a 30 px right-edge misalignment between the top banner (`+600`) and `TARGETS` column (`+630`) and placed the sparkline title directly inside the chart plot rect, while `python/examples/drape_telemetry_dashboard.py` had tight bottom padding on line 3 of `Micro` cards. Mechanism: visual inspection of all 5 rendered PNGs caught every issue immediately; aligned all bands to `-590..+630`, separated the chart header from the nested `sparkline_chart`, and increased card height to `400.0`, then re-verified visually.
+- **Next:** All queued milestones (`WRK-001` through `WRK-011`) are complete. Ready to commit `WRK-011` (and push `main` if desired) and plan the next phase with Henri.

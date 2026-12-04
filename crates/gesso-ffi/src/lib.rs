@@ -6,8 +6,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
 use gesso_core::{
-    AdapterPreference, Camera2D, Color, FontFamily, HeadlessRenderer, Scene, ShaderId, Viewport,
-    WorldRect,
+    AdapterPreference, Camera2D, Color, FontFamily, HeadlessRenderer, Scene, ShaderId,
+    SparklineChartCmd, SparklineSeries, Viewport, WorldRect,
 };
 use gesso_layout::{
     CanvasCard, CanvasEdge, CardMetric, CardStatus, DrapeLayoutEngine, SemanticTier,
@@ -182,6 +182,25 @@ pub extern "C" fn gesso_renderer_register_shader(
         unsafe {
             *out_shader_id = id.0;
         }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gesso_renderer_update_shader(
+    renderer: *mut GessoRenderer,
+    shader_id: u32,
+    wgsl_fragment_utf8: *const c_char,
+) -> i32 {
+    ffi_guard(|| {
+        if renderer.is_null() {
+            return Err((GESSO_ERR_NULL, "renderer is null".to_string()));
+        }
+        let wgsl = unsafe { cstr_to_str(wgsl_fragment_utf8, "wgsl_fragment_utf8") }?;
+        let r = unsafe { &mut *renderer };
+        r.inner
+            .update_shader(ShaderId(shader_id), wgsl)
+            .map_err(|e| (GESSO_ERR_RUNTIME, e))?;
         Ok(())
     })
 }
@@ -471,6 +490,96 @@ pub extern "C" fn gesso_scene_push_shader_rect(
     })
 }
 
+/// Push a multi-series GPU sparkline / area chart into `scene`.
+///
+/// `values_flat` concatenates all series' `f64` samples back-to-back according to `counts[0..series_count]`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn gesso_scene_push_sparkline_chart(
+    scene: *mut GessoScene,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    corner_radius: f64,
+    bg_rgba: u32,
+    border_rgba: u32,
+    grid_rgba: u32,
+    grid_lines: u32,
+    series_count: usize,
+    labels_utf8: *const *const c_char,
+    counts: *const usize,
+    values_flat: *const f64,
+    stroke_rgbas: *const u32,
+    fill_rgbas: *const u32,
+    stroke_widths: *const f64,
+) -> i32 {
+    ffi_guard(|| {
+        if scene.is_null() {
+            return Err((GESSO_ERR_NULL, "scene is null".to_string()));
+        }
+        let mut series_vec = Vec::with_capacity(series_count);
+        if series_count > 0 {
+            if labels_utf8.is_null()
+                || counts.is_null()
+                || stroke_rgbas.is_null()
+                || fill_rgbas.is_null()
+                || stroke_widths.is_null()
+            {
+                return Err((GESSO_ERR_NULL, "null series array in push_sparkline_chart".to_string()));
+            }
+            let labels_s = unsafe { slice::from_raw_parts(labels_utf8, series_count) };
+            let counts_s = unsafe { slice::from_raw_parts(counts, series_count) };
+            let strokes_s = unsafe { slice::from_raw_parts(stroke_rgbas, series_count) };
+            let fills_s = unsafe { slice::from_raw_parts(fill_rgbas, series_count) };
+            let widths_s = unsafe { slice::from_raw_parts(stroke_widths, series_count) };
+
+            let total_vals: usize = counts_s.iter().sum();
+            let all_vals: &[f64] = if total_vals > 0 {
+                if values_flat.is_null() {
+                    return Err((GESSO_ERR_NULL, "values_flat is null with non-zero counts".to_string()));
+                }
+                unsafe { slice::from_raw_parts(values_flat, total_vals) }
+            } else {
+                &[]
+            };
+
+            let mut offset = 0usize;
+            for i in 0..series_count {
+                let label = if labels_s[i].is_null() {
+                    ""
+                } else {
+                    unsafe { cstr_to_str(labels_s[i], "series label") }?
+                };
+                let n = counts_s[i];
+                let vals = all_vals[offset..offset + n].to_vec();
+                offset += n;
+                series_vec.push(SparklineSeries {
+                    label: label.to_string(),
+                    values: vals,
+                    stroke_color: unpack_rgba(strokes_s[i]),
+                    fill_color: unpack_rgba(fills_s[i]),
+                    stroke_width: widths_s[i].max(0.5),
+                    domain: None,
+                });
+            }
+        }
+
+        unsafe { &mut *scene }
+            .inner
+            .push_sparkline_chart(SparklineChartCmd {
+                rect: WorldRect::new(x, y, w, h),
+                corner_radius: corner_radius.max(0.0),
+                background: unpack_rgba(bg_rgba),
+                border_color: unpack_rgba(border_rgba),
+                grid_color: unpack_rgba(grid_rgba),
+                grid_lines,
+                series: series_vec,
+            });
+        Ok(())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gesso_scene_push_clip(
     scene: *mut GessoScene,
@@ -644,6 +753,49 @@ pub extern "C" fn gesso_workspace_card_set_code(
             .get_mut(card_index as usize)
             .ok_or_else(|| (GESSO_ERR_INVALID_ARG, format!("card_index {card_index} out of range")))?;
         card.code_lines = code.split('\n').map(ToOwned::to_owned).collect();
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn gesso_workspace_card_add_sparkline(
+    workspace: *mut GessoWorkspace,
+    card_index: u32,
+    label_utf8: *const c_char,
+    values_ptr: *const f64,
+    values_len: usize,
+    stroke_rgba: u32,
+    fill_rgba: u32,
+    stroke_width: f64,
+) -> i32 {
+    ffi_guard(|| {
+        if workspace.is_null() {
+            return Err((GESSO_ERR_NULL, "workspace is null".to_string()));
+        }
+        let label = unsafe { cstr_to_str(label_utf8, "label_utf8") }?;
+        let values = if values_len > 0 {
+            if values_ptr.is_null() {
+                return Err((GESSO_ERR_NULL, "values_ptr is null with values_len > 0".to_string()));
+            }
+            unsafe { slice::from_raw_parts(values_ptr, values_len) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        let ws = unsafe { &mut *workspace };
+        let card = ws
+            .workspace
+            .cards
+            .get_mut(card_index as usize)
+            .ok_or_else(|| (GESSO_ERR_INVALID_ARG, format!("card_index {card_index} out of range")))?;
+        card.sparklines.push(SparklineSeries {
+            label: label.to_string(),
+            values,
+            stroke_color: unpack_rgba(stroke_rgba),
+            fill_color: unpack_rgba(fill_rgba),
+            stroke_width: stroke_width.max(0.5),
+            domain: None,
+        });
         Ok(())
     })
 }
@@ -942,6 +1094,177 @@ fn gesso_fragment(uv: vec2<f32>, _local_px: vec2<f32>, u: GessoUniforms) -> vec4
         gesso_bytes_free(png_ptr, png_len);
 
         gesso_scene_destroy(ffi_scene);
+        gesso_renderer_destroy(ffi_r);
+    }
+
+    /// SPEC-009 Example 1: C ABI coverage for in-place `gesso_renderer_update_shader`,
+    /// `gesso_scene_push_sparkline_chart`, and `gesso_workspace_card_add_sparkline`.
+    #[test]
+    fn spec009_update_shader_and_sparkline_c_abi() {
+        let green_wgsl = CString::new(
+            "fn gesso_fragment(_uv: vec2<f32>, _p: vec2<f32>, _u: GessoUniforms) -> vec4<f32> { return vec4<f32>(0.05, 0.92, 0.15, 1.0); }",
+        )
+        .unwrap();
+        let blue_wgsl = CString::new(
+            "fn gesso_fragment(_uv: vec2<f32>, _p: vec2<f32>, _u: GessoUniforms) -> vec4<f32> { return vec4<f32>(0.10, 0.20, 0.95, 1.0); }",
+        )
+        .unwrap();
+        let bad_wgsl = CString::new(
+            "fn gesso_fragment(_uv: vec2<f32>, _p: vec2<f32>, _u: GessoUniforms) -> vec4<f32> { return UNDEFINED; }",
+        )
+        .unwrap();
+
+        let mut ffi_r: *mut GessoRenderer = std::ptr::null_mut();
+        assert_eq!(gesso_renderer_create(1, &mut ffi_r), GESSO_OK);
+        let mut sid = 0u32;
+        assert_eq!(gesso_renderer_register_shader(ffi_r, green_wgsl.as_ptr(), &mut sid), GESSO_OK);
+
+        let scene = gesso_scene_create(0x0B10_20FF);
+        assert_eq!(
+            gesso_scene_push_shader_rect(scene, 16.0, 16.0, 96.0, 96.0, 0.0, sid, 0.0, 0.0, 0.0, 0.0),
+            GESSO_OK
+        );
+
+        let mut rgba = vec![0u8; 128 * 128 * 4];
+        assert_eq!(
+            gesso_renderer_render_rgba(ffi_r, scene, 64.0, 64.0, 1.0, 128, 128, 0.0, rgba.as_mut_ptr(), rgba.len()),
+            GESSO_OK
+        );
+        let center = (64 * 128 + 64) * 4;
+        assert!(rgba[center + 1] > 200 && rgba[center + 2] < 80, "expected green center pixel");
+
+        // Hot-swap shader in place -> blue
+        assert_eq!(gesso_renderer_update_shader(ffi_r, sid, blue_wgsl.as_ptr()), GESSO_OK);
+        assert_eq!(
+            gesso_renderer_render_rgba(ffi_r, scene, 64.0, 64.0, 1.0, 128, 128, 0.0, rgba.as_mut_ptr(), rgba.len()),
+            GESSO_OK
+        );
+        assert!(rgba[center + 2] > 200 && rgba[center + 1] < 90, "expected blue center pixel");
+
+        // Invalid WGSL must return error and keep previous blue pipeline intact
+        assert_eq!(gesso_renderer_update_shader(ffi_r, sid, bad_wgsl.as_ptr()), GESSO_ERR_RUNTIME);
+        assert_eq!(
+            gesso_renderer_render_rgba(ffi_r, scene, 64.0, 64.0, 1.0, 128, 128, 0.0, rgba.as_mut_ptr(), rgba.len()),
+            GESSO_OK
+        );
+        assert!(rgba[center + 2] > 200 && rgba[center + 1] < 90, "blue pipeline must survive invalid update");
+
+        // Standalone 2-series sparkline chart
+        let chart_scene = gesso_scene_create(0x0B10_20FF);
+        let l0 = CString::new("CPU").unwrap();
+        let l1 = CString::new("MEM").unwrap();
+        let labels = [l0.as_ptr(), l1.as_ptr()];
+        let counts = [6usize, 6usize];
+        let vals = [1.0f64, 3.0, 2.0, 5.0, 4.0, 6.0, 6.0, 4.0, 5.0, 2.0, 3.0, 1.5];
+        let strokes = [0x38BD_F8FFu32, 0x22C5_5EFFu32];
+        let fills = [0x38BD_F840u32, 0x22C5_5E40u32];
+        let widths = [2.5f64, 2.5f64];
+        assert_eq!(
+            gesso_scene_push_sparkline_chart(
+                chart_scene,
+                20.0,
+                20.0,
+                200.0,
+                88.0,
+                6.0,
+                0x1118_27FF,
+                0x2A38_4DFF,
+                0x3341_5580,
+                3,
+                2,
+                labels.as_ptr(),
+                counts.as_ptr(),
+                vals.as_ptr(),
+                strokes.as_ptr(),
+                fills.as_ptr(),
+                widths.as_ptr(),
+            ),
+            GESSO_OK
+        );
+        let mut chart_rgba = vec![0u8; 240 * 128 * 4];
+        assert_eq!(
+            gesso_renderer_render_rgba(
+                ffi_r,
+                chart_scene,
+                120.0,
+                64.0,
+                1.0,
+                240,
+                128,
+                0.0,
+                chart_rgba.as_mut_ptr(),
+                chart_rgba.len(),
+            ),
+            GESSO_OK
+        );
+        let mut cyan = 0usize;
+        let mut green = 0usize;
+        for y in 22..106 {
+            for x in 22..218 {
+                let i = (y * 240 + x) * 4;
+                if chart_rgba[i + 2] > 180 && chart_rgba[i + 1] > 130 && chart_rgba[i] < 100 {
+                    cyan += 1;
+                }
+                if chart_rgba[i + 1] > 150 && chart_rgba[i] < 90 && chart_rgba[i + 2] < 130 {
+                    green += 1;
+                }
+            }
+        }
+        assert!(cyan > 20 && green > 20, "expected both cyan ({cyan}) and green ({green}) series pixels");
+
+        // Workspace card sparkline + bounds error check
+        let ws = gesso_workspace_create(std::ptr::null());
+        assert!(!ws.is_null());
+        let cid_s = CString::new("n0").unwrap();
+        let title_s = CString::new("svc::api").unwrap();
+        let sub_s = CString::new("test").unwrap();
+        let mut idx = 0u32;
+        assert_eq!(
+            gesso_workspace_add_card(
+                ws,
+                cid_s.as_ptr(),
+                title_s.as_ptr(),
+                sub_s.as_ptr(),
+                0.0,
+                0.0,
+                380.0,
+                340.0,
+                0,
+                -1,
+                &mut idx,
+            ),
+            GESSO_OK
+        );
+        assert_eq!(
+            gesso_workspace_card_add_sparkline(
+                ws,
+                idx,
+                l0.as_ptr(),
+                vals.as_ptr(),
+                6,
+                0x38BD_F8FF,
+                0x38BD_F840,
+                2.0,
+            ),
+            GESSO_OK
+        );
+        assert_eq!(
+            gesso_workspace_card_add_sparkline(
+                ws,
+                99,
+                l0.as_ptr(),
+                vals.as_ptr(),
+                6,
+                0x38BD_F8FF,
+                0x38BD_F840,
+                2.0,
+            ),
+            GESSO_ERR_INVALID_ARG
+        );
+
+        gesso_workspace_destroy(ws);
+        gesso_scene_destroy(chart_scene);
+        gesso_scene_destroy(scene);
         gesso_renderer_destroy(ffi_r);
     }
 }

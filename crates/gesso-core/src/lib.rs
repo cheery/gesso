@@ -422,4 +422,63 @@ fn gesso_fragment(uv: vec2<f32>, _local_px: vec2<f32>, u: GessoUniforms) -> vec4
             );
         }
     }
+
+    /// SPEC-007 Example 1: In-place WGSL `update_shader` hot-swap & last-known-good recovery.
+    #[test]
+    fn spec007_example_1_in_place_wgsl_hot_swap_and_recovery() {
+        let green_wgsl = r#"
+fn gesso_fragment(_uv: vec2<f32>, _local_px: vec2<f32>, _u: GessoUniforms) -> vec4<f32> {
+    return vec4<f32>(0.08, 0.90, 0.20, 1.0);
+}
+"#;
+        let blue_wgsl = r#"
+fn gesso_fragment(_uv: vec2<f32>, _local_px: vec2<f32>, _u: GessoUniforms) -> vec4<f32> {
+    return vec4<f32>(0.10, 0.25, 0.95, 1.0);
+}
+"#;
+        let broken_wgsl = r#"
+fn gesso_fragment(_uv: vec2<f32>, _local_px: vec2<f32>, _u: GessoUniforms) -> vec4<f32> {
+    return vec4<f32>(0.10, 0.25, ???);
+}
+"#;
+
+        let cam = Camera2D::new([0.0, 0.0], 1.0);
+        let vp = Viewport::new(64, 64);
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut r) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let id = r.register_shader(green_wgsl).expect("green WGSL compiles");
+
+            let mut scene = Scene::new(Color::from_hex(0x0B1020));
+            scene.push_shader_rect(WorldRect::new(-24.0, -24.0, 48.0, 48.0), 4.0, id, [0.0; 4]);
+
+            let f_green = r.render(&scene, &cam, vp).unwrap();
+            let px_g = f_green.pixel(32, 32);
+            assert!(px_g[1] > 200 && px_g[2] < 80, "expected green, got {px_g:?}");
+
+            // Hot-swap in place to blue at the exact same ShaderId
+            r.update_shader(id, blue_wgsl).expect("blue WGSL hot-swaps");
+            let f_blue = r.render(&scene, &cam, vp).unwrap();
+            let px_b = f_blue.pixel(32, 32);
+            assert!(px_b[2] > 210 && px_b[1] < 90, "expected blue, got {px_b:?}");
+
+            // Broken WGSL returns diagnostic Err AND preserves last-known-good blue shader!
+            let err = r
+                .update_shader(id, broken_wgsl)
+                .expect_err("broken WGSL must fail cleanly");
+            assert!(
+                !err.is_empty() && err.to_lowercase().contains("wgsl"),
+                "expected clear WGSL diagnostic, got: {err}"
+            );
+            let f_still_blue = r.render(&scene, &cam, vp).unwrap();
+            let px_keep = f_still_blue.pixel(32, 32);
+            assert!(
+                px_keep[2] > 210 && px_keep[1] < 90,
+                "last-known-good blue pipeline must survive invalid update, got {px_keep:?}"
+            );
+        }
+    }
 }

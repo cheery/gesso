@@ -12,6 +12,36 @@ const DEFAULT_CARD_H: f64 = 310.0;
 const LEVEL_COL_STEP: f64 = 480.0;
 const LEVEL_ROW_STEP: f64 = 370.0;
 
+/// Controls what `Micro`-tier node cards display inside their Drape-solved detail pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MicroPaneMode {
+    /// Compact `INSPECT` security/Landlock/port header followed by recent `LOGS` lines.
+    #[default]
+    Combined,
+    /// Full `INSPECT` permission, Landlock RO/RW/exec, port/wire, budget, and TX details.
+    Inspect,
+    /// Live `LOGS <node>` stderr ring buffer only.
+    Logs,
+}
+
+impl MicroPaneMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Combined => Self::Inspect,
+            Self::Inspect => Self::Logs,
+            Self::Logs => Self::Combined,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Combined => "All",
+            Self::Inspect => "Insp",
+            Self::Logs => "Logs",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EdgeMeta {
     pub from_name: String,
@@ -21,12 +51,23 @@ pub struct EdgeMeta {
     pub active: bool,
 }
 
-/// Apply `snapshot` into `workspace`, preserving any user-dragged card positions and sizes
-/// for nodes that already exist in `workspace`. Returns edge metadata for pulse animation.
+/// Apply `snapshot` into `workspace` using default `MicroPaneMode::Combined`, preserving
+/// any user-dragged card positions and sizes.
 pub fn sync_snapshot_to_workspace(
     snapshot: &TautSnapshot,
     workspace: &mut SpatialWorkspace,
     status_shader: Option<ShaderId>,
+) -> Vec<EdgeMeta> {
+    sync_snapshot_to_workspace_with_mode(snapshot, workspace, status_shader, MicroPaneMode::Combined)
+}
+
+/// Apply `snapshot` into `workspace` with an explicit `MicroPaneMode`, preserving any
+/// user-dragged card positions and sizes for nodes that already exist in `workspace`.
+pub fn sync_snapshot_to_workspace_with_mode(
+    snapshot: &TautSnapshot,
+    workspace: &mut SpatialWorkspace,
+    status_shader: Option<ShaderId>,
+    pane_mode: MicroPaneMode,
 ) -> Vec<EdgeMeta> {
     // Preserve existing user-positioned WorldRects by node id
     let prev_rects: HashMap<String, WorldRect> = workspace
@@ -59,7 +100,8 @@ pub fn sync_snapshot_to_workspace(
 
     for (level, level_nodes) in &by_level {
         let count = level_nodes.len();
-        let y_start = -((count.saturating_sub(1) as f64) * LEVEL_ROW_STEP) * 0.5 - DEFAULT_CARD_H * 0.5;
+        let y_start =
+            -((count.saturating_sub(1) as f64) * LEVEL_ROW_STEP) * 0.5 - DEFAULT_CARD_H * 0.5;
         let x = (*level as f64) * LEVEL_COL_STEP - x_center_offset - DEFAULT_CARD_W * 0.5;
 
         for (row, g) in level_nodes.iter().enumerate() {
@@ -71,9 +113,10 @@ pub fn sync_snapshot_to_workspace(
             );
             let rect = prev_rects.get(&g.node).copied().unwrap_or(default_rect);
             let st = status_by_name.get(g.node.as_str()).copied();
+            let insp = snapshot.inspect.get(&g.node);
 
             let card_status = map_status(st, snapshot.andon.halted);
-            let subtitle = format_subtitle(g, st);
+            let subtitle = format_subtitle(g, st, insp);
 
             let mut card = CanvasCard::new(
                 g.node.clone(),
@@ -83,17 +126,16 @@ pub fn sync_snapshot_to_workspace(
                 card_status,
             );
             card.shader_id = status_shader;
+            card.read_only_code = true;
 
-            if let Some(s) = st {
-                if let Some(pid) = s.pid {
-                    card.badges.push(format!("pid {pid}"));
-                } else if s.pinned {
-                    card.badges.push("pinned".to_string());
-                } else {
-                    card.badges.push(format!("lvl {}", g.level));
-                }
+            // ExtraBadge(0) is a clickable PIN / PINNED pill in Meso & Micro card headers!
+            let is_pinned = st.is_some_and(|s| s.pinned) || g.gc_root;
+            if is_pinned {
+                card.badges.push("PINNED".to_string());
+                card.extra_badge_accent = Some(Color::from_hex(0x38BDF8));
             } else {
-                card.badges.push(format!("lvl {}", g.level));
+                card.badges.push("PIN +".to_string());
+                card.extra_badge_accent = Some(Color::from_hex(0x64748B));
             }
 
             // KPI Metrics (3 cards -> clean horizontal Row in Drape!)
@@ -125,19 +167,49 @@ pub fn sync_snapshot_to_workspace(
                 ),
             ];
 
-            // Live stderr / status lines inside the Micro code/log pane
-            if let Some(lines) = snapshot.logs.get(&g.node) {
-                card.code_lines = lines.clone();
+            // Build Micro detail pane lines according to MicroPaneMode (INSPECT + LOGS)
+            let log_lines: Vec<String> = if let Some(lines) = snapshot.logs.get(&g.node) {
+                lines.clone()
             } else if let Some(err) = st.and_then(|s| s.last_error.as_ref()) {
-                card.code_lines = vec![format!("ERROR: {err}")];
+                vec![format!("ERROR: {err}")]
             } else if let Some(last) = st.and_then(|s| s.last_stderr.as_ref()) {
-                card.code_lines = vec![last.clone()];
+                vec![last.clone()]
             } else {
-                card.code_lines = vec![
-                    format!("state: {}", st.map(|s| s.state.as_str()).unwrap_or("stopped")),
-                    format!("gc_root: {}  reachable: {}", g.gc_root, g.gc_reachable),
-                ];
-            }
+                vec![format!(
+                    "state: {} | gc_root: {} reachable: {}",
+                    st.map(|s| s.state.as_str()).unwrap_or("stopped"),
+                    g.gc_root,
+                    g.gc_reachable
+                )]
+            };
+
+            card.code_lines = match pane_mode {
+                MicroPaneMode::Logs => log_lines,
+                MicroPaneMode::Inspect => {
+                    if let Some(info) = insp {
+                        info.format_micro_lines(false)
+                    } else {
+                        vec![
+                            format!("INSPECT unavailable for {}", g.node),
+                            format!("gc_root: {} | leases: {}", g.gc_root, g.inbound_leases),
+                        ]
+                    }
+                }
+                MicroPaneMode::Combined => {
+                    let mut lines = Vec::new();
+                    if let Some(info) = insp {
+                        lines.extend(info.format_micro_lines(true));
+                    }
+                    let tail_start = log_lines.len().saturating_sub(3);
+                    for l in &log_lines[tail_start..] {
+                        lines.push(l.clone());
+                    }
+                    if lines.is_empty() {
+                        lines.push("idle".to_string());
+                    }
+                    lines
+                }
+            };
 
             let idx = cards.len();
             index_by_name.insert(g.node.clone(), idx);
@@ -217,13 +289,24 @@ fn map_status(st: Option<&TautNodeStatus>, andon_halted: bool) -> CardStatus {
     }
 }
 
-fn format_subtitle(g: &TautGraphNode, st: Option<&TautNodeStatus>) -> String {
-    let root_tag = if g.gc_root { "gc root" } else if g.gc_reachable { "gc live" } else { "gc idle" };
-    if let Some(snap) = st.and_then(|s| s.last_snapshot.as_deref()) {
-        format!("lvl {} · {} · {}", g.level, root_tag, snap)
-    } else {
-        format!("lvl {} · {}", g.level, root_tag)
+fn format_subtitle(
+    g: &TautGraphNode,
+    st: Option<&TautNodeStatus>,
+    insp: Option<&crate::protocol::TautNodeInspect>,
+) -> String {
+    let mut parts = vec![format!("lvl {}", g.level)];
+    if let Some(pid) = st.and_then(|s| s.pid) {
+        parts.push(format!("pid {pid}"));
     }
+    if let Some(info) = insp {
+        parts.push(info.net_summary());
+    } else if g.gc_root {
+        parts.push("gc root".to_string());
+    }
+    if let Some(snap) = st.and_then(|s| s.last_snapshot.as_deref()) {
+        parts.push(snap.to_string());
+    }
+    parts.join(" · ")
 }
 
 fn format_cpu_usec(usec: u64) -> String {

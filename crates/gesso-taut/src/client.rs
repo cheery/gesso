@@ -10,8 +10,9 @@ use std::sync::mpsc;
 use std::thread;
 
 use crate::protocol::{
-    TautEvent, TautSnapshot, parse_andon, parse_event, parse_graph, parse_logs, parse_reviews,
-    parse_status,
+    TautDiffReport, TautEvent, TautFaultEntry, TautNodeInspect, TautReviewDetail, TautSnapshot,
+    TautSnapshotEntry, parse_andon, parse_diff, parse_event, parse_faults, parse_graph,
+    parse_inspect, parse_logs, parse_review_detail, parse_reviews, parse_snapshots, parse_status,
 };
 
 const MAX_PACKET_BYTES: usize = 256 * 1024;
@@ -157,8 +158,44 @@ impl TautSocketClient {
         Ok(reply)
     }
 
-    /// Fetch a coherent snapshot (`STATUS`, `GRAPH`, `REVIEWS`, `ANDON`, and per-node `LOGS`).
+    pub fn fetch_inspect(&self, node: &str) -> Result<TautNodeInspect, String> {
+        let raw = self.send_command(&format!("INSPECT {node}"))?;
+        parse_inspect(&raw)
+    }
+
+    pub fn fetch_snapshots(&self, node: &str) -> Result<Vec<TautSnapshotEntry>, String> {
+        let raw = self.send_command(&format!("SNAPSHOTS {node}"))?;
+        parse_snapshots(&raw)
+    }
+
+    pub fn fetch_faults(&self) -> Result<Vec<TautFaultEntry>, String> {
+        let raw = self.send_command("FAULTS")?;
+        parse_faults(&raw)
+    }
+
+    pub fn fetch_review_detail(&self, review_id: u64) -> Result<TautReviewDetail, String> {
+        let raw = self.send_command(&format!("REVIEW {review_id}"))?;
+        parse_review_detail(&raw)
+    }
+
+    pub fn fetch_diff(&self, canvas_path: &str) -> Result<TautDiffReport, String> {
+        let raw = self.send_command(&format!("DIFF {canvas_path}"))?;
+        parse_diff(&raw)
+    }
+
+    /// Fetch a coherent workbench snapshot (`STATUS`, `GRAPH`, `REVIEWS`, `ANDON`, `FAULTS`,
+    /// per-node `LOGS`/`INSPECT`/`SNAPSHOTS`, and optional pending reload `REVIEW`/`DIFF`).
     pub fn fetch_snapshot(&self, recent_events: Vec<TautEvent>) -> Result<TautSnapshot, String> {
+        self.fetch_snapshot_with_canvas(recent_events, None)
+    }
+
+    /// Fetch a coherent workbench snapshot, optionally previewing `DIFF <canvas_path>` when no
+    /// pending reload review is active.
+    pub fn fetch_snapshot_with_canvas(
+        &self,
+        recent_events: Vec<TautEvent>,
+        canvas_path: Option<&Path>,
+    ) -> Result<TautSnapshot, String> {
         let status_raw = self.send_command("STATUS")?;
         let graph_raw = self.send_command("GRAPH")?;
         let reviews_raw = self.send_command("REVIEWS")?;
@@ -168,8 +205,11 @@ impl TautSocketClient {
         let graph = parse_graph(&graph_raw)?;
         let reviews = parse_reviews(&reviews_raw)?;
         let andon = parse_andon(&andon_raw)?;
+        let faults = self.fetch_faults().unwrap_or_default();
 
         let mut logs = BTreeMap::new();
+        let mut inspect = BTreeMap::new();
+        let mut snapshots = BTreeMap::new();
         for node in &status.nodes {
             if let Ok(raw) = self.send_command(&format!("LOGS {}", node.node)) {
                 let lines = parse_logs(&raw);
@@ -177,12 +217,63 @@ impl TautSocketClient {
                     logs.insert(node.node.clone(), lines);
                 }
             }
+            if let Ok(insp) = self.fetch_inspect(&node.node) {
+                inspect.insert(node.node.clone(), insp);
+            }
+            if let Ok(snaps) = self.fetch_snapshots(&node.node) {
+                snapshots.insert(node.node.clone(), snaps);
+            }
+        }
+
+        // Populate active DIFF preview from the oldest pending reload review, or explicit --canvas path.
+        let mut active_diff = None;
+        let mut diff_source_label = None;
+        let mut diff_canvas_path = canvas_path.map(|p| p.display().to_string());
+
+        if let Some(pending_reload) = reviews
+            .iter()
+            .find(|r| r.status == "pending" && r.kind == "reload")
+        {
+            if let Ok(detail) = self.fetch_review_detail(pending_reload.review_id) {
+                if detail.diff.is_some() {
+                    active_diff = detail.diff;
+                    let fname = detail
+                        .review
+                        .canvas_path
+                        .as_deref()
+                        .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+                        .unwrap_or("reload");
+                    diff_source_label =
+                        Some(format!("review #{} ({fname})", pending_reload.review_id));
+                    if let Some(cp) = detail.review.canvas_path {
+                        diff_canvas_path = Some(cp);
+                    }
+                }
+            }
+        } else if let Some(cp) = canvas_path {
+            let abs = std::fs::canonicalize(cp).unwrap_or_else(|_| cp.to_path_buf());
+            let abs_str = abs.display().to_string();
+            if let Ok(diff) = self.fetch_diff(&abs_str) {
+                active_diff = Some(diff);
+                let fname = abs
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&abs_str);
+                diff_source_label = Some(format!("DIFF {fname}"));
+                diff_canvas_path = Some(abs_str);
+            }
         }
 
         Ok(TautSnapshot {
             status,
             graph,
+            inspect,
+            snapshots,
+            faults,
             reviews,
+            active_diff,
+            diff_source_label,
+            diff_canvas_path,
             andon,
             logs,
             recent_events,

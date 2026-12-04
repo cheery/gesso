@@ -1,4 +1,5 @@
-//! Bridge from Gesso canvas cards to `drape-core` (< 0.5 ms CPU neuro-symbolic layout).
+//! Bridge from Gesso canvas cards to `drape-core` (< 0.5 ms CPU neuro-symbolic layout)
+//! with real `fontdue` text measurement (`TextMeasurer`) and live WGSL `ShaderCompiler` hooks.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -9,6 +10,57 @@ use drape_core::gnn::{TreeGnnWeights, TreeGnnWorkspace};
 use drape_core::infer_and_solve;
 use drape_core::solver::{LayoutHistory, SolverConfig, solve_layout};
 use drape_core::types::{LayoutParams, LayoutResult, UiTree, Viewport};
+use gesso_core::{FontFamily, HeadlessRenderer, ShaderId, TextEngine};
+
+/// Callback interface supplying real font-shaping/glyph-metric bounds to `drape-core` card layout.
+pub trait TextMeasurer {
+    /// Measure world-space `[width, height]` of `text` rendered in `family` at `font_size`,
+    /// optionally wrapping lines to `max_width`.
+    fn measure_text(
+        &self,
+        text: &str,
+        family: FontFamily,
+        font_size: f64,
+        max_width: Option<f64>,
+    ) -> [f64; 2];
+}
+
+impl TextMeasurer for TextEngine {
+    fn measure_text(
+        &self,
+        text: &str,
+        family: FontFamily,
+        font_size: f64,
+        max_width: Option<f64>,
+    ) -> [f64; 2] {
+        TextEngine::measure_text(self, text, family, font_size, max_width)
+    }
+}
+
+/// Abstract GPU WGSL compiler allowing both `HeadlessRenderer` and `gesso-window`'s
+/// `GessoPipeline` to hot-recompile live shader editor cards cleanly.
+pub trait ShaderCompiler {
+    fn register_shader(&mut self, wgsl_fragment_snippet: &str) -> Result<ShaderId, String>;
+    fn update_shader(
+        &mut self,
+        shader_id: ShaderId,
+        wgsl_fragment_snippet: &str,
+    ) -> Result<(), String>;
+}
+
+impl ShaderCompiler for HeadlessRenderer {
+    fn register_shader(&mut self, wgsl_fragment_snippet: &str) -> Result<ShaderId, String> {
+        HeadlessRenderer::register_shader(self, wgsl_fragment_snippet)
+    }
+
+    fn update_shader(
+        &mut self,
+        shader_id: ShaderId,
+        wgsl_fragment_snippet: &str,
+    ) -> Result<(), String> {
+        HeadlessRenderer::update_shader(self, shader_id, wgsl_fragment_snippet)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutMode {
@@ -18,15 +70,14 @@ pub enum LayoutMode {
     TunedHeuristicFallback,
 }
 
-/// Reusable `drape-core` layout engine for Gesso cards.
-///
-/// Reuses scratch buffers across frames so steady-state card reflow performs
-/// minimal/zero allocations on the hot path.
+/// Reusable `drape-core` layout engine for Gesso cards, paired with Gesso's `TextEngine`
+/// so every card layout solve uses real `fontdue` glyph metrics.
 pub struct DrapeLayoutEngine {
     weights: Option<TreeGnnWeights>,
     ws: TreeGnnWorkspace,
     params_buf: LayoutParams,
     config: SolverConfig,
+    text_engine: TextEngine,
 }
 
 impl DrapeLayoutEngine {
@@ -37,6 +88,7 @@ impl DrapeLayoutEngine {
             ws: TreeGnnWorkspace::default(),
             params_buf: LayoutParams::default_for(1),
             config: SolverConfig::default(),
+            text_engine: TextEngine::new(),
         }
     }
 
@@ -47,6 +99,7 @@ impl DrapeLayoutEngine {
             ws: TreeGnnWorkspace::default(),
             params_buf: LayoutParams::default_for(1),
             config: SolverConfig::default(),
+            text_engine: TextEngine::new(),
         }
     }
 
@@ -71,6 +124,10 @@ impl DrapeLayoutEngine {
         } else {
             LayoutMode::TunedHeuristicFallback
         }
+    }
+
+    pub fn text_engine(&self) -> &TextEngine {
+        &self.text_engine
     }
 
     pub fn solver_config_mut(&mut self) -> &mut SolverConfig {

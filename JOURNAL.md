@@ -153,3 +153,45 @@
 - **Learned:** Live end-to-end validation against Henri's running `taut-custom` daemon worked immediately — pinning a live web server node onto the spatial canvas and stopping it by unpinning (`P`) already feels natural and responsive, while exposing how much deeper Taut's full feature surface (`INSPECT` permissions, `SNAPSHOTS`/`RESTORE`, `TX_BEGIN`/`TX_COMMIT`/`TX_ROLLBACK`, `DIFF`/`RELOAD`, `REACT`, `FAULTS`) can enrich the canvas next session.
 - **Mistakes & mechanism:** Initially only supported `--sock` and omitted Taut's `--name <unit>` convention. Mechanism: added `named_socket_path` + `taut_named_socket_path_matches_taut_contract` unit test in `crates/gesso-taut/`.
 - **Next:** Next session can deepen `gesso-taut` into a richer spatial workbench for Taut's full protocol (`INSPECT` security/Landlock view, interactive clickable cards/buttons, `SNAPSHOTS`/`TX` controls, live `DIFF`/`RELOAD` preview, and `FAULTS` drawer) as prioritized with Henri.
+
+## 2026-12-04 — Deep Taut Spatial Workbench (`WRK-008`)
+
+### Decisions
+
+- **DEC-011 — Single source of truth for clickable workbench geometry (`compute_workbench_layout`) + mutually exclusive drawer slot + `drape-core`-solved clickable card pills**
+  - **Why:** Computing every overlay panel and clickable `OverlayButton` once in `compute_workbench_layout` and sharing the exact result between `emit_taut_workbench` and `hit_test_workbench` guarantees zero drift between rendered pixels and pointer hits, while keeping 100% of interaction logic headlessly testable without `winit`. Hosting `DIFF/RELOAD`, `SNAPSHOTS/TX`, and `FAULTS` in a single mutually exclusive center-right `ActiveDrawer` slot strictly between the top toolbar/Andon stack and bottom Watch/Review row guarantees zero panel overlap across `ui_scale in [1.0, 2.5]`. Exposing `extra_badge_rect` on `SolvedCardLayout` lets `drape-core` govern clickable `PINNED`/`PIN +` pills directly inside `Meso`/`Micro` card headers with `0.0%` hard violations.
+  - **Rejected:** Maintaining separate hit-test constants outside the renderer (drifts easily under HiDPI scaling), floating overlapping sub-windows for Diff/Snapshots/Faults (collides at 2x HiDPI scale), or making `gesso-taut` cards enter text-edit mode on `Micro` clicks (`read_only_code = true` preserves hotkeys).
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release`: **28/28 Rust tests passed, 0 warnings** (including 11/11 in `gesso-taut` covering `INSPECT`/`SNAPSHOTS`/`FAULTS`/`DIFF`/`REVIEW` parsing with multi-warning preservation, real `AF_UNIX` `SOCK_SEQPACKET` loopback, zero-overlap hit-testing parity across `ui_scale in [1.0, 1.5, 2.0, 2.5]`, click-driven offline workbench state machine, and Intel Arc + `llvmpipe` golden PNGs).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **3/3 Python tests passed**.
+- `python3 tools/gate.py`: **8/8 gates passed in 35 ms**.
+- Visual PNG inspection (rendered `micro_inspect`, `diff_drawer`, `snapshots_drawer`, and `taut_andon` PNGs) caught and resolved 3 polish issues before closing `WRK-008`.
+
+### Kaizen
+
+- **Learned:** Taut's `CanvasDiff::format_cards` emits repeated `warning:` keys inside a single node card, so naive `BTreeMap`-based card parsing silently drops earlier warnings; pairing a multi-entry line parser (`parse_card_pairs`) for `DIFF` preserves every `[HIGH]` and `[WARN]` escalation faithfully.
+- **Mistakes & mechanism:** First-pass toolbar used fixed preferred widths (`96*s`) which slightly clipped `"Unpin source"` at `960x540`, and `DIFF` permission summaries clipped mid-word on the drawer's right edge. Mechanism: visual PNG inspection caught both immediately; switched toolbar sizing to label-length-aware `pref_btn_w` + clean `truncate_ellipsis` and shortened Landlock path prefixes (`../parent/leaf`) for `380px` default `Micro` cards, then re-verified visually.
+- **Next:** Let Henri test the live clickable workbench against `taut-custom` (`--name taut-custom` / `--canvas <path>`) or `--demo`, then pull `WRK-009` (live WGSL shader editor cards + real `fontdue` text measurement into `drape-core`) or `WRK-010` (GPU telemetry sparklines inside cards).
+
+## 2026-12-04 — Live WGSL Shader Editor Cards & Real `fontdue` Text Metrics in `drape-core` (`WRK-009`)
+
+### Decisions
+
+- **DEC-012 — In-place `GessoPipeline::update_shader` with dedicated per-card `ShaderId` ownership + 2-pass `fontdue` `TextMeasurer` callback wrapping `drape-core`**
+  - **Why:** Replacing a custom `wgpu::RenderPipeline` in place at an existing `ShaderId` (only after `wgpu::ErrorFilter::Validation` succeeds) prevents GPU pipeline slot leaks during live typing and guarantees the last-known-good shader stays rendered while an inline `CardSlot::ShaderErrorBanner` surfaces snippet-relative `naga` diagnostics. Tracking `owns_shader: bool` on `CanvasCard` ensures each `live_shader_editor` card allocates its own dedicated `ShaderId` on first compile without mutating sibling cards' shared `status_shader`. Embedding a reusable `TextEngine` inside `DrapeLayoutEngine` and running a 2-pass width-coupled `TextMeasurer` callback gives `drape-core` exact Liberation Sans/Mono widths and wrapped heights in `~0.096 ms` per card with `0.0%` hard violations and zero mutations to the sibling `/home/henri/drape` repository.
+  - **Rejected:** Allocating a brand-new `ShaderId` on every keystroke (unbounded GPU pipeline growth), instantiating `TextEngine::new()` per solve (re-parses TTFs and allocates 1 MB atlas per frame), or mutating sibling `drape-core` across repository boundaries when a clean 2-pass callback inside `gesso-layout` converges deterministically.
+
+### Verification Summary
+
+- `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release`: **32/32 Rust tests passed, 0 warnings** (`9` `gesso-core`, `1` `gesso-ffi`, `9` `gesso-layout`, `11` `gesso-taut`, `2` `gesso-window`; Micro `CanvasCard` with real `fontdue` metrics averages **`0.0961 ms/solve`** with `0` hard violations).
+- `WAYLAND_DISPLAY="" DISPLAY="" python3 -m unittest discover -s python/tests -v`: **3/3 Python tests passed**.
+- `python3 tools/gate.py`: **8/8 gates passed**.
+- Visually inspected rendered `live_wgsl_ok` and `live_wgsl_error` PNGs across Intel Arc Vulkan and Mesa `llvmpipe`.
+
+### Kaizen
+
+- **Learned:** `wgpu 24`'s `Error::Validation` formats `naga` diagnostics under `Shader '' parsing error: ...` and `┌─ wgsl:<line>:<col>` rather than a bare `error:` prefix; parsing both `"parsing error:"` / `"validation error:"` and subtracting the template line offset turns raw `wgpu` validation dumps into crisp inline user-line diagnostics (`WGSL line 7:2: expected ...`).
+- **Mistakes & mechanism:** First-pass `format_wgsl_validation_error` fell back to `"Validation Error | In Device::create_shader_module"` (caught immediately by visual inspection of `live_wgsl_error` PNG), and an overly broad `edit_file` target in `crates/gesso-window/src/lib.rs` matched the `bug_001` test's literal string. Mechanism: keep visual PNG inspection mandatory for every visual milestone, and include surrounding context lines in `edit_file` targets whenever a symbol name may appear in source-guard tests.
+- **Next:** Ready to commit `WRK-008` + `WRK-009` (or test `gesso_demo` / `gesso_taut` interactively) and proceed to `WRK-010` (unified GPU telemetry sparklines inside canvas cards) or `WRK-011` (Python spatial scripting examples).

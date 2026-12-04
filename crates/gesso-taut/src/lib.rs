@@ -1,4 +1,4 @@
-//! Gesso Taut: Spatial infinite-canvas UI for the Taut Canvas Supervisor.
+//! Gesso Taut: Spatial infinite-canvas workbench for the Taut Canvas Supervisor.
 
 pub mod app;
 pub mod client;
@@ -8,12 +8,20 @@ pub mod protocol;
 
 pub use app::{TautBackend, TautCanvasHook};
 pub use client::{TautSocketClient, default_socket_path, named_socket_path};
-pub use mapper::{EdgeMeta, sync_snapshot_to_workspace};
-pub use overlay::{OverlayScreenLayout, compute_overlay_layout, emit_taut_overlays};
+pub use mapper::{
+    EdgeMeta, MicroPaneMode, sync_snapshot_to_workspace, sync_snapshot_to_workspace_with_mode,
+};
+pub use overlay::{
+    ActiveDrawer, OverlayButton, OverlayScreenLayout, WorkbenchAction, WorkbenchUiState,
+    compute_overlay_layout, compute_workbench_layout, emit_taut_overlays, emit_taut_workbench,
+    hit_test_workbench, point_hits_overlay_panel,
+};
 pub use protocol::{
-    TautAndonState, TautEvent, TautGraphNode, TautNodeStatus, TautReviewItem, TautSnapshot,
-    TautStatusSnapshot, demo_diamond_snapshot, parse_andon, parse_cards, parse_event, parse_graph,
-    parse_logs, parse_reviews, parse_status,
+    TautAndonState, TautDiffReport, TautEvent, TautFaultEntry, TautGraphNode, TautNodeDiff,
+    TautNodeInspect, TautNodeStatus, TautReviewDetail, TautReviewItem, TautSnapshot,
+    TautSnapshotEntry, TautStatusSnapshot, demo_diamond_snapshot, parse_andon, parse_cards,
+    parse_diff, parse_event, parse_faults, parse_graph, parse_inspect, parse_logs,
+    parse_review_detail, parse_reviews, parse_snapshots, parse_status,
 };
 
 #[cfg(test)]
@@ -25,12 +33,13 @@ mod tests {
     use std::thread;
 
     use gesso_core::{
-        AdapterPreference, Camera2D, Color, HeadlessRenderer, Scene, Viewport, WorldRect,
+        AdapterPreference, Camera2D, Color, HeadlessRenderer, Scene, ShaderId, Viewport, WorldRect,
     };
     use gesso_layout::{
         DrapeLayoutEngine, STATUS_SHADER_WGSL, SemanticTier, SpatialWorkspace,
         verify_hard_invariants,
     };
+    use gesso_window::CanvasHook;
 
     use super::*;
 
@@ -38,6 +47,61 @@ mod tests {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let weights = manifest_dir.join("../../assets/drape_phase3b.drap");
         DrapeLayoutEngine::from_drap_or_fallback(weights)
+    }
+
+    fn bind_test_seqpacket(tag: &str) -> (PathBuf, OwnedFd) {
+        let sock_path = std::env::temp_dir().join(format!(
+            "gesso-taut-{tag}-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let lfd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(lfd >= 0, "socket() failed");
+        let listener = unsafe { OwnedFd::from_raw_fd(lfd) };
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = OsStr::new(&sock_path).as_bytes();
+        for (dst, &b) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
+            as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    listener.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            },
+            0,
+            "bind() failed"
+        );
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 32) }, 0);
+        (sock_path, listener)
+    }
+
+    fn rect_center(r: [f64; 4]) -> [f64; 2] {
+        [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5]
+    }
+
+    fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+        let eps = 0.25;
+        a[0] + eps < b[0] + b[2]
+            && a[0] + a[2] - eps > b[0]
+            && a[1] + eps < b[1] + b[3]
+            && a[1] + a[3] - eps > b[1]
     }
 
     /// SPEC-005 Example 1: Authentic Taut plain-text card parsing.
@@ -74,51 +138,12 @@ mod tests {
     /// SPEC-005 Example 2: Real Linux `AF_UNIX` `SOCK_SEQPACKET` loopback integration + `WATCH`.
     #[test]
     fn spec005_example_2_real_af_unix_seqpacket_loopback_and_watch() {
-        let sock_path = std::env::temp_dir().join(format!(
-            "gesso-taut-test-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-        ));
-        let _ = std::fs::remove_file(&sock_path);
-
-        // Bind a real kernel AF_UNIX SOCK_SEQPACKET listener
-        let lfd = unsafe {
-            libc::socket(
-                libc::AF_UNIX,
-                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-                0,
-            )
-        };
-        assert!(lfd >= 0, "socket() failed");
-        let listener = unsafe { OwnedFd::from_raw_fd(lfd) };
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let bytes = OsStr::new(&sock_path).as_bytes();
-        for (dst, &b) in addr.sun_path.iter_mut().zip(bytes.iter()) {
-            *dst = b as libc::c_char;
-        }
-        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
-            as libc::socklen_t;
-        assert_eq!(
-            unsafe {
-                libc::bind(
-                    listener.as_raw_fd(),
-                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
-                    addr_len,
-                )
-            },
-            0,
-            "bind() failed"
-        );
-        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 16) }, 0);
+        let (sock_path, listener) = bind_test_seqpacket("spec005");
 
         let server = thread::spawn(move || {
             let mut watch_fd: Option<OwnedFd> = None;
-            // Handle 1 WATCH + 4 snapshot queries + 2 LOGS + 1 PIN = 8 connections
-            for _ in 0..8 {
+            // 1 WATCH + 5 top queries + 2*(LOGS+INSPECT+SNAPSHOTS) + 1 PIN = 13 connections
+            for _ in 0..13 {
                 let cfd = unsafe {
                     libc::accept4(
                         listener.as_raw_fd(),
@@ -214,8 +239,19 @@ source: agy
 summary: Confirm deployment"
                         .to_string(),
                     "ANDON" => "andon: clear".to_string(),
+                    "FAULTS" => "faults: 0".to_string(),
                     "LOGS source" => "node: source\nlines: 1\n\n[ok] booted".to_string(),
                     "LOGS left" => "node: left\nlines: 1\n\n[ok] ready".to_string(),
+                    "INSPECT source" => {
+                        "node: source\nstate: running\nsandbox: landlock\nseccomp: baseline\nallow_tcp: false"
+                            .to_string()
+                    }
+                    "INSPECT left" => {
+                        "node: left\nstate: running\nsandbox: landlock\nseccomp: pure\nallow_tcp: false"
+                            .to_string()
+                    }
+                    "SNAPSHOTS source" => "snapshots: 0\nnode: source".to_string(),
+                    "SNAPSHOTS left" => "snapshots: 0\nnode: left".to_string(),
                     "PIN source" => "OK pinned source".to_string(),
                     other => format!("ERR unknown {other}"),
                 };
@@ -239,11 +275,14 @@ summary: Confirm deployment"
         assert_eq!(ev.from.as_deref(), Some("source"));
         assert_eq!(ev.to.as_deref(), Some("left"));
 
-        let snap = client.fetch_snapshot(vec![ev]).expect("fetch_snapshot must succeed");
+        let snap = client
+            .fetch_snapshot(vec![ev])
+            .expect("fetch_snapshot must succeed");
         assert_eq!(snap.status.nodes.len(), 2);
         assert_eq!(snap.graph.len(), 2);
         assert_eq!(snap.pending_reviews().len(), 1);
         assert_eq!(snap.logs.get("source").unwrap()[0], "[ok] booted");
+        assert_eq!(snap.inspect.get("left").unwrap().seccomp, "pure");
 
         let pin_reply = client.send_command("PIN source").unwrap();
         assert_eq!(pin_reply, "OK pinned source");
@@ -267,11 +306,21 @@ summary: Confirm deployment"
         assert!((x_of("left") - x_of("right")).abs() < 1e-6);
         assert!(x_of("left") < x_of("sink"));
 
-        // Active edges vs inactive declared edge (right -> sink)
-        assert!(edges.iter().find(|e| e.from_name == "source" && e.to_name == "left").unwrap().active);
-        assert!(!edges.iter().find(|e| e.from_name == "right" && e.to_name == "sink").unwrap().active);
+        assert!(
+            edges
+                .iter()
+                .find(|e| e.from_name == "source" && e.to_name == "left")
+                .unwrap()
+                .active
+        );
+        assert!(
+            !edges
+                .iter()
+                .find(|e| e.from_name == "right" && e.to_name == "sink")
+                .unwrap()
+                .active
+        );
 
-        // Manually move and resize `left`, then refresh snapshot -> geometry MUST survive!
         let left_card = ws.cards.iter_mut().find(|c| c.id == "left").unwrap();
         left_card.rect = WorldRect::new(123.0, -45.0, 460.0, 350.0);
 
@@ -280,7 +329,6 @@ summary: Confirm deployment"
         let left_after = ws.cards.iter().find(|c| c.id == "left").unwrap().rect;
         assert_eq!(left_after, WorldRect::new(123.0, -45.0, 460.0, 350.0));
 
-        // Solve all 4 cards across Macro, Meso, Micro -> 0 Drape hard violations
         for zoom in [0.35, 0.85, 1.55] {
             let cam = Camera2D::new([0.0, 0.0], zoom);
             let _ = ws.solve_all(&mut engine, &cam);
@@ -305,7 +353,6 @@ summary: Confirm deployment"
             };
             let shader_id = renderer.register_shader(STATUS_SHADER_WGSL).unwrap();
 
-            // 1. Normal Diamond Reactor across Macro, Meso, Micro with review card + pull pulses
             let snap_normal = demo_diamond_snapshot(false);
             let mut ws = SpatialWorkspace::new();
             let edges = sync_snapshot_to_workspace(&snap_normal, &mut ws, Some(shader_id));
@@ -330,7 +377,6 @@ summary: Confirm deployment"
                 }
             }
 
-            // 2. ANDON HALTED state -> verify unmistakable red top Andon banner pixels
             let snap_andon = demo_diamond_snapshot(true);
             let mut ws_andon = SpatialWorkspace::new();
             let edges_andon =
@@ -348,7 +394,9 @@ summary: Confirm deployment"
                 1.4,
                 1.25,
             );
-            let frame_andon = renderer.render_at_time(&scene_andon, &cam_andon, vp, 1.4).unwrap();
+            let frame_andon = renderer
+                .render_at_time(&scene_andon, &cam_andon, vp, 1.4)
+                .unwrap();
             let layout_andon = compute_overlay_layout(vp, 1.25);
             let ay0 = (layout_andon.andon[1] as u32 + 4).min(vp.height - 1);
             let ay1 = ((layout_andon.andon[1] + layout_andon.andon[3]) as u32).min(vp.height);
@@ -391,7 +439,6 @@ summary: Confirm deployment"
             );
         }
 
-        // Verify larger ui_scale renders strictly more auxiliary overlay foreground pixels
         let mut renderer = HeadlessRenderer::new(AdapterPreference::SoftwareFallback).unwrap();
         let snap = demo_diamond_snapshot(true);
         let ws = SpatialWorkspace::new();
@@ -438,6 +485,551 @@ summary: Confirm deployment"
                 named_socket_path(bad).is_err(),
                 "expected invalid instance name error for {bad:?}"
             );
+        }
+    }
+
+    /// SPEC-006 Example 1: Authentic parsing of `INSPECT`, `SNAPSHOTS`, `FAULTS`, `DIFF`, `REVIEW <id>`.
+    #[test]
+    fn spec006_example_1_parse_inspect_snapshots_faults_and_diff() {
+        let inspect_raw = "\
+node: web
+state: running
+pid: 5510
+pinned: true
+cooldown_ms: 500
+cmd: /usr/bin/node server.js
+sha256: 0123456789abcdef0123456789abcdef
+sandbox: landlock
+seccomp: pure
+allow_tcp: false
+tcp_bind: 8080
+tcp_connect: 5432
+permissions: internet: port-scoped (bind 8080; connect 5432); isolation: strict (landlock + seccomp-pure)
+state_dir: /var/lib/taut/web
+effective_exec_paths: /usr/bin
+effective_ro_paths: /usr/lib, /etc/ssl
+effective_rw_paths: /var/lib/taut/web
+declared_pulls: db
+inbound_leases: 1 (proxy)
+in_ports: req:json
+out_ports: resp:json
+wires: proxy.out -> web.req; web.resp -> proxy.in
+memory_max: 67108864
+pids_max: 32
+cpu_max: 50000 100000
+andon_on_crash: true
+andon_on_reject: false
+tx: tx-4 (base=snap-001)
+last_snapshot: snap-001
+recent_faults: 0";
+        let insp = parse_inspect(inspect_raw).expect("valid INSPECT");
+        assert_eq!(insp.sandbox, "landlock");
+        assert_eq!(insp.seccomp, "pure");
+        assert_eq!(insp.tcp_bind, vec![8080]);
+        assert_eq!(insp.tcp_connect, vec![5432]);
+        assert_eq!(insp.effective_ro_paths, vec!["/usr/lib", "/etc/ssl"]);
+        assert_eq!(insp.effective_rw_paths, vec!["/var/lib/taut/web"]);
+        assert_eq!(insp.in_ports, vec!["req:json"]);
+        assert_eq!(insp.out_ports, vec!["resp:json"]);
+        assert_eq!(insp.wires.len(), 2);
+        assert_eq!(insp.memory_max, "67108864");
+        assert!(insp.net_summary().contains("bind:8080"));
+        assert!(insp.net_summary().contains("conn:5432"));
+
+        // Snapshots: empty & populated
+        assert!(parse_snapshots("snapshots: 0\nnode: web").unwrap().is_empty());
+        let snaps = parse_snapshots(
+            "snap_id: snap-004\nnode: source\nlabel: checkpoint\nfiles: 12\nbytes: 40960",
+        )
+        .unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].snap_id, "snap-004");
+        assert_eq!(snaps[0].files, 12);
+        assert_eq!(snaps[0].bytes, 40960);
+
+        // Faults: empty & populated with indented stderr_tail
+        assert!(parse_faults("faults: 0").unwrap().is_empty());
+        let faults = parse_faults(
+            "fault: 3\nsource: right\nkind: oom_killed\nmessage: memory exceeded\nstderr_tail:\n  line A\n  line B",
+        )
+        .unwrap();
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0].seq, 3);
+        assert_eq!(faults[0].stderr_tail, vec!["line A", "line B"]);
+
+        // Review detail + DIFF with MULTIPLE repeated `warning:` lines on the same node!
+        let rev_raw = "\
+review_id: 2
+status: pending
+kind: reload
+source: agy
+summary: Escalate web permissions
+canvas_path: /tmp/app.canvas
+risk_level: high
+escalations: 2
+
+diff: changes_detected
+added: 0
+updated: 1
+removed: 0
+unchanged: 3
+risk_level: high
+escalations: 2
+
+node: web
+change: updated
+changes: allow_tcp: false -> true; rw_path: +/etc
+permissions: internet: allowed (TCP); writes: host paths (/etc)
+warning: [HIGH] enables unrestricted outbound TCP
+warning: [WARN] grants host write access to /etc";
+        let detail = parse_review_detail(rev_raw).expect("valid REVIEW detail");
+        assert_eq!(detail.review.review_id, 2);
+        assert_eq!(detail.review.canvas_path.as_deref(), Some("/tmp/app.canvas"));
+        let diff = detail.diff.expect("must include parsed DIFF");
+        assert_eq!(diff.risk_level, "high");
+        assert_eq!(diff.escalations, 2);
+        assert_eq!(diff.nodes.len(), 1);
+        assert_eq!(
+            diff.nodes[0].warnings,
+            vec![
+                "[HIGH] enables unrestricted outbound TCP",
+                "[WARN] grants host write access to /etc",
+            ]
+        );
+    }
+
+    /// SPEC-006 Example 2: Real Linux `AF_UNIX` `SOCK_SEQPACKET` loopback for workbench protocol.
+    #[test]
+    fn spec006_example_2_real_af_unix_workbench_loopback() {
+        let (sock_path, listener) = bind_test_seqpacket("spec006");
+
+        let server = thread::spawn(move || {
+            // 12 snapshot fetch calls + 7 workbench commands = 19 connections
+            for _ in 0..19 {
+                let cfd = unsafe {
+                    libc::accept4(
+                        listener.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                if cfd < 0 {
+                    break;
+                }
+                let conn = unsafe { OwnedFd::from_raw_fd(cfd) };
+                let mut buf = [0u8; 4096];
+                let n = unsafe {
+                    libc::recv(
+                        conn.as_raw_fd(),
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                        0,
+                    )
+                };
+                if n <= 0 {
+                    continue;
+                }
+                let cmd = String::from_utf8_lossy(&buf[..n as usize]).to_string();
+                let reply = match cmd.as_str() {
+                    "STATUS" => "backend: cgroup-v2\nandon: clear\nwip: 1/2\nfaults: 1\npending_reviews: 1\n\nnode: source\nstate: running\npid: 101\npinned: true\nleases: 0\n\nnode: left\nstate: running\npid: 102\npinned: false\nleases: 1".to_string(),
+                    "GRAPH" => "node: source\nlevel: 0\ngc_root: true\ngc_reachable: true\ndeclared_pulls: left\nactive_pulls: left\ninbound_leases: 0\n\nnode: left\nlevel: 1\ngc_root: false\ngc_reachable: true\ndeclared_pulls: none\nactive_pulls: none\ninbound_leases: 1".to_string(),
+                    "REVIEWS" => "reviews: 1\npending: 1\n\nreview_id: 1\nstatus: pending\nkind: reload\nsource: agy\nsummary: Raise memory\ncanvas_path: /tmp/demo.canvas\nrisk_level: warn\nescalations: 1".to_string(),
+                    "REVIEW 1" => "review_id: 1\nstatus: pending\nkind: reload\nsource: agy\nsummary: Raise memory\ncanvas_path: /tmp/demo.canvas\nrisk_level: warn\nescalations: 1\n\ndiff: changes_detected\nadded: 0\nupdated: 1\nremoved: 0\nunchanged: 1\nrisk_level: warn\nescalations: 1\n\nnode: left\nchange: updated\nchanges: memory_max: 16M -> 64M\nwarning: [WARN] memory_max increased".to_string(),
+                    "ANDON" => "andon: clear".to_string(),
+                    "FAULTS" => "fault: 1\nsource: left\nkind: exit\nmessage: non-zero exit 1".to_string(),
+                    "LOGS source" => "node: source\nlines: 1\n\n[ok] running".to_string(),
+                    "LOGS left" => "node: left\nlines: 1\n\n[ok] ready".to_string(),
+                    "INSPECT source" => "node: source\nstate: running\nsandbox: landlock\nseccomp: baseline\nallow_tcp: false\ntcp_bind: 8080\neffective_rw_paths: /tmp/state/source".to_string(),
+                    "INSPECT left" => "node: left\nstate: running\nsandbox: landlock\nseccomp: pure\nallow_tcp: false\neffective_rw_paths: /tmp/state/left".to_string(),
+                    "SNAPSHOTS source" => "snap_id: snap-001\nnode: source\nlabel: init\nfiles: 4\nbytes: 8192".to_string(),
+                    "SNAPSHOTS left" => "snapshots: 0\nnode: left".to_string(),
+                    "SNAPSHOT source gesso" => "OK snapshot\nsnap_id: snap-002\nnode: source\nfiles: 4\nbytes: 8192".to_string(),
+                    "RESTORE source snap-001" => "OK restored source snap-001".to_string(),
+                    "TX_BEGIN left" => "OK tx_begin\nnode: left\ntx_id: 5\nbase_snap: snap-003".to_string(),
+                    "TX_COMMIT left" => "OK tx_commit\nnode: left\ntx_id: 5\ncommit_snap: snap-004".to_string(),
+                    "DIFF /tmp/demo.canvas" => "diff: changes_detected\nadded: 0\nupdated: 1\nremoved: 0\nunchanged: 1\nrisk_level: none\nescalations: 0\n\nnode: left\nchange: updated\nchanges: cooldown_ms: 250 -> 500".to_string(),
+                    "RELOAD /tmp/demo.canvas" => "OK reloaded\nadded: 0\nupdated: 1\nremoved: 0\nescalations: 0\nundo_available: true".to_string(),
+                    "RELOAD_UNDO" => "OK reload_undone\nadded: 0\nupdated: 1\nremoved: 0\nhistory_remaining: 0".to_string(),
+                    other => format!("ERR unexpected {other}"),
+                };
+                unsafe {
+                    libc::send(
+                        conn.as_raw_fd(),
+                        reply.as_ptr().cast::<libc::c_void>(),
+                        reply.len(),
+                        libc::MSG_NOSIGNAL,
+                    );
+                }
+            }
+        });
+
+        let client = TautSocketClient::new(&sock_path);
+        let snap = client
+            .fetch_snapshot(Vec::new())
+            .expect("fetch_snapshot must succeed");
+        assert_eq!(snap.inspect.get("source").unwrap().tcp_bind, vec![8080]);
+        assert_eq!(snap.snapshots.get("source").unwrap()[0].snap_id, "snap-001");
+        assert_eq!(snap.faults.len(), 1);
+        assert_eq!(snap.active_diff.as_ref().unwrap().updated, 1);
+
+        assert!(client.send_command("SNAPSHOT source gesso").unwrap().starts_with("OK snapshot"));
+        assert_eq!(
+            client.send_command("RESTORE source snap-001").unwrap(),
+            "OK restored source snap-001"
+        );
+        assert!(client.send_command("TX_BEGIN left").unwrap().starts_with("OK tx_begin"));
+        assert!(client.send_command("TX_COMMIT left").unwrap().starts_with("OK tx_commit"));
+        let diff = client.fetch_diff("/tmp/demo.canvas").unwrap();
+        assert_eq!(diff.nodes[0].node, "left");
+        assert!(client.send_command("RELOAD /tmp/demo.canvas").unwrap().starts_with("OK reloaded"));
+        assert!(client.send_command("RELOAD_UNDO").unwrap().starts_with("OK reload_undone"));
+
+        let _ = server.join();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    /// SPEC-006 Example 3: Deterministic clickable hit-testing parity & zero overlap across `ui_scale`.
+    #[test]
+    fn spec006_example_3_clickable_hit_parity_and_non_overlap() {
+        let vp = Viewport::new(1280, 720);
+        let snap = demo_diamond_snapshot(true);
+        let cam = Camera2D::new([0.0, 0.0], 0.85);
+        let ws = SpatialWorkspace::new();
+
+        for scale in [1.0, 1.5, 2.0, 2.5] {
+            for drawer in [
+                ActiveDrawer::None,
+                ActiveDrawer::Diff,
+                ActiveDrawer::Snapshots,
+                ActiveDrawer::Faults,
+            ] {
+                let ui = WorkbenchUiState {
+                    active_drawer: drawer,
+                    micro_pane_mode: MicroPaneMode::Combined,
+                    hovered_action: None,
+                };
+                let l = compute_workbench_layout(vp, scale, &snap, Some("source"), &ui);
+
+                // Vertical non-overlap invariants
+                assert!(l.hud[1] + l.hud[3] < l.toolbar[1]);
+                assert!(l.toolbar[1] + l.toolbar[3] < l.andon[1]);
+                assert!(l.watch[0] + l.watch[2] < l.review[0]);
+                if let Some(dr) = l.drawer {
+                    assert!(
+                        l.andon[1] + l.andon[3] < dr[1],
+                        "scale={scale} drawer={drawer:?}: ANDON collided with drawer"
+                    );
+                    assert!(
+                        dr[1] + dr[3] < l.review[1].min(l.watch[1]),
+                        "scale={scale} drawer={drawer:?}: drawer collided with bottom row"
+                    );
+                }
+
+                // Every button stays inside viewport, never overlaps another button, and hit-tests cleanly
+                for (i, btn) in l.buttons.iter().enumerate() {
+                    assert!(btn.rect[0] >= 0.0 && btn.rect[1] >= 0.0);
+                    assert!(
+                        btn.rect[0] + btn.rect[2] <= vp.width as f64 + 0.5,
+                        "button '{}' exceeded viewport width at scale={scale}: {:?}",
+                        btn.label,
+                        btn.rect
+                    );
+                    assert!(
+                        btn.rect[1] + btn.rect[3] <= vp.height as f64 + 0.5,
+                        "button '{}' exceeded viewport height at scale={scale}: {:?}",
+                        btn.label,
+                        btn.rect
+                    );
+                    for (j, other) in l.buttons.iter().enumerate() {
+                        if i < j {
+                            assert!(
+                                !rects_overlap(btn.rect, other.rect),
+                                "scale={scale} drawer={drawer:?}: buttons '{}' and '{}' overlapped: {:?} vs {:?}",
+                                btn.label,
+                                other.label,
+                                btn.rect,
+                                other.rect
+                            );
+                        }
+                    }
+                    let hit = hit_test_workbench(
+                        rect_center(btn.rect),
+                        &cam,
+                        vp,
+                        scale,
+                        &ws,
+                        &snap,
+                        Some("source"),
+                        &ui,
+                    );
+                    assert_eq!(
+                        hit,
+                        Some(btn.action.clone()),
+                        "hit-test mismatch for button '{}' at scale={scale}",
+                        btn.label
+                    );
+                }
+            }
+        }
+    }
+
+    /// SPEC-006 Example 4: End-to-end click-driven offline workbench state machine.
+    #[test]
+    fn spec006_example_4_click_driven_workbench_state_machine() {
+        let mut engine = load_drape_engine();
+        let vp = Viewport::new(1280, 720);
+        let cam = Camera2D::new([0.0, 0.0], 0.85);
+        let ui_scale = 1.25;
+        let dummy_shader = ShaderId(0);
+
+        let (mut hook, mut ws) = TautCanvasHook::offline_demo();
+        ws.solve_all(&mut engine, &cam);
+
+        // 1. Click directly on `source` card's Drape-solved "PINNED" header pill -> unpins source!
+        let src_card = ws.cards.iter().find(|c| c.id == "source").unwrap();
+        let badge_world = src_card
+            .last_solved()
+            .unwrap()
+            .extra_badge_rect
+            .expect("Meso card must expose extra_badge_rect");
+        let badge_center_screen = cam.world_to_screen(
+            [
+                badge_world.x + badge_world.w * 0.5,
+                badge_world.y + badge_world.h * 0.5,
+            ],
+            vp,
+        );
+        assert!(hook.snapshot().status.nodes[0].pinned);
+        assert!(hook.on_click(
+            badge_center_screen,
+            &cam,
+            vp,
+            ui_scale,
+            &mut ws,
+            dummy_shader
+        ));
+        assert!(!hook.snapshot().status.nodes[0].pinned);
+        assert_eq!(
+            hook.snapshot().recent_events.last().unwrap().event,
+            "unpinned"
+        );
+
+        let click_action = |hook: &mut TautCanvasHook,
+                            ws: &mut SpatialWorkspace,
+                            target: &WorkbenchAction| {
+            let selected = ws
+                .selected_card
+                .and_then(|i| ws.cards.get(i))
+                .map(|c| c.id.as_str());
+            let l = compute_workbench_layout(vp, ui_scale, hook.snapshot(), selected, hook.ui_state());
+            let btn = l
+                .buttons
+                .iter()
+                .find(|b| &b.action == target)
+                .unwrap_or_else(|| panic!("expected button for {target:?}"));
+            let consumed = hook.on_click(
+                rect_center(btn.rect),
+                &cam,
+                vp,
+                ui_scale,
+                ws,
+                dummy_shader,
+            );
+            assert!(consumed, "click on {target:?} must be consumed");
+        };
+
+        // 2. Click toolbar `TX Begin` on `source` -> active TX appears -> click `TX Rollback`
+        click_action(&mut hook, &mut ws, &WorkbenchAction::TxBegin("source".into()));
+        assert!(hook.snapshot().status.nodes[0].tx.is_some());
+        click_action(&mut hook, &mut ws, &WorkbenchAction::TxRollback("source".into()));
+        assert!(hook.snapshot().status.nodes[0].tx.is_none());
+        assert_eq!(
+            hook.snapshot().recent_events.last().unwrap().event,
+            "tx_rolled_back"
+        );
+
+        // 3. Open Snapshots drawer, create new snapshot, then click its Restore button
+        click_action(&mut hook, &mut ws, &WorkbenchAction::ToggleSnapshotsDrawer);
+        assert_eq!(hook.ui_state().active_drawer, ActiveDrawer::Snapshots);
+        let prev_snaps = hook.snapshot().snapshots.get("source").unwrap().len();
+        click_action(
+            &mut hook,
+            &mut ws,
+            &WorkbenchAction::TakeSnapshot("source".into()),
+        );
+        let new_snaps = hook.snapshot().snapshots.get("source").unwrap();
+        assert_eq!(new_snaps.len(), prev_snaps + 1);
+        let newest_id = new_snaps[0].snap_id.clone();
+        click_action(
+            &mut hook,
+            &mut ws,
+            &WorkbenchAction::RestoreSnapshot {
+                node: "source".into(),
+                snap_id: newest_id,
+            },
+        );
+        assert_eq!(
+            hook.snapshot().recent_events.last().unwrap().event,
+            "state_restored"
+        );
+
+        // 4. Open Diff preview via Review card's Diff button, then Approve review #1
+        click_action(&mut hook, &mut ws, &WorkbenchAction::ToggleDiffDrawer);
+        assert_eq!(hook.ui_state().active_drawer, ActiveDrawer::Diff);
+        click_action(&mut hook, &mut ws, &WorkbenchAction::ApproveReview(1));
+        assert!(hook.snapshot().pending_reviews().is_empty());
+        assert_eq!(
+            hook.snapshot().inspect.get("right").unwrap().memory_max,
+            "67108864"
+        );
+
+        // 5. Click ANDON to halt, then click Clear Andon to resume
+        click_action(&mut hook, &mut ws, &WorkbenchAction::ToggleAndon);
+        assert!(hook.snapshot().andon.halted);
+        click_action(&mut hook, &mut ws, &WorkbenchAction::ToggleAndon);
+        assert!(!hook.snapshot().andon.halted);
+    }
+
+    /// SPEC-006 Example 5: Headless golden renders of `Micro` INSPECT, `Diff` preview, and `Snapshots` drawer.
+    #[test]
+    fn spec006_example_5_headless_golden_workbench_drawers_and_inspect() {
+        let mut engine = load_drape_engine();
+        let vp = Viewport::new(1280, 720);
+        let ui_scale = 1.35;
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let shader_id = renderer.register_shader(STATUS_SHADER_WGSL).unwrap();
+            let snap = demo_diamond_snapshot(false);
+
+            // 1. Micro zoom with full INSPECT Landlock/port details (0 Drape violations)
+            let mut ws_insp = SpatialWorkspace::new();
+            let edges_insp = sync_snapshot_to_workspace_with_mode(
+                &snap,
+                &mut ws_insp,
+                Some(shader_id),
+                MicroPaneMode::Inspect,
+            );
+            let cam_micro = Camera2D::new([-420.0, 0.0], 1.4);
+            let mut scene_micro = Scene::new(Color::from_hex(0x0B1020));
+            ws_insp.solve_and_emit(&mut engine, &cam_micro, &mut scene_micro);
+            for card in &ws_insp.cards {
+                let solved = card.last_solved().unwrap();
+                assert!(verify_hard_invariants(&solved.tree, &solved.result).is_empty());
+            }
+            assert!(
+                ws_insp.cards[0]
+                    .code_lines
+                    .iter()
+                    .any(|l| l.contains("landlock"))
+            );
+            let ui_insp = WorkbenchUiState {
+                active_drawer: ActiveDrawer::None,
+                micro_pane_mode: MicroPaneMode::Inspect,
+                hovered_action: None,
+            };
+            emit_taut_workbench(
+                &mut scene_micro,
+                &ws_insp,
+                &snap,
+                &edges_insp,
+                &cam_micro,
+                vp,
+                0.7,
+                ui_scale,
+                Some("source"),
+                &ui_insp,
+            );
+            let frame_micro = renderer
+                .render_at_time(&scene_micro, &cam_micro, vp, 0.7)
+                .unwrap();
+            assert!(frame_micro
+                .encode_png()
+                .unwrap()
+                .starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            // 2. Meso zoom with DIFF / RELOAD preview drawer open -> amber border/risk pixels
+            let mut ws_meso = SpatialWorkspace::new();
+            let edges_meso = sync_snapshot_to_workspace(&snap, &mut ws_meso, Some(shader_id));
+            let cam_meso = Camera2D::new([0.0, 0.0], 0.72);
+            let ui_diff = WorkbenchUiState {
+                active_drawer: ActiveDrawer::Diff,
+                micro_pane_mode: MicroPaneMode::Combined,
+                hovered_action: Some(WorkbenchAction::ApproveReview(1)),
+            };
+            let mut scene_diff = Scene::new(Color::from_hex(0x0B1020));
+            ws_meso.solve_and_emit(&mut engine, &cam_meso, &mut scene_diff);
+            emit_taut_workbench(
+                &mut scene_diff,
+                &ws_meso,
+                &snap,
+                &edges_meso,
+                &cam_meso,
+                vp,
+                0.9,
+                ui_scale,
+                Some("source"),
+                &ui_diff,
+            );
+            let frame_diff = renderer
+                .render_at_time(&scene_diff, &cam_meso, vp, 0.9)
+                .unwrap();
+            let layout_diff =
+                compute_workbench_layout(vp, ui_scale, &snap, Some("source"), &ui_diff);
+            let dr = layout_diff.drawer.expect("Diff drawer must be present");
+            let mut amber_px = 0usize;
+            for y in (dr[1] as u32)..((dr[1] + dr[3]) as u32).min(vp.height) {
+                for x in (dr[0] as u32)..((dr[0] + dr[2]) as u32).min(vp.width) {
+                    let [r, g, b, _] = frame_diff.pixel(x, y);
+                    if r > 180 && g > 120 && b < 120 {
+                        amber_px += 1;
+                    }
+                }
+            }
+            assert!(
+                amber_px > 400,
+                "expected amber risk/border pixels in DIFF drawer, got {amber_px}"
+            );
+
+            // 3. Meso zoom with Snapshots & TX drawer open
+            let ui_snaps = WorkbenchUiState {
+                active_drawer: ActiveDrawer::Snapshots,
+                micro_pane_mode: MicroPaneMode::Combined,
+                hovered_action: None,
+            };
+            let mut scene_snaps = Scene::new(Color::from_hex(0x0B1020));
+            ws_meso.emit_cached(&mut scene_snaps);
+            emit_taut_workbench(
+                &mut scene_snaps,
+                &ws_meso,
+                &snap,
+                &edges_meso,
+                &cam_meso,
+                vp,
+                1.1,
+                ui_scale,
+                Some("source"),
+                &ui_snaps,
+            );
+            let frame_snaps = renderer
+                .render_at_time(&scene_snaps, &cam_meso, vp, 1.1)
+                .unwrap();
+            assert!(frame_snaps
+                .encode_png()
+                .unwrap()
+                .starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            if dump && pref == AdapterPreference::Auto {
+                let _ = std::fs::create_dir_all("outputs/wrk008");
+                let _ = frame_micro.write_png("outputs/wrk008/micro_inspect.png");
+                let _ = frame_diff.write_png("outputs/wrk008/diff_drawer.png");
+                let _ = frame_snaps.write_png("outputs/wrk008/snapshots_drawer.png");
+            }
         }
     }
 }

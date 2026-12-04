@@ -1,59 +1,705 @@
-//! Governance overlays (ANDON halt banner, Kanban review card, WATCH ticker) and
+//! Clickable Taut workbench overlays (Workbench Toolbar, ANDON halt banner, Kanban REVIEW card,
+//! DIFF/RELOAD preview drawer, SNAPSHOTS/TX drawer, FAULTS drawer, WATCH ticker) and
 //! animated active-pull Bezier pulses rendered inside Gesso's single `wgpu::RenderPass`.
 
 use gesso_core::{Camera2D, Color, FontFamily, Scene, Viewport, WorldRect, eval_cubic};
 use gesso_layout::SpatialWorkspace;
 use gesso_window::hud_bar_screen_rect;
 
-use crate::mapper::EdgeMeta;
+use crate::mapper::{EdgeMeta, MicroPaneMode};
 use crate::protocol::TautSnapshot;
 
-/// Screen-space geometry `[x, y, w, h]` for all Taut auxiliary overlay panels at a given `ui_scale`.
-#[derive(Debug, Clone, Copy)]
-pub struct OverlayScreenLayout {
-    pub hud: [f64; 4],
-    pub andon: [f64; 4],
-    pub watch: [f64; 4],
-    pub review: [f64; 4],
+/// Mutually exclusive center-right workbench drawer so panels never overlap each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveDrawer {
+    #[default]
+    None,
+    Diff,
+    Snapshots,
+    Faults,
 }
 
-/// Compute non-overlapping screen-space rectangles for all auxiliary overlays scaled by `ui_scale`.
+/// Interactive UI state owned by `TautCanvasHook` and passed to layout/rendering/hit-testing.
+#[derive(Debug, Clone, Default)]
+pub struct WorkbenchUiState {
+    pub active_drawer: ActiveDrawer,
+    pub micro_pane_mode: MicroPaneMode,
+    pub hovered_action: Option<WorkbenchAction>,
+}
+
+/// Typed action triggered by clicking a screen-pinned overlay button or a card header pill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkbenchAction {
+    TogglePin(String),
+    ApproveReview(u64),
+    RejectReview(u64),
+    ToggleAndon,
+    CycleMicroPane,
+    TakeSnapshot(String),
+    RestoreSnapshot { node: String, snap_id: String },
+    TxBegin(String),
+    TxBeginSubgraph(String),
+    TxCommit(String),
+    TxRollback(String),
+    ToggleDiffDrawer,
+    ToggleSnapshotsDrawer,
+    ToggleFaultsDrawer,
+    CloseDrawer,
+    ApplyReload,
+    UndoReload,
+    RefreshDiff,
+}
+
+/// Screen-space clickable button emitted in exact parity with `hit_test_overlay`.
+#[derive(Debug, Clone)]
+pub struct OverlayButton {
+    pub rect: [f64; 4],
+    pub label: String,
+    pub action: WorkbenchAction,
+    pub bg: Color,
+    pub border: Color,
+    pub text_color: Color,
+}
+
+/// Screen-space geometry `[x, y, w, h]` for all Taut auxiliary overlay panels and buttons.
+#[derive(Debug, Clone)]
+pub struct OverlayScreenLayout {
+    pub hud: [f64; 4],
+    pub toolbar: [f64; 4],
+    pub andon: [f64; 4],
+    pub drawer: Option<[f64; 4]>,
+    pub watch: [f64; 4],
+    pub review: [f64; 4],
+    pub buttons: Vec<OverlayButton>,
+}
+
+/// Compute non-overlapping screen-space rectangles for default (no drawer) overlays.
 pub fn compute_overlay_layout(vp: Viewport, ui_scale: f64) -> OverlayScreenLayout {
+    let empty_snap = crate::protocol::demo_diamond_snapshot(false);
+    let ui = WorkbenchUiState::default();
+    compute_workbench_layout(vp, ui_scale, &empty_snap, Some("source"), &ui)
+}
+
+/// Compute non-overlapping screen-space rectangles and clickable buttons for the full workbench.
+pub fn compute_workbench_layout(
+    vp: Viewport,
+    ui_scale: f64,
+    snapshot: &TautSnapshot,
+    selected_node: Option<&str>,
+    ui: &WorkbenchUiState,
+) -> OverlayScreenLayout {
     let s = ui_scale.clamp(0.75, 3.5);
     let margin = 10.0 * s;
-    let gap = 10.0 * s;
+    let gap = 7.0 * s;
     let hud = hud_bar_screen_rect(vp, s);
 
-    let andon_y = hud[1] + hud[3] + gap;
-    let andon_w = (vp.width as f64 - margin * 2.0).max(240.0);
-    let andon_h = 64.0 * s;
+    // 1. Top Workbench Toolbar strictly below HUD
+    let toolbar_y = hud[1] + hud[3] + gap;
+    let toolbar_w = (vp.width as f64 - margin * 2.0).max(240.0);
+    let toolbar_h = (32.0 * s).min(vp.height as f64 * 0.11);
+    let toolbar = [margin, toolbar_y, toolbar_w, toolbar_h];
+
+    // 2. Red ANDON HALTED banner strictly below Toolbar
+    let andon_y = toolbar[1] + toolbar[3] + gap;
+    let andon_w = toolbar_w;
+    let andon_h = (56.0 * s).min(vp.height as f64 * 0.14);
     let andon = [margin, andon_y, andon_w, andon_h];
 
-    // Partition bottom row so WATCH (left) and REVIEW (right) never collide at any scale.
+    // 3. Bottom row: WATCH (left) and REVIEW (right) never collide horizontally
     let usable_bottom_w = (vp.width as f64 - margin * 2.0 - gap).max(200.0);
-    let max_watch_w = usable_bottom_w * 0.47;
-    let max_review_w = usable_bottom_w * 0.52;
+    let max_watch_w = usable_bottom_w * 0.46;
+    let max_review_w = usable_bottom_w * 0.53;
 
-    let watch_w = (460.0 * s).min(max_watch_w).max(120.0);
-    let watch_h = (112.0 * s).min((vp.height as f64) * 0.36);
+    let watch_w = (440.0 * s).min(max_watch_w).max(120.0);
+    let watch_h = (108.0 * s).min((vp.height as f64) * 0.24);
     let watch_y = (vp.height as f64 - watch_h - margin).max(andon_y + gap);
     let watch = [margin, watch_y, watch_w, watch_h];
 
-    let review_w = (500.0 * s).min(max_review_w).max(120.0);
-    let review_h = (144.0 * s).min((vp.height as f64) * 0.42);
+    let review_w = (500.0 * s).min(max_review_w).max(140.0);
+    let review_h = (144.0 * s).min((vp.height as f64) * 0.28);
     let review_x = (vp.width as f64 - review_w - margin).max(watch[0] + watch[2] + gap);
     let review_y = (vp.height as f64 - review_h - margin).max(andon_y + gap);
     let review = [review_x, review_y, review_w, review_h];
 
+    // 4. Optional mutually-exclusive Drawer strictly between top stack and bottom row
+    let drawer = if ui.active_drawer != ActiveDrawer::None {
+        let top_anchor = if snapshot.andon.halted {
+            andon[1] + andon[3] + gap
+        } else {
+            toolbar[1] + toolbar[3] + gap
+        };
+        let bottom_limit = watch[1].min(review[1]) - gap;
+        let avail_h = (bottom_limit - top_anchor).max(72.0);
+        let drawer_h = (260.0 * s).min(avail_h);
+        let drawer_w = (560.0 * s).min(toolbar_w).max(260.0);
+        let drawer_x = (vp.width as f64 - margin - drawer_w).max(margin);
+        Some([drawer_x, top_anchor, drawer_w, drawer_h])
+    } else {
+        None
+    };
+
+    // 5. Build clickable buttons with exact non-overlapping bounds
+    let mut buttons = Vec::new();
+    build_toolbar_buttons(&mut buttons, toolbar, s, snapshot, selected_node, ui);
+    if snapshot.andon.halted {
+        build_andon_buttons(&mut buttons, andon, s);
+    }
+    if let Some(rev) = snapshot.pending_reviews().first() {
+        build_review_buttons(&mut buttons, review, s, rev.review_id, rev.kind == "reload" || snapshot.active_diff.is_some());
+    }
+    if let Some(dr) = drawer {
+        build_drawer_buttons(&mut buttons, dr, s, snapshot, selected_node, ui);
+    }
+
     OverlayScreenLayout {
         hud,
+        toolbar,
         andon,
+        drawer,
         watch,
         review,
+        buttons,
     }
 }
 
-/// Emit active pull pulse dots along Bezier edges plus HiDPI-scaled Taut governance overlays.
+struct BtnSpec {
+    label: String,
+    pref_w: f64,
+    action: WorkbenchAction,
+    bg: Color,
+    border: Color,
+    text_color: Color,
+}
+
+fn pref_btn_w(label: &str, s: f64) -> f64 {
+    ((label.chars().count() as f64) * 7.8 + 16.0).max(44.0) * s
+}
+
+fn layout_button_row(
+    out: &mut Vec<OverlayButton>,
+    x0: f64,
+    y0: f64,
+    avail_w: f64,
+    btn_h: f64,
+    gap: f64,
+    specs: Vec<BtnSpec>,
+) {
+    if specs.is_empty() || avail_w <= 4.0 {
+        return;
+    }
+    let total_gaps = gap * (specs.len().saturating_sub(1) as f64);
+    let total_pref: f64 = specs.iter().map(|b| b.pref_w).sum::<f64>() + total_gaps;
+    let scale = if total_pref > avail_w && total_pref > 1.0 {
+        avail_w / total_pref
+    } else {
+        1.0
+    };
+    let eff_gap = gap * scale;
+    let mut cursor_x = x0;
+    for spec in specs {
+        let w = (spec.pref_w * scale).max(12.0);
+        let clamped_w = w.min((x0 + avail_w - cursor_x).max(0.0));
+        if clamped_w >= 10.0 {
+            out.push(OverlayButton {
+                rect: [cursor_x, y0, clamped_w, btn_h],
+                label: spec.label,
+                action: spec.action,
+                bg: spec.bg,
+                border: spec.border,
+                text_color: spec.text_color,
+            });
+        }
+        cursor_x += clamped_w + eff_gap;
+    }
+}
+
+fn build_toolbar_buttons(
+    out: &mut Vec<OverlayButton>,
+    tb: [f64; 4],
+    s: f64,
+    snapshot: &TautSnapshot,
+    selected_node: Option<&str>,
+    ui: &WorkbenchUiState,
+) {
+    let pad_x = 8.0 * s;
+    let pad_y = 4.0 * s;
+    let btn_h = (tb[3] - pad_y * 2.0).max(14.0);
+    let btn_y = tb[1] + (tb[3] - btn_h) * 0.5;
+    let mut specs = Vec::new();
+
+    if let Some(node_name) = selected_node {
+        let st = snapshot.status.nodes.iter().find(|n| n.node == node_name);
+        let is_pinned = st.is_some_and(|n| n.pinned);
+        let has_tx = st.and_then(|n| n.tx.as_ref()).is_some();
+        let snap_count = snapshot
+            .snapshots
+            .get(node_name)
+            .map(Vec::len)
+            .unwrap_or(0);
+
+        let pin_label = if is_pinned {
+            format!("Unpin {node_name}")
+        } else {
+            format!("Pin {node_name}")
+        };
+        specs.push(BtnSpec {
+            pref_w: pref_btn_w(&pin_label, s).min(150.0 * s),
+            label: pin_label,
+            action: WorkbenchAction::TogglePin(node_name.to_string()),
+            bg: if is_pinned {
+                Color::rgba(14, 116, 144, 175)
+            } else {
+                Color::rgba(30, 41, 59, 230)
+            },
+            border: if is_pinned {
+                Color::from_hex(0x38BDF8)
+            } else {
+                Color::from_hex(0x64748B)
+            },
+            text_color: Color::from_hex(0xF8FAFC),
+        });
+
+        let pane_label = format!("Pane:{}", ui.micro_pane_mode.short_label());
+        specs.push(BtnSpec {
+            pref_w: pref_btn_w(&pane_label, s),
+            label: pane_label,
+            action: WorkbenchAction::CycleMicroPane,
+            bg: Color::rgba(30, 41, 59, 230),
+            border: Color::from_hex(0x6366F1),
+            text_color: Color::from_hex(0xE0E7FF),
+        });
+
+        specs.push(BtnSpec {
+            pref_w: pref_btn_w("+Snap", s),
+            label: "+Snap".to_string(),
+            action: WorkbenchAction::TakeSnapshot(node_name.to_string()),
+            bg: Color::rgba(15, 118, 110, 165),
+            border: Color::from_hex(0x2DD4BF),
+            text_color: Color::from_hex(0xF0FDFA),
+        });
+
+        let snaps_label = format!("Snaps({snap_count})");
+        specs.push(BtnSpec {
+            pref_w: pref_btn_w(&snaps_label, s),
+            label: snaps_label,
+            action: WorkbenchAction::ToggleSnapshotsDrawer,
+            bg: if ui.active_drawer == ActiveDrawer::Snapshots {
+                Color::rgba(13, 148, 136, 220)
+            } else {
+                Color::rgba(30, 41, 59, 230)
+            },
+            border: Color::from_hex(0x2DD4BF),
+            text_color: Color::from_hex(0xCCFBF1),
+        });
+
+        if has_tx {
+            specs.push(BtnSpec {
+                pref_w: pref_btn_w("TX Commit", s),
+                label: "TX Commit".to_string(),
+                action: WorkbenchAction::TxCommit(node_name.to_string()),
+                bg: Color::rgba(21, 128, 61, 200),
+                border: Color::from_hex(0x4ADE80),
+                text_color: Color::from_hex(0xF0FDF4),
+            });
+            specs.push(BtnSpec {
+                pref_w: pref_btn_w("TX Rollback", s),
+                label: "TX Rollback".to_string(),
+                action: WorkbenchAction::TxRollback(node_name.to_string()),
+                bg: Color::rgba(185, 28, 28, 200),
+                border: Color::from_hex(0xF87171),
+                text_color: Color::from_hex(0xFEF2F2),
+            });
+        } else {
+            specs.push(BtnSpec {
+                pref_w: pref_btn_w("TX Begin", s),
+                label: "TX Begin".to_string(),
+                action: WorkbenchAction::TxBegin(node_name.to_string()),
+                bg: Color::rgba(146, 64, 14, 190),
+                border: Color::from_hex(0xF59E0B),
+                text_color: Color::from_hex(0xFEF3C7),
+            });
+            specs.push(BtnSpec {
+                pref_w: pref_btn_w("TX Sub", s),
+                label: "TX Sub".to_string(),
+                action: WorkbenchAction::TxBeginSubgraph(node_name.to_string()),
+                bg: Color::rgba(120, 53, 15, 180),
+                border: Color::from_hex(0xD97706),
+                text_color: Color::from_hex(0xFDE68A),
+            });
+        }
+    }
+
+    let has_diff = snapshot.active_diff.is_some();
+    let diff_label = if has_diff { "Diff *" } else { "Diff" }.to_string();
+    specs.push(BtnSpec {
+        pref_w: pref_btn_w(&diff_label, s),
+        label: diff_label,
+        action: WorkbenchAction::ToggleDiffDrawer,
+        bg: if ui.active_drawer == ActiveDrawer::Diff {
+            Color::rgba(180, 83, 9, 230)
+        } else if has_diff {
+            Color::rgba(120, 53, 15, 195)
+        } else {
+            Color::rgba(30, 41, 59, 230)
+        },
+        border: Color::from_hex(0xF59E0B),
+        text_color: Color::from_hex(0xFEF3C7),
+    });
+
+    let fault_n = snapshot.faults.len().max(snapshot.status.faults);
+    let faults_label = format!("Faults({fault_n})");
+    specs.push(BtnSpec {
+        pref_w: pref_btn_w(&faults_label, s),
+        label: faults_label,
+        action: WorkbenchAction::ToggleFaultsDrawer,
+        bg: if ui.active_drawer == ActiveDrawer::Faults {
+            Color::rgba(185, 28, 28, 225)
+        } else if fault_n > 0 {
+            Color::rgba(127, 29, 29, 210)
+        } else {
+            Color::rgba(30, 41, 59, 230)
+        },
+        border: if fault_n > 0 {
+            Color::from_hex(0xF87171)
+        } else {
+            Color::from_hex(0x475569)
+        },
+        text_color: Color::from_hex(0xF8FAFC),
+    });
+
+    let andon_label = if snapshot.andon.halted {
+        "CLEAR ANDON".to_string()
+    } else {
+        "ANDON!".to_string()
+    };
+    specs.push(BtnSpec {
+        pref_w: pref_btn_w(&andon_label, s),
+        label: andon_label,
+        action: WorkbenchAction::ToggleAndon,
+        bg: if snapshot.andon.halted {
+            Color::rgba(22, 163, 74, 225)
+        } else {
+            Color::rgba(153, 27, 27, 225)
+        },
+        border: if snapshot.andon.halted {
+            Color::from_hex(0x86EFAC)
+        } else {
+            Color::from_hex(0xF87171)
+        },
+        text_color: Color::from_hex(0xFEF2F2),
+    });
+
+    layout_button_row(
+        out,
+        tb[0] + pad_x,
+        btn_y,
+        (tb[2] - pad_x * 2.0).max(20.0),
+        btn_h,
+        6.0 * s,
+        specs,
+    );
+}
+
+fn build_andon_buttons(out: &mut Vec<OverlayButton>, andon: [f64; 4], s: f64) {
+    let btn_w = (152.0 * s).min(andon[2] * 0.34).max(70.0);
+    let btn_h = (30.0 * s).min(andon[3] - 12.0 * s).max(16.0);
+    let btn_x = andon[0] + andon[2] - btn_w - 12.0 * s;
+    let btn_y = andon[1] + (andon[3] - btn_h) * 0.5;
+    out.push(OverlayButton {
+        rect: [btn_x, btn_y, btn_w, btn_h],
+        label: "CLEAR ANDON (!)".to_string(),
+        action: WorkbenchAction::ToggleAndon,
+        bg: Color::rgba(22, 101, 52, 238),
+        border: Color::from_hex(0x86EFAC),
+        text_color: Color::from_hex(0xF0FDF4),
+    });
+}
+
+fn build_review_buttons(
+    out: &mut Vec<OverlayButton>,
+    rev: [f64; 4],
+    s: f64,
+    review_id: u64,
+    show_diff: bool,
+) {
+    let pad = 12.0 * s;
+    let btn_h = (26.0 * s).min(rev[3] * 0.28).max(16.0);
+    let btn_y = rev[1] + rev[3] - btn_h - 8.0 * s;
+    let mut specs = vec![
+        BtnSpec {
+            label: "[A] Approve".to_string(),
+            pref_w: 112.0 * s,
+            action: WorkbenchAction::ApproveReview(review_id),
+            bg: Color::rgba(21, 128, 61, 225),
+            border: Color::from_hex(0x4ADE80),
+            text_color: Color::from_hex(0xF0FDF4),
+        },
+        BtnSpec {
+            label: "[X] Reject".to_string(),
+            pref_w: 102.0 * s,
+            action: WorkbenchAction::RejectReview(review_id),
+            bg: Color::rgba(153, 27, 27, 225),
+            border: Color::from_hex(0xF87171),
+            text_color: Color::from_hex(0xFEF2F2),
+        },
+    ];
+    if show_diff {
+        specs.push(BtnSpec {
+            label: "[D] Diff".to_string(),
+            pref_w: 88.0 * s,
+            action: WorkbenchAction::ToggleDiffDrawer,
+            bg: Color::rgba(146, 64, 14, 220),
+            border: Color::from_hex(0xFBBF24),
+            text_color: Color::from_hex(0xFEF3C7),
+        });
+    }
+    layout_button_row(
+        out,
+        rev[0] + pad,
+        btn_y,
+        (rev[2] - pad * 2.0).max(40.0),
+        btn_h,
+        8.0 * s,
+        specs,
+    );
+}
+
+fn build_drawer_buttons(
+    out: &mut Vec<OverlayButton>,
+    dr: [f64; 4],
+    s: f64,
+    snapshot: &TautSnapshot,
+    selected_node: Option<&str>,
+    ui: &WorkbenchUiState,
+) {
+    let pad = 10.0 * s;
+    // Close [X] button in top-right of drawer header
+    let close_w = (26.0 * s).min(dr[2] * 0.14).max(18.0);
+    let close_h = (22.0 * s).min(dr[3] * 0.24).max(14.0);
+    out.push(OverlayButton {
+        rect: [dr[0] + dr[2] - close_w - pad, dr[1] + 6.0 * s, close_w, close_h],
+        label: "X".to_string(),
+        action: WorkbenchAction::CloseDrawer,
+        bg: Color::rgba(51, 65, 85, 220),
+        border: Color::from_hex(0x94A3B8),
+        text_color: Color::from_hex(0xF8FAFC),
+    });
+
+    match ui.active_drawer {
+        ActiveDrawer::Diff => {
+            let btn_h = (26.0 * s).min(dr[3] * 0.24).max(16.0);
+            let btn_y = dr[1] + dr[3] - btn_h - 8.0 * s;
+            let mut specs = Vec::new();
+            if let Some(pending_reload) = snapshot
+                .pending_reviews()
+                .into_iter()
+                .find(|r| r.kind == "reload")
+            {
+                specs.push(BtnSpec {
+                    label: format!("Approve & Reload #{}", pending_reload.review_id),
+                    pref_w: 176.0 * s,
+                    action: WorkbenchAction::ApproveReview(pending_reload.review_id),
+                    bg: Color::rgba(21, 128, 61, 225),
+                    border: Color::from_hex(0x4ADE80),
+                    text_color: Color::from_hex(0xF0FDF4),
+                });
+            } else if snapshot.diff_canvas_path.is_some() {
+                specs.push(BtnSpec {
+                    label: "Apply RELOAD".to_string(),
+                    pref_w: 132.0 * s,
+                    action: WorkbenchAction::ApplyReload,
+                    bg: Color::rgba(21, 128, 61, 225),
+                    border: Color::from_hex(0x4ADE80),
+                    text_color: Color::from_hex(0xF0FDF4),
+                });
+            }
+            specs.push(BtnSpec {
+                label: "Undo Reload".to_string(),
+                pref_w: 112.0 * s,
+                action: WorkbenchAction::UndoReload,
+                bg: Color::rgba(146, 64, 14, 220),
+                border: Color::from_hex(0xF59E0B),
+                text_color: Color::from_hex(0xFEF3C7),
+            });
+            specs.push(BtnSpec {
+                label: "Refresh".to_string(),
+                pref_w: 84.0 * s,
+                action: WorkbenchAction::RefreshDiff,
+                bg: Color::rgba(30, 41, 59, 230),
+                border: Color::from_hex(0x38BDF8),
+                text_color: Color::from_hex(0xE0F2FE),
+            });
+            layout_button_row(
+                out,
+                dr[0] + pad,
+                btn_y,
+                (dr[2] - pad * 2.0).max(40.0),
+                btn_h,
+                8.0 * s,
+                specs,
+            );
+        }
+        ActiveDrawer::Snapshots => {
+            let Some(node_name) = selected_node else {
+                return;
+            };
+            // Per-snapshot Restore buttons along right side of each visible row
+            let list_top = dr[1] + 34.0 * s;
+            let footer_h = (28.0 * s).min(dr[3] * 0.24).max(16.0);
+            let footer_y = dr[1] + dr[3] - footer_h - 8.0 * s;
+            let row_h = (26.0 * s).max(16.0);
+            let restore_w = (82.0 * s).min(dr[2] * 0.26).max(48.0);
+
+            if let Some(snaps) = snapshot.snapshots.get(node_name) {
+                for (idx, snap) in snaps.iter().take(4).enumerate() {
+                    let ry = list_top + (idx as f64) * (row_h + 4.0 * s);
+                    if ry + row_h > footer_y - 4.0 * s {
+                        break;
+                    }
+                    out.push(OverlayButton {
+                        rect: [dr[0] + dr[2] - restore_w - pad, ry, restore_w, row_h],
+                        label: "Restore".to_string(),
+                        action: WorkbenchAction::RestoreSnapshot {
+                            node: node_name.to_string(),
+                            snap_id: snap.snap_id.clone(),
+                        },
+                        bg: Color::rgba(30, 64, 175, 220),
+                        border: Color::from_hex(0x60A5FA),
+                        text_color: Color::from_hex(0xEFF6FF),
+                    });
+                }
+            }
+
+            let has_tx = snapshot
+                .status
+                .nodes
+                .iter()
+                .find(|n| n.node == node_name)
+                .and_then(|n| n.tx.as_ref())
+                .is_some();
+            let mut footer_specs = vec![BtnSpec {
+                label: "+ New Snapshot".to_string(),
+                pref_w: 132.0 * s,
+                action: WorkbenchAction::TakeSnapshot(node_name.to_string()),
+                bg: Color::rgba(15, 118, 110, 210),
+                border: Color::from_hex(0x2DD4BF),
+                text_color: Color::from_hex(0xF0FDFA),
+            }];
+            if has_tx {
+                footer_specs.push(BtnSpec {
+                    label: "TX Commit".to_string(),
+                    pref_w: 102.0 * s,
+                    action: WorkbenchAction::TxCommit(node_name.to_string()),
+                    bg: Color::rgba(21, 128, 61, 220),
+                    border: Color::from_hex(0x4ADE80),
+                    text_color: Color::from_hex(0xF0FDF4),
+                });
+                footer_specs.push(BtnSpec {
+                    label: "TX Rollback".to_string(),
+                    pref_w: 112.0 * s,
+                    action: WorkbenchAction::TxRollback(node_name.to_string()),
+                    bg: Color::rgba(153, 27, 27, 220),
+                    border: Color::from_hex(0xF87171),
+                    text_color: Color::from_hex(0xFEF2F2),
+                });
+            } else {
+                footer_specs.push(BtnSpec {
+                    label: "TX Begin".to_string(),
+                    pref_w: 94.0 * s,
+                    action: WorkbenchAction::TxBegin(node_name.to_string()),
+                    bg: Color::rgba(146, 64, 14, 215),
+                    border: Color::from_hex(0xF59E0B),
+                    text_color: Color::from_hex(0xFEF3C7),
+                });
+                footer_specs.push(BtnSpec {
+                    label: "TX Subgraph".to_string(),
+                    pref_w: 116.0 * s,
+                    action: WorkbenchAction::TxBeginSubgraph(node_name.to_string()),
+                    bg: Color::rgba(120, 53, 15, 210),
+                    border: Color::from_hex(0xD97706),
+                    text_color: Color::from_hex(0xFDE68A),
+                });
+            }
+            layout_button_row(
+                out,
+                dr[0] + pad,
+                footer_y,
+                (dr[2] - pad * 2.0).max(40.0),
+                footer_h,
+                8.0 * s,
+                footer_specs,
+            );
+        }
+        ActiveDrawer::Faults | ActiveDrawer::None => {}
+    }
+}
+
+/// Hit-test screen-pinned overlay buttons first, then card header `PIN`/`PINNED` pills in world space.
+pub fn hit_test_workbench(
+    screen_pt: [f64; 2],
+    camera: &Camera2D,
+    vp: Viewport,
+    ui_scale: f64,
+    workspace: &SpatialWorkspace,
+    snapshot: &TautSnapshot,
+    selected_node: Option<&str>,
+    ui: &WorkbenchUiState,
+) -> Option<WorkbenchAction> {
+    let layout = compute_workbench_layout(vp, ui_scale, snapshot, selected_node, ui);
+    for btn in &layout.buttons {
+        if screen_rect_contains(btn.rect, screen_pt) {
+            return Some(btn.action.clone());
+        }
+    }
+
+    // Check clickable card ExtraBadge(0) ("PINNED" / "PIN +") in reverse z-order
+    let world_pt = camera.screen_to_world(screen_pt, vp);
+    for card in workspace.cards.iter().rev() {
+        if let Some(solved) = card.last_solved() {
+            if let Some(badge_rect) = solved.extra_badge_rect {
+                if world_rect_contains(badge_rect, world_pt) {
+                    return Some(WorkbenchAction::TogglePin(card.id.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` if `screen_pt` lies inside any screen-pinned overlay panel (so clicks on
+/// drawer/toolbar backgrounds do not accidentally pan the canvas underneath).
+pub fn point_hits_overlay_panel(
+    screen_pt: [f64; 2],
+    vp: Viewport,
+    ui_scale: f64,
+    snapshot: &TautSnapshot,
+    selected_node: Option<&str>,
+    ui: &WorkbenchUiState,
+) -> bool {
+    let layout = compute_workbench_layout(vp, ui_scale, snapshot, selected_node, ui);
+    if screen_rect_contains(layout.hud, screen_pt)
+        || screen_rect_contains(layout.toolbar, screen_pt)
+    {
+        return true;
+    }
+    if snapshot.andon.halted && screen_rect_contains(layout.andon, screen_pt) {
+        return true;
+    }
+    if let Some(dr) = layout.drawer {
+        if screen_rect_contains(dr, screen_pt) {
+            return true;
+        }
+    }
+    if !snapshot.pending_reviews().is_empty() && screen_rect_contains(layout.review, screen_pt) {
+        return true;
+    }
+    if !snapshot.recent_events.is_empty() && screen_rect_contains(layout.watch, screen_pt) {
+        return true;
+    }
+    false
+}
+
+/// Backwards-compatible wrapper emitting default overlays (no open drawer).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_taut_overlays(
     scene: &mut Scene,
@@ -64,6 +710,30 @@ pub fn emit_taut_overlays(
     vp: Viewport,
     time_secs: f32,
     ui_scale: f64,
+) {
+    let ui = WorkbenchUiState::default();
+    let selected = workspace
+        .selected_card
+        .and_then(|i| workspace.cards.get(i))
+        .map(|c| c.id.as_str());
+    emit_taut_workbench(
+        scene, workspace, snapshot, edges, camera, vp, time_secs, ui_scale, selected, &ui,
+    );
+}
+
+/// Emit active pull pulse dots along Bezier edges plus HiDPI-scaled clickable workbench overlays.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_taut_workbench(
+    scene: &mut Scene,
+    workspace: &SpatialWorkspace,
+    snapshot: &TautSnapshot,
+    edges: &[EdgeMeta],
+    camera: &Camera2D,
+    vp: Viewport,
+    time_secs: f32,
+    ui_scale: f64,
+    selected_node: Option<&str>,
+    ui: &WorkbenchUiState,
 ) {
     // 1. Animated pulse beads travelling along active capability-pull Bezier curves
     if !snapshot.andon.halted {
@@ -97,13 +767,22 @@ pub fn emit_taut_overlays(
 
     let s = ui_scale.clamp(0.75, 3.5);
     let inv_z = 1.0 / camera.zoom;
-    let layout = compute_overlay_layout(vp, s);
+    let layout = compute_workbench_layout(vp, s, snapshot, selected_node, ui);
 
-    // 2. Red ANDON HALTED banner pinned below the top HUD bar
+    // 2. Top Workbench Toolbar shell
+    let tb_rect = screen_to_world_rect(layout.toolbar, camera, vp);
+    scene.push_rounded_rect(
+        tb_rect,
+        7.0 * s * inv_z,
+        Color::rgba(15, 23, 42, 232),
+        1.2 * s * inv_z,
+        Color::from_hex(0x334155),
+    );
+
+    // 3. Red ANDON HALTED banner pinned below the toolbar
     if snapshot.andon.halted {
         let [ax, ay, aw, ah] = layout.andon;
-        let tl = camera.screen_to_world([ax, ay], vp);
-        let banner_rect = WorldRect::new(tl[0], tl[1], aw * inv_z, ah * inv_z);
+        let banner_rect = screen_to_world_rect(layout.andon, camera, vp);
         scene.push_rounded_rect(
             banner_rect,
             8.0 * s * inv_z,
@@ -129,82 +808,80 @@ pub fn emit_taut_overlays(
         } else {
             snapshot.andon.frozen_nodes.join(", ")
         };
-        let line2 = format!("frozen: {frozen_list} | Press '!' to ANDON_CLEAR");
-        scene.push_clip(banner_rect);
+        let line2 = format!("frozen: {frozen_list}");
+        let text_max_w = (aw - 180.0 * s).max(120.0);
+        let text_clip = screen_to_world_rect([ax, ay, text_max_w, ah], camera, vp);
+        scene.push_clip(text_clip);
         scene.push_text(
-            camera.screen_to_world([ax + 14.0 * s, ay + 10.0 * s], vp),
+            camera.screen_to_world([ax + 12.0 * s, ay + 8.0 * s], vp),
             line1,
             FontFamily::Mono,
-            18.0 * s * inv_z,
+            (16.0 * s).min(ah * 0.34) * inv_z,
             Color::from_hex(0xFEF2F2),
             None,
         );
         scene.push_text(
-            camera.screen_to_world([ax + 14.0 * s, ay + 36.0 * s], vp),
+            camera.screen_to_world([ax + 12.0 * s, ay + ah * 0.54], vp),
             line2,
             FontFamily::Mono,
-            15.0 * s * inv_z,
+            (13.5 * s).min(ah * 0.28) * inv_z,
             Color::from_hex(0xFECACA),
             None,
         );
         scene.pop_clip();
     }
 
-    // 3. Bottom-right Kanban pending REVIEW card overlay
+    // 4. Optional active workbench drawer (DIFF/RELOAD, SNAPSHOTS/TX, or FAULTS)
+    if let Some(dr) = layout.drawer {
+        emit_drawer_panel(scene, dr, s, inv_z, camera, vp, snapshot, selected_node, ui);
+    }
+
+    // 5. Bottom-right Kanban pending REVIEW card overlay
     let pending = snapshot.pending_reviews();
     if let Some(rev) = pending.first() {
-        let [rx, ry, rw, rh] = layout.review;
-        let tl = camera.screen_to_world([rx, ry], vp);
-        let rect = WorldRect::new(tl[0], tl[1], rw * inv_z, rh * inv_z);
+        let [rx, ry, rw, _rh] = layout.review;
+        let rect = screen_to_world_rect(layout.review, camera, vp);
 
         scene.push_rounded_rect(
             rect,
             10.0 * s * inv_z,
-            Color::rgba(17, 24, 39, 240),
+            Color::rgba(17, 24, 39, 242),
             2.0 * s * inv_z,
             Color::from_hex(0xF59E0B),
         );
         scene.push_clip(rect);
         let risk = rev.risk_level.as_deref().unwrap_or("normal");
         let hdr = format!(
-            "REVIEW #{} ({}) · {} · {} open",
+            "REVIEW #{} ({}) · {} · {} open · by {}",
             rev.review_id,
             rev.kind,
             risk,
-            pending.len()
+            pending.len(),
+            rev.source
         );
         scene.push_text(
-            camera.screen_to_world([rx + 14.0 * s, ry + 12.0 * s], vp),
+            camera.screen_to_world([rx + 12.0 * s, ry + 10.0 * s], vp),
             hdr,
             FontFamily::Mono,
-            15.0 * s * inv_z,
+            (14.0 * s).min(layout.review[3] * 0.14) * inv_z,
             Color::from_hex(0xFCD34D),
             None,
         );
         scene.push_text(
-            camera.screen_to_world([rx + 14.0 * s, ry + 38.0 * s], vp),
+            camera.screen_to_world([rx + 12.0 * s, ry + 32.0 * s], vp),
             &rev.summary,
             FontFamily::Sans,
-            17.5 * s * inv_z,
+            (16.0 * s).min(layout.review[3] * 0.16) * inv_z,
             Color::from_hex(0xF8FAFC),
-            Some((rw - 28.0 * s).max(80.0) * inv_z),
-        );
-        scene.push_text(
-            camera.screen_to_world([rx + 14.0 * s, ry + rh - 28.0 * s], vp),
-            format!("source: {} | [A] Approve  [X] Reject", rev.source),
-            FontFamily::Mono,
-            14.5 * s * inv_z,
-            Color::from_hex(0x94A3B8),
-            None,
+            Some((rw - 24.0 * s).max(80.0) * inv_z),
         );
         scene.pop_clip();
     }
 
-    // 4. Bottom-left live WATCH event ticker (up to 3 most recent events)
+    // 6. Bottom-left live WATCH event ticker (up to 3 most recent events)
     if !snapshot.recent_events.is_empty() {
-        let [wx, wy, ww, wh] = layout.watch;
-        let tl = camera.screen_to_world([wx, wy], vp);
-        let rect = WorldRect::new(tl[0], tl[1], ww * inv_z, wh * inv_z);
+        let [wx, wy, _ww, wh] = layout.watch;
+        let rect = screen_to_world_rect(layout.watch, camera, vp);
 
         scene.push_rounded_rect(
             rect,
@@ -215,10 +892,10 @@ pub fn emit_taut_overlays(
         );
         scene.push_clip(rect);
         scene.push_text(
-            camera.screen_to_world([wx + 12.0 * s, wy + 10.0 * s], vp),
+            camera.screen_to_world([wx + 12.0 * s, wy + 8.0 * s], vp),
             "WATCH STREAM",
             FontFamily::Mono,
-            14.5 * s * inv_z,
+            (13.5 * s).min(wh * 0.17) * inv_z,
             Color::from_hex(0x38BDF8),
             None,
         );
@@ -231,13 +908,341 @@ pub fn emit_taut_overlays(
             lines.push_str(&ev.short_line());
         }
         scene.push_text(
-            camera.screen_to_world([wx + 12.0 * s, wy + 32.0 * s], vp),
+            camera.screen_to_world([wx + 12.0 * s, wy + 28.0 * s], vp),
             lines,
             FontFamily::Mono,
-            15.0 * s * inv_z,
+            (14.0 * s).min(wh * 0.17) * inv_z,
             Color::from_hex(0xCBD5E1),
             None,
         );
         scene.pop_clip();
     }
+
+    // 7. Render every clickable OverlayButton on top of its parent panel with hover feedback
+    for btn in &layout.buttons {
+        let hovered = ui.hovered_action.as_ref() == Some(&btn.action);
+        let rect = screen_to_world_rect(btn.rect, camera, vp);
+        let bg = if hovered {
+            Color::rgba(
+                btn.bg.r.saturating_add(30),
+                btn.bg.g.saturating_add(30),
+                btn.bg.b.saturating_add(30),
+                250,
+            )
+        } else {
+            btn.bg
+        };
+        let border = if hovered {
+            Color::from_hex(0xFFFFFF)
+        } else {
+            btn.border
+        };
+        let border_w = if hovered { 1.8 } else { 1.1 } * s * inv_z;
+        scene.push_rounded_rect(rect, 5.0 * s * inv_z, bg, border_w, border);
+        scene.push_clip(rect);
+        let font_px = (12.5 * s).min(btn.rect[3] * 0.58).max(8.5);
+        let text_y = btn.rect[1] + ((btn.rect[3] - font_px) * 0.5).max(1.0);
+        scene.push_text(
+            camera.screen_to_world([btn.rect[0] + 6.0 * s, text_y], vp),
+            &btn.label,
+            FontFamily::Mono,
+            font_px * inv_z,
+            btn.text_color,
+            None,
+        );
+        scene.pop_clip();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_drawer_panel(
+    scene: &mut Scene,
+    dr: [f64; 4],
+    s: f64,
+    inv_z: f64,
+    camera: &Camera2D,
+    vp: Viewport,
+    snapshot: &TautSnapshot,
+    selected_node: Option<&str>,
+    ui: &WorkbenchUiState,
+) {
+    let [dx, dy, dw, dh] = dr;
+    let rect = screen_to_world_rect(dr, camera, vp);
+    let border_col = match ui.active_drawer {
+        ActiveDrawer::Diff => Color::from_hex(0xF59E0B),
+        ActiveDrawer::Snapshots => Color::from_hex(0x2DD4BF),
+        ActiveDrawer::Faults => Color::from_hex(0xEF4444),
+        ActiveDrawer::None => return,
+    };
+    scene.push_rounded_rect(
+        rect,
+        10.0 * s * inv_z,
+        Color::rgba(15, 23, 42, 244),
+        1.8 * s * inv_z,
+        border_col,
+    );
+    scene.push_clip(rect);
+
+    let hdr_px = (14.5 * s).min(dh * 0.14).max(10.0);
+    let body_px = (13.0 * s).min(dh * 0.12).max(9.5);
+    let pad = 12.0 * s;
+
+    match ui.active_drawer {
+        ActiveDrawer::Diff => {
+            let src = snapshot
+                .diff_source_label
+                .as_deref()
+                .unwrap_or("no active DIFF (pass --canvas <file>)");
+            scene.push_text(
+                camera.screen_to_world([dx + pad, dy + 8.0 * s], vp),
+                format!("DIFF / RELOAD PREVIEW · {src}"),
+                FontFamily::Mono,
+                hdr_px * inv_z,
+                Color::from_hex(0xFCD34D),
+                None,
+            );
+            if let Some(diff) = &snapshot.active_diff {
+                let risk_col = match diff.risk_level.as_str() {
+                    "high" => Color::from_hex(0xF87171),
+                    "warn" => Color::from_hex(0xFBBF24),
+                    _ => Color::from_hex(0x4ADE80),
+                };
+                let summary = format!(
+                    "+{} ~{} -{} (={} unchanged) | risk: {} | escalations: {}",
+                    diff.added,
+                    diff.updated,
+                    diff.removed,
+                    diff.unchanged,
+                    diff.risk_level.to_uppercase(),
+                    diff.escalations
+                );
+                scene.push_text(
+                    camera.screen_to_world([dx + pad, dy + 28.0 * s], vp),
+                    summary,
+                    FontFamily::Mono,
+                    body_px * inv_z,
+                    risk_col,
+                    None,
+                );
+
+                let mut y = dy + 48.0 * s;
+                let max_y = dy + dh - 38.0 * s;
+                for nd in &diff.nodes {
+                    if y + body_px * 1.3 > max_y {
+                        break;
+                    }
+                    let change_col = match nd.change.as_str() {
+                        "added" => Color::from_hex(0x4ADE80),
+                        "removed" => Color::from_hex(0xF87171),
+                        _ => Color::from_hex(0x38BDF8),
+                    };
+                    let line = if nd.changes.is_empty() {
+                        format!("[{}] {}", nd.change.to_uppercase(), nd.node)
+                    } else {
+                        format!("[{}] {}: {}", nd.change.to_uppercase(), nd.node, nd.changes)
+                    };
+                    scene.push_text(
+                        camera.screen_to_world([dx + pad, y], vp),
+                        line,
+                        FontFamily::Mono,
+                        body_px * inv_z,
+                        change_col,
+                        None,
+                    );
+                    y += body_px * 1.35;
+
+                    for w in &nd.warnings {
+                        if y + body_px * 1.2 > max_y {
+                            break;
+                        }
+                        let w_col = if w.contains("[HIGH]") {
+                            Color::from_hex(0xF87171)
+                        } else {
+                            Color::from_hex(0xFBBF24)
+                        };
+                        scene.push_text(
+                            camera.screen_to_world([dx + pad + 10.0 * s, y], vp),
+                            format!("! {w}"),
+                            FontFamily::Mono,
+                            (body_px * 0.92) * inv_z,
+                            w_col,
+                            None,
+                        );
+                        y += body_px * 1.28;
+                    }
+                    if !nd.permissions.is_empty() && y + body_px * 1.2 <= max_y {
+                        let perm_px = body_px * 0.88;
+                        let max_chars = ((dw - pad * 2.0 - 14.0 * s) / (perm_px * 0.62))
+                            .floor()
+                            .max(18.0) as usize;
+                        let perm_line = truncate_ellipsis(&format!("perm: {}", nd.permissions), max_chars);
+                        scene.push_text(
+                            camera.screen_to_world([dx + pad + 10.0 * s, y], vp),
+                            perm_line,
+                            FontFamily::Mono,
+                            perm_px * inv_z,
+                            Color::from_hex(0x94A3B8),
+                            None,
+                        );
+                        y += body_px * 1.25;
+                    }
+                }
+            } else {
+                scene.push_text(
+                    camera.screen_to_world([dx + pad, dy + 34.0 * s], vp),
+                    "No pending reload diff. Launch with --canvas <path> or propose a reload.",
+                    FontFamily::Sans,
+                    body_px * inv_z,
+                    Color::from_hex(0x94A3B8),
+                    Some((dw - pad * 2.0) * inv_z),
+                );
+            }
+        }
+        ActiveDrawer::Snapshots => {
+            let node_name = selected_node.unwrap_or("(none)");
+            let tx_tag = selected_node
+                .and_then(|n| snapshot.status.nodes.iter().find(|s| s.node == n))
+                .and_then(|s| s.tx.as_deref())
+                .map(|t| format!(" · ACTIVE TX: {t}"))
+                .unwrap_or_default();
+            scene.push_text(
+                camera.screen_to_world([dx + pad, dy + 8.0 * s], vp),
+                format!("SNAPSHOTS & TX · {node_name}{tx_tag}"),
+                FontFamily::Mono,
+                hdr_px * inv_z,
+                Color::from_hex(0x5EEAD4),
+                None,
+            );
+            let list_top = dy + 34.0 * s;
+            let footer_h = (28.0 * s).min(dh * 0.24).max(16.0);
+            let footer_y = dy + dh - footer_h - 8.0 * s;
+            let row_h = (26.0 * s).max(16.0);
+
+            if let Some(snaps) = selected_node.and_then(|n| snapshot.snapshots.get(n)) {
+                if snaps.is_empty() {
+                    scene.push_text(
+                        camera.screen_to_world([dx + pad, list_top + 4.0 * s], vp),
+                        "No snapshots yet. Click '+ New Snapshot' to take a freeze-consistent cut.",
+                        FontFamily::Sans,
+                        body_px * inv_z,
+                        Color::from_hex(0x94A3B8),
+                        Some((dw - pad * 2.0) * inv_z),
+                    );
+                } else {
+                    for (idx, snap) in snaps.iter().take(4).enumerate() {
+                        let ry = list_top + (idx as f64) * (row_h + 4.0 * s);
+                        if ry + row_h > footer_y - 4.0 * s {
+                            break;
+                        }
+                        let row_rect = screen_to_world_rect(
+                            [dx + pad, ry, (dw - pad * 2.0 - 90.0 * s).max(80.0), row_h],
+                            camera,
+                            vp,
+                        );
+                        scene.push_rounded_rect(
+                            row_rect,
+                            4.0 * s * inv_z,
+                            Color::rgba(30, 41, 59, 180),
+                            1.0 * s * inv_z,
+                            Color::from_hex(0x334155),
+                        );
+                        let kb = snap.bytes as f64 / 1024.0;
+                        let line = format!(
+                            "{} · {} · {} files · {:.1} KB",
+                            snap.snap_id, snap.label, snap.files, kb
+                        );
+                        scene.push_text(
+                            camera.screen_to_world([dx + pad + 8.0 * s, ry + (row_h - body_px) * 0.5], vp),
+                            line,
+                            FontFamily::Mono,
+                            body_px * inv_z,
+                            Color::from_hex(0xE2E8F0),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        ActiveDrawer::Faults => {
+            scene.push_text(
+                camera.screen_to_world([dx + pad, dy + 8.0 * s], vp),
+                format!("FAULTS LEDGER · {} recorded", snapshot.faults.len()),
+                FontFamily::Mono,
+                hdr_px * inv_z,
+                Color::from_hex(0xFCA5A5),
+                None,
+            );
+            if snapshot.faults.is_empty() {
+                scene.push_text(
+                    camera.screen_to_world([dx + pad, dy + 36.0 * s], vp),
+                    "0 faults recorded — all supervised nodes healthy.",
+                    FontFamily::Sans,
+                    body_px * inv_z,
+                    Color::from_hex(0x86EFAC),
+                    None,
+                );
+            } else {
+                let mut y = dy + 34.0 * s;
+                let max_y = dy + dh - 10.0 * s;
+                for fault in snapshot.faults.iter().rev().take(4) {
+                    if y + body_px * 1.4 > max_y {
+                        break;
+                    }
+                    scene.push_text(
+                        camera.screen_to_world([dx + pad, y], vp),
+                        format!("#{} [{}/{}] {}", fault.seq, fault.source, fault.kind, fault.message),
+                        FontFamily::Mono,
+                        body_px * inv_z,
+                        Color::from_hex(0xFECACA),
+                        None,
+                    );
+                    y += body_px * 1.38;
+                    if let Some(tail) = fault.stderr_tail.last() {
+                        if y + body_px * 1.2 <= max_y {
+                            scene.push_text(
+                                camera.screen_to_world([dx + pad + 10.0 * s, y], vp),
+                                format!("stderr: {tail}"),
+                                FontFamily::Mono,
+                                (body_px * 0.9) * inv_z,
+                                Color::from_hex(0x94A3B8),
+                                None,
+                            );
+                            y += body_px * 1.3;
+                        }
+                    }
+                }
+            }
+        }
+        ActiveDrawer::None => {}
+    }
+
+    scene.pop_clip();
+}
+
+#[inline]
+fn screen_to_world_rect(r: [f64; 4], camera: &Camera2D, vp: Viewport) -> WorldRect {
+    let tl = camera.screen_to_world([r[0], r[1]], vp);
+    let inv_z = 1.0 / camera.zoom;
+    WorldRect::new(tl[0], tl[1], r[2] * inv_z, r[3] * inv_z)
+}
+
+#[inline]
+fn screen_rect_contains(r: [f64; 4], pt: [f64; 2]) -> bool {
+    pt[0] >= r[0] && pt[0] <= r[0] + r[2] && pt[1] >= r[1] && pt[1] <= r[1] + r[3]
+}
+
+#[inline]
+fn world_rect_contains(r: WorldRect, pt: [f64; 2]) -> bool {
+    pt[0] >= r.x && pt[0] <= r.x + r.w && pt[1] >= r.y && pt[1] <= r.y + r.h
+}
+
+fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = s.chars().take(keep).collect();
+    out.push_str("...");
+    out
 }

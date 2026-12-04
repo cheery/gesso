@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use gesso_core::{Camera2D, Color, FontFamily, GessoPipeline, Scene, ShaderId, Viewport, WorldRect};
 use gesso_layout::{
-    CardHitZone, DrapeLayoutEngine, LayoutMode, STATUS_SHADER_WGSL, SemanticTier, SpatialWorkspace,
+    CardHitZone, DrapeLayoutEngine, LayoutMode, STATUS_SHADER_WGSL, SemanticTier, ShaderCompiler,
+    SpatialWorkspace,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -36,6 +37,45 @@ pub trait CanvasHook {
     fn on_key(
         &mut self,
         _key: &str,
+        _workspace: &mut SpatialWorkspace,
+        _status_shader: ShaderId,
+    ) -> bool {
+        false
+    }
+
+    /// Track pointer hover over clickable overlay buttons or card controls.
+    /// Return `true` if hover highlight changed and needs a redraw.
+    fn on_pointer_move(
+        &mut self,
+        _screen_pt: [f64; 2],
+        _camera: &Camera2D,
+        _viewport: Viewport,
+        _ui_scale: f64,
+        _workspace: &SpatialWorkspace,
+    ) -> bool {
+        false
+    }
+
+    /// Handle a primary mouse click before canvas pan/drag.
+    /// Return `true` if the click was consumed by a clickable control (triggers re-layout + redraw).
+    #[allow(clippy::too_many_arguments)]
+    fn on_click(
+        &mut self,
+        _screen_pt: [f64; 2],
+        _camera: &Camera2D,
+        _viewport: Viewport,
+        _ui_scale: f64,
+        _workspace: &mut SpatialWorkspace,
+        _status_shader: ShaderId,
+    ) -> bool {
+        false
+    }
+
+    /// Notified when the user selects a different card (or clears selection).
+    /// Return `true` if the workspace changed and needs re-layout.
+    fn on_select_card(
+        &mut self,
+        _card_id: Option<&str>,
         _workspace: &mut SpatialWorkspace,
         _status_shader: ShaderId,
     ) -> bool {
@@ -82,6 +122,27 @@ enum DragMode {
         start_world: [f64; 2],
         start_size: [f64; 2],
     },
+}
+
+struct PipelineShaderCompiler<'a> {
+    pipeline: &'a mut GessoPipeline,
+    device: &'a wgpu::Device,
+}
+
+impl ShaderCompiler for PipelineShaderCompiler<'_> {
+    fn register_shader(&mut self, wgsl_fragment_snippet: &str) -> Result<ShaderId, String> {
+        self.pipeline
+            .register_shader(self.device, wgsl_fragment_snippet)
+    }
+
+    fn update_shader(
+        &mut self,
+        shader_id: ShaderId,
+        wgsl_fragment_snippet: &str,
+    ) -> Result<(), String> {
+        self.pipeline
+            .update_shader(self.device, shader_id, wgsl_fragment_snippet)
+    }
 }
 
 struct GpuSurfaceState {
@@ -289,6 +350,18 @@ impl<H: CanvasHook> InteractiveCanvasApp<H> {
         self.needs_redraw = true;
     }
 
+    fn compile_dirty_shaders(&mut self) -> bool {
+        let Some(gpu) = &mut self.gpu else {
+            return false;
+        };
+        let mut compiler = PipelineShaderCompiler {
+            pipeline: &mut gpu.pipeline,
+            device: &gpu.device,
+        };
+        let outcomes = self.workspace.compile_dirty_shaders(&mut compiler);
+        !outcomes.is_empty()
+    }
+
     fn viewport(&self) -> Viewport {
         if let Some(gpu) = &self.gpu {
             Viewport::new(gpu.config.width, gpu.config.height)
@@ -405,11 +478,12 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
         let gpu = GpuSurfaceState::new(window.clone()).expect("failed to init wgpu surface");
         let shader_id = gpu.status_shader;
         for card in &mut self.workspace.cards {
-            if card.shader_id.is_none() {
+            if !card.live_shader_editor && card.shader_id.is_none() {
                 card.shader_id = Some(shader_id);
             }
         }
         self.gpu = Some(gpu);
+        self.compile_dirty_shaders();
         self.layout_dirty = true;
         self.needs_redraw = true;
         window.request_redraw();
@@ -487,12 +561,41 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                             self.needs_redraw = true;
                         }
                     }
+                } else {
+                    let ui_scale = self.effective_ui_scale();
+                    if self.hook.on_pointer_move(
+                        new_screen,
+                        &self.camera,
+                        vp,
+                        ui_scale,
+                        &self.workspace,
+                    ) {
+                        self.needs_redraw = true;
+                    }
                 }
                 self.cursor_screen = new_screen;
             }
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Left, ElementState::Pressed) => {
                     let vp = self.viewport();
+                    let ui_scale = self.effective_ui_scale();
+                    let status_shader = self.gpu.as_ref().map(|g| g.status_shader);
+                    if let Some(shader) = status_shader {
+                        if self.hook.on_click(
+                            self.cursor_screen,
+                            &self.camera,
+                            vp,
+                            ui_scale,
+                            &mut self.workspace,
+                            shader,
+                        ) {
+                            self.drag = None;
+                            self.layout_dirty = true;
+                            self.needs_redraw = true;
+                            return;
+                        }
+                    }
+                    let prev_selected = self.workspace.selected_card;
                     let world_pt = self.camera.screen_to_world(self.cursor_screen, vp);
                     if let Some(hit) = self.workspace.hit_test(world_pt) {
                         self.workspace.selected_card = Some(hit.card_index);
@@ -506,11 +609,13 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                                     start_size: [r.w, r.h],
                                 });
                             }
-                            CardHitZone::CodePane => {
+                            CardHitZone::CodePane
+                                if !self.workspace.cards[hit.card_index].read_only_code =>
+                            {
                                 self.workspace.editing_code_card = Some(hit.card_index);
                                 self.drag = None;
                             }
-                            CardHitZone::Header | CardHitZone::Body => {
+                            CardHitZone::CodePane | CardHitZone::Header | CardHitZone::Body => {
                                 self.workspace.editing_code_card = None;
                                 self.drag = Some(DragMode::MoveCard {
                                     card_index: hit.card_index,
@@ -524,6 +629,22 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
                         self.drag = Some(DragMode::Pan {
                             last_screen: self.cursor_screen,
                         });
+                    }
+                    if self.workspace.selected_card != prev_selected {
+                        if let Some(shader) = status_shader {
+                            let selected_id = self
+                                .workspace
+                                .selected_card
+                                .and_then(|i| self.workspace.cards.get(i))
+                                .map(|c| c.id.clone());
+                            if self.hook.on_select_card(
+                                selected_id.as_deref(),
+                                &mut self.workspace,
+                                shader,
+                            ) {
+                                self.layout_dirty = true;
+                            }
+                        }
                     }
                     self.needs_redraw = true;
                 }
@@ -573,30 +694,39 @@ impl<H: CanvasHook> ApplicationHandler for InteractiveCanvasApp<H> {
 
                 // If editing a Micro card's live code pane, route typing straight into it.
                 if let Some(idx) = self.workspace.editing_code_card {
+                    let mut edited = false;
                     if let Some(card) = self.workspace.cards.get_mut(idx) {
                         match &logical_key {
                             Key::Named(NamedKey::Backspace) => {
                                 card.edit_backspace();
-                                self.needs_redraw = true;
-                                return;
+                                edited = true;
                             }
                             Key::Named(NamedKey::Enter) => {
                                 card.edit_newline();
-                                self.needs_redraw = true;
-                                return;
+                                edited = true;
+                            }
+                            Key::Named(NamedKey::Tab) => {
+                                card.edit_insert_str("    ");
+                                edited = true;
                             }
                             _ => {
                                 if let Some(txt) = text {
                                     for ch in txt.chars() {
                                         if !ch.is_control() {
                                             card.edit_insert_char(ch);
+                                            edited = true;
                                         }
                                     }
-                                    self.needs_redraw = true;
-                                    return;
                                 }
                             }
                         }
+                    }
+                    if edited {
+                        if self.compile_dirty_shaders() {
+                            self.layout_dirty = true;
+                        }
+                        self.needs_redraw = true;
+                        return;
                     }
                 }
 

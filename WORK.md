@@ -4,19 +4,9 @@
 
 ## Now
 
-*(Empty — Phases 0–4 + HiDPI overlay scaling (`WRK-001` through `WRK-007`) verified! Ready for Henri's review and next milestone.)*
+*(Empty — `WRK-008` and `WRK-009` verified! Ready for Henri's review and next milestone.)*
 
 ## Next
-
-### WRK-008 — Deep Taut spatial workbench (clickable controls, INSPECT, SNAPSHOTS/TX, DIFF/RELOAD)
-- **Because:** Live usage against `taut-custom` showed how natural spatial pinning/unpinning feels; surfacing Taut's full governance and state primitives directly on the canvas turns `gesso-taut` into a complete daily-driver workbench.
-- **Postcondition:** Cards and overlays support mouse-clickable actions (`Pin`/`Unpin`, `Approve`/`Reject`, `Andon`), `INSPECT` permission/Landlock/port details in `Micro` cards, `SNAPSHOTS`/`RESTORE` and `TX` controls, and live `DIFF`/`RELOAD` preview cards, verified by headless tests and fixtures.
-- **Spec:** Pending (author spec 006 before pulling)
-
-### WRK-009 — Live WGSL shader editor cards & real text-measurement callback into `drape-core`
-- **Because:** Gesso's founding thesis puts live code and custom shaders inside the same pipeline, and coupling Gesso's real `fontdue` text metrics back into `drape-core` eliminates analytical wrap-height approximations.
-- **Postcondition:** Editing WGSL inside a canvas card hot-recompiles live (surfacing validation errors inline inside the card without crashing), and `gesso-layout` passes real `TextEngine::measure_text` bounds into `drape-core` layout with zero hard-constraint violations.
-- **Spec:** Pending (author spec 007 before pulling)
 
 ### WRK-010 — Unified GPU telemetry sparklines and time-series charts inside canvas cards
 - **Because:** Diagrams and charts are first-class primitives in Gesso's unified pipeline, and live `cpu_usage_usec` / `memory_current` sparklines make Taut node cards immediately informative at `Meso` and `Micro` zoom.
@@ -29,6 +19,18 @@
 - **Spec:** Pending (author spec 009 before pulling)
 
 ## Done
+
+### WRK-009 — Live WGSL shader editor cards & real text-measurement callback into `drape-core`
+- **Because:** Gesso's founding thesis puts live code and custom shaders inside the same pipeline, and coupling Gesso's real `fontdue` text metrics back into `drape-core` eliminates analytical wrap-height approximations.
+- **Postcondition:** Editing WGSL inside a canvas card hot-recompiles live (surfacing validation errors inline inside the card without crashing), and `gesso-layout` passes real `TextEngine::measure_text` bounds into `drape-core` layout with zero hard-constraint violations.
+- **Spec:** `specs/007-live-wgsl-shader-cards-and-text-metrics.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release` (32/32 Rust tests passed, 0 warnings, including all 4 SPEC-007 worked examples: in-place `update_shader` hot-swap & last-known-good recovery, real `fontdue` badge & width-coupled wrap growth across `220..=640 px` with 0 `drape-core` violations at `0.0961 ms` avg Micro solve, full edit->compile->error->fix lifecycle, and Intel Arc + `llvmpipe` golden renders), `python3 -m unittest discover -s python/tests -v` (3/3 passed), `python3 tools/gate.py` (8/8 passed), and visual inspection of rendered `live_wgsl_ok` and `live_wgsl_error` PNGs. Added `GessoPipeline::update_shader` with snippet-relative line-number diagnostics, `TextMeasurer` + `ShaderCompiler` traits in `gesso-layout`, `CardSlot::ShaderErrorBanner`, and a live editable `wgsl::plasma` card in `gesso_demo`.
+
+### WRK-008 — Deep Taut spatial workbench (clickable controls, INSPECT, SNAPSHOTS/TX, DIFF/RELOAD)
+- **Because:** Live usage against `taut-custom` showed how natural spatial pinning/unpinning feels; surfacing Taut's full governance and state primitives directly on the canvas turns `gesso-taut` into a complete daily-driver workbench.
+- **Postcondition:** Cards and overlays support mouse-clickable actions (`Pin`/`Unpin`, `Approve`/`Reject`, `Andon`), `INSPECT` permission/Landlock/port details in `Micro` cards, `SNAPSHOTS`/`RESTORE` and `TX` controls, and live `DIFF`/`RELOAD` preview cards, verified by headless tests and fixtures.
+- **Spec:** `specs/006-deep-taut-workbench.md`
+- **Result:** Verified on 2026-12-04 with `WAYLAND_DISPLAY="" DISPLAY="" cargo test --workspace --offline --release` (28/28 Rust tests passed, 0 warnings, including all 5 SPEC-006 worked examples: protocol parsing, real `AF_UNIX` `SOCK_SEQPACKET` workbench loopback, zero-overlap hit-testing parity across `ui_scale in [1.0..2.5]`, click-driven offline workbench state machine, and headless Intel Arc + `llvmpipe` golden PNGs), `python3 -m unittest discover -s python/tests -v` (3/3 passed), `python3 tools/gate.py` (8/8 passed), and visual inspection of rendered `micro_inspect`, `diff_drawer`, `snapshots_drawer`, and `taut_andon` PNGs. Extended `CanvasHook` with `on_pointer_move`/`on_click`/`on_select_card`, exposed `drape-core`-solved `extra_badge_rect` clickable `PINNED`/`PIN +` pills on Meso/Micro cards, added `MicroPaneMode` (`Combined`/`Inspect`/`Logs`) showing Landlock/seccomp/TCP/Reactor port details, and built the clickable Workbench Toolbar plus mutually-exclusive `DIFF/RELOAD`, `SNAPSHOTS/TX`, and `FAULTS` drawers (with `--canvas <path>` CLI support).
 
 ### WRK-007 — HiDPI-aware and live-adjustable overlay UI scale for auxiliary panels
 - **Because:** Auxiliary screen-pinned overlays (top HUD bar, `WATCH STREAM`, `REVIEW`, `ANDON HALTED`) previously used unscaled `10.5–12 px` physical font sizes, making them unreadable on HiDPI laptop displays; Henri requested ~2x larger auxiliary text with live adjustability.

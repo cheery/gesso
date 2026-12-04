@@ -443,15 +443,12 @@ impl GessoPipeline {
         self.text.measure_text(text, family, world_font_size, max_width)
     }
 
-    /// Compile and register a custom WGSL fragment shader snippet implementing:
-    /// `fn gesso_fragment(uv: vec2<f32>, local_px: vec2<f32>, u: GessoUniforms) -> vec4<f32>`
-    ///
-    /// Invalid WGSL returns `Err(...)` cleanly via a `wgpu` validation error scope.
-    pub fn register_shader(
-        &mut self,
+    fn compile_custom_shader(
+        &self,
         device: &wgpu::Device,
+        slot_id: u32,
         wgsl_fragment_snippet: &str,
-    ) -> Result<ShaderId, String> {
+    ) -> Result<wgpu::RenderPipeline, String> {
         if !wgsl_fragment_snippet.contains("gesso_fragment") {
             return Err(
                 "Custom WGSL shader must define `fn gesso_fragment(uv: vec2<f32>, local_px: vec2<f32>, u: GessoUniforms) -> vec4<f32>`"
@@ -459,17 +456,22 @@ impl GessoPipeline {
             );
         }
 
+        let user_line_offset = CUSTOM_SHADER_TEMPLATE
+            .split("__GESSO_USER_FRAGMENT__")
+            .next()
+            .unwrap_or("")
+            .lines()
+            .count();
         let full_source =
             CUSTOM_SHADER_TEMPLATE.replace("__GESSO_USER_FRAGMENT__", wgsl_fragment_snippet);
-        let id = self.custom_shaders.len() as u32;
 
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(&format!("gesso-custom-shader-{id}")),
+            label: Some(&format!("gesso-custom-shader-{slot_id}")),
             source: wgpu::ShaderSource::Wgsl(full_source.into()),
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(&format!("gesso-custom-pipeline-{id}")),
+            label: Some(&format!("gesso-custom-pipeline-{slot_id}")),
             layout: Some(&self.custom_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
@@ -495,11 +497,44 @@ impl GessoPipeline {
         });
         let validation_err = pollster::block_on(device.pop_error_scope());
         if let Some(err) = validation_err {
-            return Err(format!("WGSL shader validation failed: {err}"));
+            return Err(format_wgsl_validation_error(&err.to_string(), user_line_offset));
         }
 
+        Ok(pipeline)
+    }
+
+    /// Compile and register a custom WGSL fragment shader snippet implementing:
+    /// `fn gesso_fragment(uv: vec2<f32>, local_px: vec2<f32>, u: GessoUniforms) -> vec4<f32>`
+    ///
+    /// Invalid WGSL returns `Err(...)` cleanly via a `wgpu` validation error scope.
+    pub fn register_shader(
+        &mut self,
+        device: &wgpu::Device,
+        wgsl_fragment_snippet: &str,
+    ) -> Result<ShaderId, String> {
+        let id = self.custom_shaders.len() as u32;
+        let pipeline = self.compile_custom_shader(device, id, wgsl_fragment_snippet)?;
         self.custom_shaders.push(pipeline);
         Ok(ShaderId(id))
+    }
+
+    /// Hot-recompile an existing custom WGSL shader in place at `shader_id`.
+    ///
+    /// On validation error, returns `Err(...)` and preserves the last-known-good pipeline
+    /// at `shader_id` so rendering never crashes or flashes blank.
+    pub fn update_shader(
+        &mut self,
+        device: &wgpu::Device,
+        shader_id: ShaderId,
+        wgsl_fragment_snippet: &str,
+    ) -> Result<(), String> {
+        let idx = shader_id.0 as usize;
+        if idx >= self.custom_shaders.len() {
+            return Err(format!("Unknown ShaderId({})", shader_id.0));
+        }
+        let pipeline = self.compile_custom_shader(device, shader_id.0, wgsl_fragment_snippet)?;
+        self.custom_shaders[idx] = pipeline;
+        Ok(())
     }
 
     /// Encode the entire `Scene` into `target_view` inside ONE single `wgpu::RenderPass`.
@@ -927,4 +962,82 @@ fn push_batch(
         kind,
         range,
     });
+}
+
+/// Condense verbose `wgpu`/`naga` validation output into a readable inline diagnostic
+/// with line numbers adjusted relative to the user's `gesso_fragment` snippet.
+fn format_wgsl_validation_error(raw: &str, user_line_offset: usize) -> String {
+    let mut reason: Option<String> = None;
+    let mut loc: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if reason.is_none() {
+            if let Some((_, rhs)) = trimmed.split_once("parsing error:") {
+                let m = rhs.trim();
+                if !m.is_empty() {
+                    reason = Some(m.to_string());
+                }
+            } else if let Some((_, rhs)) = trimmed.split_once("validation error:") {
+                let m = rhs.trim();
+                if !m.is_empty() {
+                    reason = Some(m.to_string());
+                }
+            } else if let Some(msg) = trimmed.strip_prefix("error:") {
+                let m = msg.trim();
+                if !m.is_empty() {
+                    reason = Some(m.to_string());
+                }
+            }
+        }
+        if loc.is_none() {
+            if let Some(pos) = trimmed.find("wgsl:") {
+                let tail = &trimmed[pos + 5..];
+                let mut parts = tail.split(':');
+                if let (Some(l_str), Some(c_str)) = (parts.next(), parts.next()) {
+                    if let Ok(raw_line) = l_str.parse::<usize>() {
+                        let col: String = c_str
+                            .chars()
+                            .take_while(|ch| ch.is_ascii_digit())
+                            .collect();
+                        let user_line = raw_line.saturating_sub(user_line_offset).max(1);
+                        if col.is_empty() {
+                            loc = Some(format!("line {user_line}"));
+                        } else {
+                            loc = Some(format!("line {user_line}:{col}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if reason.is_none() {
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty()
+                || t.starts_with("Validation Error")
+                || t.starts_with("Caused by")
+                || t.starts_with("In Device::")
+                || t.starts_with("In ShaderModule")
+                || t.starts_with("┌")
+                || t.starts_with("│")
+                || t.starts_with("└")
+                || t.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == '│' || c == '^')
+            {
+                continue;
+            }
+            reason = Some(t.to_string());
+            break;
+        }
+    }
+
+    match (loc, reason) {
+        (Some(l), Some(r)) => format!("WGSL {l}: {r}"),
+        (None, Some(r)) => format!("WGSL error: {r}"),
+        _ => "WGSL shader validation failed".to_string(),
+    }
 }

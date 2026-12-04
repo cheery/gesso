@@ -6,7 +6,7 @@ use drape_core::solver::{LayoutHistory, verify_hard_invariants};
 use drape_core::types::{LayoutRect, LayoutResult, NodeRole, UiNode, UiTree};
 use gesso_core::{Camera2D, Color, FontFamily, Scene, ShaderId, WorldRect};
 
-use crate::bridge::DrapeLayoutEngine;
+use crate::bridge::{DrapeLayoutEngine, ShaderCompiler, TextMeasurer};
 use crate::zoom::{SemanticTier, SemanticZoomConfig, SemanticZoomTracker};
 
 pub const MIN_CARD_WIDTH: f64 = 180.0;
@@ -75,6 +75,7 @@ pub enum CardSlot {
     StatusBadge,
     ExtraBadge(usize),
     ShaderBanner,
+    ShaderErrorBanner,
     MetricsPanel,
     MetricCard(usize),
     CodePane,
@@ -87,8 +88,14 @@ pub struct SolvedCardLayout {
     pub slots: Vec<CardSlot>,
     pub result: LayoutResult,
     pub header_rect: WorldRect,
+    pub status_badge_rect: Option<WorldRect>,
+    pub extra_badge_rect: Option<WorldRect>,
+    pub shader_banner_rect: Option<WorldRect>,
+    pub shader_error_rect: Option<WorldRect>,
     pub code_pane_rect: Option<WorldRect>,
     pub resize_handle_rect: WorldRect,
+    pub text_measurement_calls: usize,
+    pub wrapped_rescan_triggered: bool,
     pub solve_us: f64,
 }
 
@@ -115,9 +122,18 @@ pub struct CanvasCard {
     pub rect: WorldRect,
     pub status: CardStatus,
     pub badges: Vec<String>,
+    pub extra_badge_accent: Option<Color>,
     pub metrics: Vec<CardMetric>,
     pub code_lines: Vec<String>,
+    pub read_only_code: bool,
     pub shader_id: Option<ShaderId>,
+    /// When `true`, `code_lines` holds live WGSL (`fn gesso_fragment`) hot-recompiled into `shader_id`.
+    pub live_shader_editor: bool,
+    /// Set whenever live WGSL source changes and needs GPU recompilation.
+    pub shader_dirty: bool,
+    /// Inline WGSL validation error surfaced inside the card without crashing.
+    pub shader_error: Option<String>,
+    owns_shader: bool,
     zoom_tracker: SemanticZoomTracker,
     macro_history: LayoutHistory,
     meso_history: LayoutHistory,
@@ -145,9 +161,15 @@ impl CanvasCard {
             ),
             status,
             badges: Vec::new(),
+            extra_badge_accent: None,
             metrics: Vec::new(),
             code_lines: vec![String::new()],
+            read_only_code: false,
             shader_id: None,
+            live_shader_editor: false,
+            shader_dirty: false,
+            shader_error: None,
+            owns_shader: false,
             zoom_tracker: SemanticZoomTracker::new(SemanticZoomConfig::default()),
             macro_history: LayoutHistory::new(4),
             meso_history: LayoutHistory::new(16),
@@ -189,11 +211,28 @@ impl CanvasCard {
         if let Some(last) = self.code_lines.last_mut() {
             last.push(ch);
         }
+        if self.live_shader_editor {
+            self.shader_dirty = true;
+        }
+    }
+
+    /// Append a string (e.g. tab spaces or pasted snippet) to the live code buffer.
+    pub fn edit_insert_str(&mut self, s: &str) {
+        for ch in s.chars() {
+            if ch == '\n' {
+                self.edit_newline();
+            } else if !ch.is_control() {
+                self.edit_insert_char(ch);
+            }
+        }
     }
 
     /// Insert a newline in the live code/log buffer.
     pub fn edit_newline(&mut self) {
         self.code_lines.push(String::new());
+        if self.live_shader_editor {
+            self.shader_dirty = true;
+        }
     }
 
     /// Delete the previous character (or merge empty trailing line) in the live code/log buffer.
@@ -213,14 +252,118 @@ impl CanvasCard {
         if popped_empty {
             self.code_lines.pop();
         }
+        if self.live_shader_editor {
+            self.shader_dirty = true;
+        }
     }
 
-    /// Synthesize the `UiTree` for `tier` (in local card coordinates matching `self.rect.w x self.rect.h`).
+    /// Return the full WGSL snippet currently stored in `code_lines`.
+    pub fn shader_source(&self) -> String {
+        self.code_lines.join("\n")
+    }
+
+    /// Replace the live WGSL snippet in `code_lines` and schedule hot-recompilation.
+    pub fn set_shader_source(&mut self, wgsl: &str) {
+        self.code_lines = wgsl.trim_matches('\n').lines().map(ToOwned::to_owned).collect();
+        if self.code_lines.is_empty() {
+            self.code_lines.push(String::new());
+        }
+        self.live_shader_editor = true;
+        self.shader_dirty = true;
+    }
+
+    /// Hot-recompile this card's WGSL snippet in place if dirty.
+    ///
+    /// Preserves the last-known-good `shader_id` on error and records `shader_error` inline.
+    pub fn compile_if_dirty<C: ShaderCompiler>(
+        &mut self,
+        compiler: &mut C,
+    ) -> Option<Result<ShaderId, String>> {
+        if !self.live_shader_editor || !self.shader_dirty {
+            return None;
+        }
+        let src = self.shader_source();
+        self.shader_dirty = false;
+        let outcome = if self.owns_shader {
+            if let Some(id) = self.shader_id {
+                compiler.update_shader(id, &src).map(|()| id)
+            } else {
+                compiler.register_shader(&src)
+            }
+        } else {
+            compiler.register_shader(&src)
+        };
+        match &outcome {
+            Ok(id) => {
+                self.shader_id = Some(*id);
+                self.owns_shader = true;
+                self.shader_error = None;
+            }
+            Err(err) => {
+                self.shader_error = Some(err.clone());
+            }
+        }
+        Some(outcome)
+    }
+
+    fn effective_status_label(&self) -> &'static str {
+        if self.live_shader_editor {
+            if self.shader_error.is_some() {
+                "WGSL ERR"
+            } else {
+                "WGSL OK"
+            }
+        } else {
+            self.status.label()
+        }
+    }
+
+    fn effective_accent(&self) -> Color {
+        if self.live_shader_editor && self.shader_error.is_some() {
+            Color::from_hex(0xEF4444)
+        } else {
+            self.status.accent_color()
+        }
+    }
+
+    /// Synthesize the `UiTree` for `tier` using real `fontdue` metrics from `TextEngine`.
     pub fn build_tree_for_tier(&self, tier: SemanticTier) -> (UiTree, Vec<CardSlot>) {
+        let te = gesso_core::TextEngine::new();
+        let (tree, slots, _) = self.build_tree_for_tier_measured(tier, &te);
+        (tree, slots)
+    }
+
+    /// Synthesize the `UiTree` for `tier` using real text metrics from `measurer`.
+    pub fn build_tree_for_tier_measured(
+        &self,
+        tier: SemanticTier,
+        measurer: &dyn TextMeasurer,
+    ) -> (UiTree, Vec<CardSlot>, usize) {
         let cw = self.rect.w as f32;
         let ch = self.rect.h as f32;
         let mut nodes = Vec::new();
         let mut slots = Vec::new();
+        let mut calls = 0usize;
+
+        let mut measure = |text: &str, family: FontFamily, size: f64, max_w: Option<f64>| -> [f32; 2] {
+            calls += 1;
+            let [w, h] = measurer.measure_text(text, family, size, max_w);
+            [w as f32, h as f32]
+        };
+
+        let status_label = self.effective_status_label();
+        let [sb_tw, sb_th] = measure(status_label, FontFamily::Mono, 10.0, None);
+        let status_min_w = (sb_tw + 26.0).clamp(56.0, 124.0);
+        let status_pref_w = (sb_tw + 30.0).clamp(status_min_w, 136.0);
+        let status_h = (sb_th + 10.0).clamp(22.0, 32.0);
+
+        let extra_badge_dims = self.badges.first().map(|b| {
+            let [ew, eh] = measure(b, FontFamily::Mono, 10.0, None);
+            let min_w = (ew + 18.0).clamp(44.0, 136.0);
+            let pref_w = (ew + 22.0).clamp(min_w, 144.0);
+            let h = (eh + 10.0).clamp(22.0, 32.0);
+            (min_w, pref_w, h)
+        });
 
         // 0: Root card container
         nodes.push(UiNode {
@@ -239,13 +382,17 @@ impl CanvasCard {
 
         match tier {
             SemanticTier::Macro => {
-                // Compact overview tile: Header (Title + StatusBadge) + full-width status ShaderBanner
+                let [t_w, t_h] = measure(&self.title, FontFamily::Sans, 20.0, None);
+                let title_min_w = (t_w + 14.0).clamp(64.0, (cw * 0.52).max(64.0));
+                let title_pref_w = (t_w + 18.0).max(title_min_w);
+                let title_h = (t_h + 10.0).clamp(28.0, 48.0);
+
                 let header_idx = nodes.len();
                 nodes.push(UiNode {
                     parent: Some(0),
                     role: NodeRole::Header,
                     min_w: 120.0,
-                    min_h: 56.0,
+                    min_h: (title_h.max(status_h) + 18.0).clamp(54.0, 80.0),
                     pref_w: (cw - 24.0).max(120.0),
                     pref_h: (ch * 0.42).clamp(56.0, 96.0),
                     max_w: f32::INFINITY,
@@ -258,10 +405,10 @@ impl CanvasCard {
                 nodes.push(UiNode {
                     parent: Some(header_idx),
                     role: NodeRole::TextHeading,
-                    min_w: 72.0,
-                    min_h: 28.0,
-                    pref_w: 190.0,
-                    pref_h: 36.0,
+                    min_w: title_min_w,
+                    min_h: title_h,
+                    pref_w: title_pref_w,
+                    pref_h: (title_h + 4.0).min(56.0),
                     max_w: f32::INFINITY,
                     max_h: 56.0,
                     priority: 0.95,
@@ -272,11 +419,11 @@ impl CanvasCard {
                 nodes.push(UiNode {
                     parent: Some(header_idx),
                     role: NodeRole::Badge,
-                    min_w: 56.0,
-                    min_h: 24.0,
-                    pref_w: 78.0,
-                    pref_h: 28.0,
-                    max_w: 112.0,
+                    min_w: status_min_w,
+                    min_h: status_h,
+                    pref_w: status_pref_w,
+                    pref_h: (status_h + 2.0).min(36.0),
+                    max_w: (status_pref_w + 20.0).max(112.0),
                     max_h: 36.0,
                     priority: 0.9,
                     can_scroll: false,
@@ -300,13 +447,17 @@ impl CanvasCard {
                 }
             }
             SemanticTier::Meso => {
-                // Summary card: Header (+ Title + StatusBadge + up to 1 extra badge) + optional ShaderBanner + MetricsPanel
+                let [t_w, t_h] = measure(&self.title, FontFamily::Sans, 15.0, None);
+                let title_min_w = (t_w + 12.0).clamp(64.0, (cw * 0.44).max(64.0));
+                let title_pref_w = (t_w + 16.0).max(title_min_w);
+                let title_h = (t_h + 8.0).clamp(24.0, 38.0);
+
                 let header_idx = nodes.len();
                 nodes.push(UiNode {
                     parent: Some(0),
                     role: NodeRole::Header,
                     min_w: 150.0,
-                    min_h: 40.0,
+                    min_h: (title_h.max(status_h) + 14.0).clamp(40.0, 56.0),
                     pref_w: (cw - 24.0).max(150.0),
                     pref_h: 46.0,
                     max_w: f32::INFINITY,
@@ -319,10 +470,10 @@ impl CanvasCard {
                 nodes.push(UiNode {
                     parent: Some(header_idx),
                     role: NodeRole::TextHeading,
-                    min_w: 70.0,
-                    min_h: 24.0,
-                    pref_w: 160.0,
-                    pref_h: 28.0,
+                    min_w: title_min_w,
+                    min_h: title_h,
+                    pref_w: title_pref_w,
+                    pref_h: (title_h + 4.0).min(40.0),
                     max_w: f32::INFINITY,
                     max_h: 40.0,
                     priority: 0.95,
@@ -333,28 +484,28 @@ impl CanvasCard {
                 nodes.push(UiNode {
                     parent: Some(header_idx),
                     role: NodeRole::Badge,
-                    min_w: 56.0,
-                    min_h: 22.0,
-                    pref_w: 76.0,
-                    pref_h: 24.0,
-                    max_w: 108.0,
-                    max_h: 30.0,
+                    min_w: status_min_w,
+                    min_h: status_h,
+                    pref_w: status_pref_w,
+                    pref_h: status_h,
+                    max_w: (status_pref_w + 18.0).max(112.0),
+                    max_h: 32.0,
                     priority: 0.9,
                     can_scroll: false,
                 });
                 slots.push(CardSlot::StatusBadge);
 
-                if !self.badges.is_empty() {
+                if let Some((eb_min_w, eb_pref_w, eb_h)) = extra_badge_dims {
                     nodes.push(UiNode {
                         parent: Some(header_idx),
                         role: NodeRole::Badge,
-                        min_w: 48.0,
-                        min_h: 22.0,
-                        pref_w: 68.0,
-                        pref_h: 24.0,
-                        max_w: 96.0,
-                        max_h: 30.0,
-                        priority: 0.7,
+                        min_w: eb_min_w,
+                        min_h: eb_h,
+                        pref_w: eb_pref_w,
+                        pref_h: eb_h,
+                        max_w: (eb_pref_w + 16.0).max(108.0),
+                        max_h: 32.0,
+                        priority: 0.72,
                         can_scroll: false,
                     });
                     slots.push(CardSlot::ExtraBadge(0));
@@ -365,11 +516,11 @@ impl CanvasCard {
                         parent: Some(0),
                         role: NodeRole::Media,
                         min_w: 120.0,
-                        min_h: 28.0,
+                        min_h: if self.live_shader_editor { 44.0 } else { 28.0 },
                         pref_w: (cw - 24.0).max(120.0),
-                        pref_h: 36.0,
+                        pref_h: if self.live_shader_editor { 56.0 } else { 36.0 },
                         max_w: f32::INFINITY,
-                        max_h: 52.0,
+                        max_h: if self.live_shader_editor { 84.0 } else { 52.0 },
                         priority: 0.75,
                         can_scroll: false,
                     });
@@ -392,14 +543,18 @@ impl CanvasCard {
                     });
                     slots.push(CardSlot::MetricsPanel);
 
-                    for idx in 0..self.metrics.len() {
+                    for (idx, m) in self.metrics.iter().enumerate() {
+                        let [lw, lh] = measure(&m.label, FontFamily::Mono, 10.0, None);
+                        let [vw, vh] = measure(&m.value, FontFamily::Mono, 14.0, None);
+                        let mw = (lw.max(vw) + 18.0).clamp(64.0, 116.0);
+                        let mh = (lh + vh + 18.0).clamp(46.0, 74.0);
                         nodes.push(UiNode {
                             parent: Some(panel_idx),
                             role: NodeRole::Card,
-                            min_w: 68.0,
-                            min_h: 48.0,
-                            pref_w: 100.0,
-                            pref_h: 58.0,
+                            min_w: mw,
+                            min_h: mh,
+                            pref_w: (mw + 16.0).max(96.0),
+                            pref_h: (mh + 8.0).max(56.0),
                             max_w: 220.0,
                             max_h: 92.0,
                             priority: 0.8,
@@ -410,13 +565,17 @@ impl CanvasCard {
                 }
             }
             SemanticTier::Micro => {
-                // Full workspace: Header + optional ShaderBanner + MetricsPanel + Live Code/Log Pane
+                let [t_w, t_h] = measure(&self.title, FontFamily::Sans, 15.0, None);
+                let title_min_w = (t_w + 12.0).clamp(68.0, (cw * 0.44).max(68.0));
+                let title_pref_w = (t_w + 16.0).max(title_min_w);
+                let title_h = (t_h + 8.0).clamp(24.0, 38.0);
+
                 let header_idx = nodes.len();
                 nodes.push(UiNode {
                     parent: Some(0),
                     role: NodeRole::Header,
                     min_w: 150.0,
-                    min_h: 42.0,
+                    min_h: (title_h.max(status_h) + 14.0).clamp(42.0, 56.0),
                     pref_w: (cw - 24.0).max(150.0),
                     pref_h: 48.0,
                     max_w: f32::INFINITY,
@@ -429,10 +588,10 @@ impl CanvasCard {
                 nodes.push(UiNode {
                     parent: Some(header_idx),
                     role: NodeRole::TextHeading,
-                    min_w: 80.0,
-                    min_h: 24.0,
-                    pref_w: 180.0,
-                    pref_h: 30.0,
+                    min_w: title_min_w,
+                    min_h: title_h,
+                    pref_w: title_pref_w,
+                    pref_h: (title_h + 4.0).min(40.0),
                     max_w: f32::INFINITY,
                     max_h: 40.0,
                     priority: 0.96,
@@ -443,27 +602,27 @@ impl CanvasCard {
                 nodes.push(UiNode {
                     parent: Some(header_idx),
                     role: NodeRole::Badge,
-                    min_w: 60.0,
-                    min_h: 22.0,
-                    pref_w: 78.0,
-                    pref_h: 24.0,
-                    max_w: 112.0,
-                    max_h: 30.0,
+                    min_w: status_min_w,
+                    min_h: status_h,
+                    pref_w: status_pref_w,
+                    pref_h: status_h,
+                    max_w: (status_pref_w + 18.0).max(116.0),
+                    max_h: 32.0,
                     priority: 0.92,
                     can_scroll: false,
                 });
                 slots.push(CardSlot::StatusBadge);
 
-                if !self.badges.is_empty() {
+                if let Some((eb_min_w, eb_pref_w, eb_h)) = extra_badge_dims {
                     nodes.push(UiNode {
                         parent: Some(header_idx),
                         role: NodeRole::Badge,
-                        min_w: 50.0,
-                        min_h: 22.0,
-                        pref_w: 72.0,
-                        pref_h: 24.0,
-                        max_w: 108.0,
-                        max_h: 30.0,
+                        min_w: eb_min_w,
+                        min_h: eb_h,
+                        pref_w: eb_pref_w,
+                        pref_h: eb_h,
+                        max_w: (eb_pref_w + 16.0).max(112.0),
+                        max_h: 32.0,
                         priority: 0.72,
                         can_scroll: false,
                     });
@@ -475,15 +634,34 @@ impl CanvasCard {
                         parent: Some(0),
                         role: NodeRole::Media,
                         min_w: 140.0,
-                        min_h: 34.0,
+                        min_h: if self.live_shader_editor { 56.0 } else { 34.0 },
                         pref_w: (cw - 24.0).max(140.0),
-                        pref_h: 42.0,
+                        pref_h: if self.live_shader_editor { 92.0 } else { 42.0 },
                         max_w: f32::INFINITY,
-                        max_h: 58.0,
-                        priority: 0.78,
+                        max_h: if self.live_shader_editor { 132.0 } else { 58.0 },
+                        priority: 0.82,
                         can_scroll: false,
                     });
                     slots.push(CardSlot::ShaderBanner);
+                }
+
+                if let Some(ref err_msg) = self.shader_error {
+                    let est_inner_w = (cw - 44.0).max(80.0);
+                    let [_, err_th] = measure(err_msg, FontFamily::Mono, 10.5, Some(est_inner_w as f64));
+                    let err_h = (err_th + 14.0).clamp(28.0, 140.0);
+                    nodes.push(UiNode {
+                        parent: Some(0),
+                        role: NodeRole::TextBody,
+                        min_w: 140.0,
+                        min_h: err_h,
+                        pref_w: (cw - 32.0).max(140.0),
+                        pref_h: err_h,
+                        max_w: f32::INFINITY,
+                        max_h: 160.0,
+                        priority: 0.94,
+                        can_scroll: false,
+                    });
+                    slots.push(CardSlot::ShaderErrorBanner);
                 }
 
                 if !self.metrics.is_empty() {
@@ -502,14 +680,18 @@ impl CanvasCard {
                     });
                     slots.push(CardSlot::MetricsPanel);
 
-                    for idx in 0..self.metrics.len() {
+                    for (idx, m) in self.metrics.iter().enumerate() {
+                        let [lw, lh] = measure(&m.label, FontFamily::Mono, 10.0, None);
+                        let [vw, vh] = measure(&m.value, FontFamily::Mono, 14.0, None);
+                        let mw = (lw.max(vw) + 18.0).clamp(64.0, 116.0);
+                        let mh = (lh + vh + 16.0).clamp(44.0, 72.0);
                         nodes.push(UiNode {
                             parent: Some(panel_idx),
                             role: NodeRole::Card,
-                            min_w: 68.0,
-                            min_h: 44.0,
-                            pref_w: 104.0,
-                            pref_h: 54.0,
+                            min_w: mw,
+                            min_h: mh,
+                            pref_w: (mw + 16.0).max(96.0),
+                            pref_h: (mh + 6.0).max(52.0),
                             max_w: 220.0,
                             max_h: 82.0,
                             priority: 0.82,
@@ -519,13 +701,16 @@ impl CanvasCard {
                     }
                 }
 
+                let code_preview = self.format_code_lines(false);
+                let [_, code_th] = measure(&code_preview, FontFamily::Mono, 11.5, None);
+                let code_pref_h = (code_th + 16.0).clamp(84.0, 240.0);
                 nodes.push(UiNode {
                     parent: Some(0),
                     role: NodeRole::TextBody,
-                    min_w: 150.0,
+                    min_w: 140.0,
                     min_h: 64.0,
-                    pref_w: (cw - 24.0).max(150.0),
-                    pref_h: 120.0,
+                    pref_w: (cw - 32.0).max(140.0),
+                    pref_h: code_pref_h,
                     max_w: f32::INFINITY,
                     max_h: f32::INFINITY,
                     priority: 0.9,
@@ -536,19 +721,37 @@ impl CanvasCard {
         }
 
         let tree = UiTree::new(nodes).expect("synthesized card UiTree must be valid");
-        (tree, slots)
+        (tree, slots, calls)
     }
 
-    /// Update semantic zoom tier for `camera`, solve inner layout via `drape-core`,
-    /// and cache exact solved world rects for rendering and hit-testing.
+    fn format_code_lines(&self, is_editing_code: bool) -> String {
+        let mut rendered = String::new();
+        for (li, line) in self.code_lines.iter().enumerate() {
+            if li > 0 {
+                rendered.push('\n');
+            }
+            let cursor = if is_editing_code && li + 1 == self.code_lines.len() {
+                "_"
+            } else {
+                ""
+            };
+            rendered.push_str(&format!("{:>2} | {}{}", li + 1, line, cursor));
+        }
+        rendered
+    }
+
+    /// Update semantic zoom tier for `camera`, solve inner layout via `drape-core`
+    /// using `engine`'s built-in `fontdue` `TextEngine` (zero allocations), and cache solved rects.
     pub fn solve(
         &mut self,
         engine: &mut DrapeLayoutEngine,
         camera: &Camera2D,
     ) -> &SolvedCardLayout {
+        let t0 = Instant::now();
         let screen_w = self.rect.w * camera.zoom;
         let tier = self.zoom_tracker.update(screen_w);
-        let (tree, slots) = self.build_tree_for_tier(tier);
+        let (mut tree, slots, mut measure_calls) =
+            self.build_tree_for_tier_measured(tier, engine.text_engine());
 
         let history = match tier {
             SemanticTier::Macro => &mut self.macro_history,
@@ -557,10 +760,130 @@ impl CanvasCard {
         };
         history.resize_to(tree.len());
 
-        let t0 = Instant::now();
-        let result = engine.solve_card(&tree, self.rect.w as f32, self.rect.h as f32, Some(history));
-        let solve_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        let mut result = engine.solve_card(&tree, self.rect.w as f32, self.rect.h as f32, Some(history));
+        let mut wrapped_rescan_triggered = false;
 
+        let mut updated_nodes = tree.nodes.clone();
+        let mut needs_resolve = false;
+        for (idx, &slot) in slots.iter().enumerate() {
+            if slot == CardSlot::ShaderErrorBanner {
+                if let Some(ref err_msg) = self.shader_error {
+                    let solved_w = result.rects[idx].w;
+                    let inner_w = (solved_w as f64 - 16.0).max(40.0);
+                    measure_calls += 1;
+                    let [_, wrapped_h] = engine.text_engine().measure_text(
+                        err_msg,
+                        FontFamily::Mono,
+                        10.5,
+                        Some(inner_w),
+                    );
+                    let req_h = (wrapped_h as f32 + 14.0).clamp(28.0, updated_nodes[idx].max_h);
+                    if (req_h - updated_nodes[idx].min_h).abs() > 0.5
+                        || (solved_w - updated_nodes[idx].pref_w).abs() > 1.0
+                    {
+                        updated_nodes[idx].min_h = req_h;
+                        updated_nodes[idx].pref_h = req_h;
+                        updated_nodes[idx].pref_w =
+                            solved_w.clamp(updated_nodes[idx].min_w, updated_nodes[idx].max_w);
+                        needs_resolve = true;
+                    }
+                }
+            }
+        }
+        if needs_resolve {
+            tree = UiTree::new(updated_nodes).expect("re-measured card UiTree must be valid");
+            result = engine.solve_card(&tree, self.rect.w as f32, self.rect.h as f32, Some(history));
+            wrapped_rescan_triggered = true;
+        }
+
+        let solve_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        self.finish_solve(
+            tier,
+            tree,
+            slots,
+            result,
+            measure_calls,
+            wrapped_rescan_triggered,
+            solve_us,
+        )
+    }
+
+    /// Solve inner card layout with an explicit `TextMeasurer` callback (2-pass width-coupled
+    /// measurement so wrapped text nodes match real `fontdue` height with 0 hard violations).
+    pub fn solve_with_measurer(
+        &mut self,
+        engine: &mut DrapeLayoutEngine,
+        camera: &Camera2D,
+        measurer: &dyn TextMeasurer,
+    ) -> &SolvedCardLayout {
+        let t0 = Instant::now();
+        let screen_w = self.rect.w * camera.zoom;
+        let tier = self.zoom_tracker.update(screen_w);
+        let (mut tree, slots, mut measure_calls) =
+            self.build_tree_for_tier_measured(tier, measurer);
+
+        let history = match tier {
+            SemanticTier::Macro => &mut self.macro_history,
+            SemanticTier::Meso => &mut self.meso_history,
+            SemanticTier::Micro => &mut self.micro_history,
+        };
+        history.resize_to(tree.len());
+
+        let mut result = engine.solve_card(&tree, self.rect.w as f32, self.rect.h as f32, Some(history));
+        let mut wrapped_rescan_triggered = false;
+
+        let mut updated_nodes = tree.nodes.clone();
+        let mut needs_resolve = false;
+        for (idx, &slot) in slots.iter().enumerate() {
+            if slot == CardSlot::ShaderErrorBanner {
+                if let Some(ref err_msg) = self.shader_error {
+                    let solved_w = result.rects[idx].w;
+                    let inner_w = (solved_w as f64 - 16.0).max(40.0);
+                    measure_calls += 1;
+                    let [_, wrapped_h] =
+                        measurer.measure_text(err_msg, FontFamily::Mono, 10.5, Some(inner_w));
+                    let req_h = (wrapped_h as f32 + 14.0).clamp(28.0, updated_nodes[idx].max_h);
+                    if (req_h - updated_nodes[idx].min_h).abs() > 0.5
+                        || (solved_w - updated_nodes[idx].pref_w).abs() > 1.0
+                    {
+                        updated_nodes[idx].min_h = req_h;
+                        updated_nodes[idx].pref_h = req_h;
+                        updated_nodes[idx].pref_w =
+                            solved_w.clamp(updated_nodes[idx].min_w, updated_nodes[idx].max_w);
+                        needs_resolve = true;
+                    }
+                }
+            }
+        }
+        if needs_resolve {
+            tree = UiTree::new(updated_nodes).expect("re-measured card UiTree must be valid");
+            result = engine.solve_card(&tree, self.rect.w as f32, self.rect.h as f32, Some(history));
+            wrapped_rescan_triggered = true;
+        }
+
+        let solve_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        self.finish_solve(
+            tier,
+            tree,
+            slots,
+            result,
+            measure_calls,
+            wrapped_rescan_triggered,
+            solve_us,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_solve(
+        &mut self,
+        tier: SemanticTier,
+        tree: UiTree,
+        slots: Vec<CardSlot>,
+        result: LayoutResult,
+        text_measurement_calls: usize,
+        wrapped_rescan_triggered: bool,
+        solve_us: f64,
+    ) -> &SolvedCardLayout {
         debug_assert!(
             verify_hard_invariants(&tree, &result).is_empty(),
             "drape-core violated hard invariants for card '{}'",
@@ -568,11 +891,19 @@ impl CanvasCard {
         );
 
         let mut header_rect = WorldRect::new(self.rect.x, self.rect.y, self.rect.w, 48.0);
+        let mut status_badge_rect = None;
+        let mut extra_badge_rect = None;
+        let mut shader_banner_rect = None;
+        let mut shader_error_rect = None;
         let mut code_pane_rect = None;
         for (idx, &slot) in slots.iter().enumerate() {
             let wr = local_to_world(self.rect, result.rects[idx]);
             match slot {
                 CardSlot::Header => header_rect = wr,
+                CardSlot::StatusBadge => status_badge_rect = Some(wr),
+                CardSlot::ExtraBadge(0) => extra_badge_rect = Some(wr),
+                CardSlot::ShaderBanner => shader_banner_rect = Some(wr),
+                CardSlot::ShaderErrorBanner => shader_error_rect = Some(wr),
                 CardSlot::CodePane => code_pane_rect = Some(wr),
                 _ => {}
             }
@@ -591,8 +922,14 @@ impl CanvasCard {
             slots,
             result,
             header_rect,
+            status_badge_rect,
+            extra_badge_rect,
+            shader_banner_rect,
+            shader_error_rect,
             code_pane_rect,
             resize_handle_rect,
+            text_measurement_calls,
+            wrapped_rescan_triggered,
             solve_us,
         });
         self.last_solved.as_ref().unwrap()
@@ -609,10 +946,10 @@ impl CanvasCard {
             return;
         };
 
-        let accent = self.status.accent_color();
+        let accent = self.effective_accent();
         let border_color = if is_selected {
             Color::from_hex(0x38BDF8)
-        } else if self.status == CardStatus::Fault {
+        } else if self.status == CardStatus::Fault || self.shader_error.is_some() {
             accent
         } else {
             Color::from_hex(0x334155)
@@ -687,7 +1024,7 @@ impl CanvasCard {
                     scene.push_clip(r);
                     scene.push_text(
                         [r.x + 18.0, r.y + ((r.h - 10.0) * 0.5).max(2.0)],
-                        self.status.label(),
+                        self.effective_status_label(),
                         FontFamily::Mono,
                         10.0,
                         Color::from_hex(0xE2E8F0),
@@ -697,20 +1034,38 @@ impl CanvasCard {
                 }
                 CardSlot::ExtraBadge(bi) => {
                     if let Some(label) = self.badges.get(bi) {
-                        scene.push_rounded_rect(
-                            r,
-                            r.h * 0.45,
-                            Color::from_hex(0x0F172A),
-                            1.0,
-                            Color::from_hex(0x475569),
-                        );
+                        let (fill, border, border_w, text_col) = if bi == 0 {
+                            if let Some(accent_col) = self.extra_badge_accent {
+                                (
+                                    Color::rgba(accent_col.r, accent_col.g, accent_col.b, 46),
+                                    accent_col,
+                                    1.4,
+                                    Color::from_hex(0xF8FAFC),
+                                )
+                            } else {
+                                (
+                                    Color::from_hex(0x0F172A),
+                                    Color::from_hex(0x475569),
+                                    1.0,
+                                    Color::from_hex(0x94A3B8),
+                                )
+                            }
+                        } else {
+                            (
+                                Color::from_hex(0x0F172A),
+                                Color::from_hex(0x475569),
+                                1.0,
+                                Color::from_hex(0x94A3B8),
+                            )
+                        };
+                        scene.push_rounded_rect(r, r.h * 0.45, fill, border_w, border);
                         scene.push_clip(r);
                         scene.push_text(
                             [r.x + 8.0, r.y + ((r.h - 10.0) * 0.5).max(2.0)],
                             label,
                             FontFamily::Mono,
                             10.0,
-                            Color::from_hex(0x94A3B8),
+                            text_col,
                             None,
                         );
                         scene.pop_clip();
@@ -727,6 +1082,27 @@ impl CanvasCard {
                             11.0,
                             Color::from_hex(0xF8FAFC),
                             None,
+                        );
+                        scene.pop_clip();
+                    }
+                }
+                CardSlot::ShaderErrorBanner => {
+                    if let Some(ref err_msg) = self.shader_error {
+                        scene.push_rounded_rect(
+                            r,
+                            6.0,
+                            Color::rgba(127, 29, 29, 240),
+                            1.5,
+                            Color::from_hex(0xF87171),
+                        );
+                        scene.push_clip(r);
+                        scene.push_text(
+                            [r.x + 8.0, r.y + 6.0],
+                            err_msg,
+                            FontFamily::Mono,
+                            10.5,
+                            Color::from_hex(0xFEE2E2),
+                            Some((r.w - 16.0).max(40.0)),
                         );
                         scene.pop_clip();
                     }
@@ -770,7 +1146,9 @@ impl CanvasCard {
                     }
                 }
                 CardSlot::CodePane => {
-                    let pane_border = if is_editing_code {
+                    let pane_border = if self.live_shader_editor && self.shader_error.is_some() {
+                        Color::from_hex(0xF87171)
+                    } else if is_editing_code {
                         Color::from_hex(0x38BDF8)
                     } else {
                         Color::from_hex(0x2A384D)
@@ -783,24 +1161,17 @@ impl CanvasCard {
                         pane_border,
                     );
                     scene.push_clip(r);
-                    let mut rendered = String::new();
-                    for (li, line) in self.code_lines.iter().enumerate() {
-                        if li > 0 {
-                            rendered.push('\n');
-                        }
-                        let cursor = if is_editing_code && li + 1 == self.code_lines.len() {
-                            "_"
-                        } else {
-                            ""
-                        };
-                        rendered.push_str(&format!("{:>2} | {}{}", li + 1, line, cursor));
-                    }
+                    let rendered = self.format_code_lines(is_editing_code);
                     scene.push_text(
                         [r.x + 8.0, r.y + 8.0],
                         rendered,
                         FontFamily::Mono,
                         11.5,
-                        Color::from_hex(0x93C5FD),
+                        if self.live_shader_editor && self.shader_error.is_some() {
+                            Color::from_hex(0xFCA5A5)
+                        } else {
+                            Color::from_hex(0x93C5FD)
+                        },
                         None,
                     );
                     scene.pop_clip();
@@ -890,6 +1261,20 @@ impl SpatialWorkspace {
         total_us
     }
 
+    /// Hot-recompile any dirty `live_shader_editor` cards in the workspace.
+    pub fn compile_dirty_shaders<C: ShaderCompiler>(
+        &mut self,
+        compiler: &mut C,
+    ) -> Vec<(String, Result<ShaderId, String>)> {
+        let mut results = Vec::new();
+        for card in &mut self.cards {
+            if let Some(res) = card.compile_if_dirty(compiler) {
+                results.push((card.id.clone(), res));
+            }
+        }
+        results
+    }
+
     /// Re-solve `drape-core` layouts for all cards and return total solve time in microseconds.
     pub fn solve_all(&mut self, engine: &mut DrapeLayoutEngine, camera: &Camera2D) -> f64 {
         let mut total_us = 0.0;
@@ -966,23 +1351,20 @@ impl SpatialWorkspace {
         c0.shader_id = status_shader;
 
         let mut c1 = CanvasCard::new(
-            "transform",
-            "taut::transform",
-            "reactor lvl 1 · seccomp pure",
-            WorldRect::new(-170.0, -170.0, 400.0, 340.0),
+            "shader",
+            "wgsl::plasma",
+            "live WGSL · click code to edit",
+            WorldRect::new(-185.0, -210.0, 440.0, 420.0),
             CardStatus::Running,
         );
-        c1.badges = vec!["pid 4829".into(), "pure".into()];
+        c1.badges = vec!["live wgsl".into()];
+        c1.extra_badge_accent = Some(Color::from_hex(0xA78BFA));
         c1.metrics = vec![
-            CardMetric::new("CPU", "0.8 ms", Color::from_hex(0x38BDF8)),
-            CardMetric::new("MEM", "8.2 MB", Color::from_hex(0x22C55E)),
-            CardMetric::new("TX", "idle", Color::from_hex(0xA78BFA)),
+            CardMetric::new("STAGE", "frag", Color::from_hex(0x38BDF8)),
+            CardMetric::new("PASS", "single", Color::from_hex(0x22C55E)),
+            CardMetric::new("HOT", "live", Color::from_hex(0xA78BFA)),
         ];
-        c1.code_lines = vec![
-            "fn react(x: i64) -> i64 {".into(),
-            "    x * 2 + 1 // click to edit".into(),
-            "}".into(),
-        ];
+        c1.set_shader_source(LIVE_PLASMA_SHADER_WGSL);
         c1.shader_id = status_shader;
 
         let mut c2 = CanvasCard::new(
@@ -1034,6 +1416,15 @@ fn gesso_fragment(uv: vec2<f32>, _local_px: vec2<f32>, u: GessoUniforms) -> vec4
     return vec4<f32>(mix(base, accent, glow), 1.0);
 }
 "#;
+
+/// Default live-editable WGSL fragment shader for `gesso_demo`'s shader editor card.
+pub const LIVE_PLASMA_SHADER_WGSL: &str = r#"fn gesso_fragment(uv: vec2<f32>, _p: vec2<f32>, u: GessoUniforms) -> vec4<f32> {
+    let w1 = sin(uv.x * 9.0 + u.time * 2.1);
+    let w2 = cos(uv.y * 7.0 - u.time * 1.7);
+    let glow = 0.5 + 0.5 * sin((w1 + w2) * 1.6);
+    let c = mix(vec3<f32>(0.06, 0.55, 0.85), vec3<f32>(0.78, 0.25, 0.95), glow);
+    return vec4<f32>(c, 1.0);
+}"#;
 
 #[inline]
 fn local_to_world(card: WorldRect, r: LayoutRect) -> WorldRect {

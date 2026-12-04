@@ -14,6 +14,7 @@ use gesso_window::run_interactive_with_hook;
 fn main() {
     let mut sock_override: Option<PathBuf> = None;
     let mut name_override: Option<String> = None;
+    let mut canvas_override: Option<PathBuf> = None;
     let mut force_demo = false;
     let mut weights_path = std::env::var("GESSO_DRAPE_WEIGHTS")
         .ok()
@@ -27,6 +28,10 @@ fn main() {
         }
         if let Some(val) = arg.strip_prefix("--name=") {
             name_override = Some(val.to_string());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--canvas=") {
+            canvas_override = Some(PathBuf::from(val));
             continue;
         }
         if let Some(val) = arg.strip_prefix("--weights=") {
@@ -55,6 +60,13 @@ fn main() {
                 };
                 name_override = Some(val);
             }
+            "--canvas" => {
+                let Some(val) = args.next() else {
+                    eprintln!("--canvas requires a .canvas file path");
+                    std::process::exit(2);
+                };
+                canvas_override = Some(PathBuf::from(val));
+            }
             "--weights" => {
                 weights_path = args.next();
             }
@@ -71,14 +83,16 @@ fn main() {
                      OPTIONS:\n  \
                      --name <unit>     Connect by Taut instance name ($XDG_RUNTIME_DIR/<unit>.sock or /tmp/<unit>-<uid>.sock)\n  \
                      --sock <path>     Connect to explicit Taut AF_UNIX SOCK_SEQPACKET socket path\n  \
+                     --canvas <path>   Optional .canvas file path for live DIFF / RELOAD workbench preview\n  \
                      --demo            Launch offline 4-node Diamond Reactor interactive demo\n  \
                      --weights <path>  Optional DRAP weights path (default: assets/drape_phase3b.drap)\n  \
                      --ui-scale <num>  Override auxiliary overlay scale (e.g. 1.0, 1.5, 2.0)\n\n\
                      CONTROLS:\n  \
                      Drag bg: pan | Wheel: zoom to cursor | Drag card: move | Bottom-right grip: Drape resize\n  \
+                     Click card PIN pill or toolbar/drawer/review/ANDON buttons directly!\n  \
                      1/2/3: Macro/Meso/Micro | ,/. or F1/F2 or [/]: UI scale | 0: reset UI scale\n  \
                      H: GNN/Heuristic | Space: pause shaders (0% idle CPU) | R: reset camera | Esc: quit\n  \
-                     P: pin/unpin selected | A/X: approve/reject pending review | !: ANDON pull/clear | W: watch/pulse"
+                     P: pin/unpin | I: Inspect/Logs | S: Snapshots | T/B: TX begin-commit/rollback | D: Diff | F: Faults | A/X: review | !: ANDON | W: watch"
                 );
                 return;
             }
@@ -113,7 +127,7 @@ fn main() {
             default_socket_path()
         };
 
-        match TautCanvasHook::live(TautSocketClient::new(&sock)) {
+        match TautCanvasHook::live_with_canvas(TautSocketClient::new(&sock), canvas_override) {
             Ok((h, ws)) => {
                 let label = name_override
                     .as_deref()

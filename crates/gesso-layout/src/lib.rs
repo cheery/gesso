@@ -4,11 +4,11 @@ pub mod bridge;
 pub mod card;
 pub mod zoom;
 
-pub use bridge::{DrapeLayoutEngine, LayoutMode};
+pub use bridge::{DrapeLayoutEngine, LayoutMode, ShaderCompiler, TextMeasurer};
 pub use card::{
     CanvasCard, CanvasEdge, CardHit, CardHitZone, CardMetric, CardSlot, CardStatus,
-    MIN_CARD_HEIGHT, MIN_CARD_WIDTH, RESIZE_HANDLE_SIZE, STATUS_SHADER_WGSL, SolvedCardLayout,
-    SpatialWorkspace,
+    LIVE_PLASMA_SHADER_WGSL, MIN_CARD_HEIGHT, MIN_CARD_WIDTH, RESIZE_HANDLE_SIZE,
+    STATUS_SHADER_WGSL, SolvedCardLayout, SpatialWorkspace,
 };
 pub use drape_core::solver::{LayoutHistory, SolverConfig, verify_hard_invariants};
 pub use drape_core::types::{LayoutRect, LayoutResult, NodeRole, Topology, UiNode, UiTree};
@@ -291,6 +291,263 @@ mod tests {
                     let _ = std::fs::create_dir_all("outputs/phase2");
                     let _ = frame.write_png(format!("outputs/phase2/{label}.png"));
                 }
+            }
+        }
+    }
+
+    /// SPEC-007 Example 2: Real `TextEngine::measure_text` bounds & width-coupled wrap growth in `drape-core`.
+    #[test]
+    fn spec007_example_2_real_fontdue_text_measurement_and_wrap_growth() {
+        let mut engine = load_test_engine();
+        let cam = Camera2D::new([0.0, 0.0], 2.5); // stays in Micro across [220..=640] width sweep
+
+        // 1. Extra badge width grows using real fontdue metrics for longer labels
+        let mut short_card = CanvasCard::new(
+            "short",
+            "taut::a",
+            "sub",
+            WorldRect::new(0.0, 0.0, 420.0, 320.0),
+            CardStatus::Running,
+        );
+        short_card.badges = vec!["ok".into()];
+        let solved_short = short_card.solve(&mut engine, &cam);
+        assert!(solved_short.text_measurement_calls >= 3);
+        let w_short = solved_short.extra_badge_rect.unwrap().w;
+
+        let mut long_card = CanvasCard::new(
+            "long",
+            "taut::a",
+            "sub",
+            WorldRect::new(0.0, 0.0, 420.0, 320.0),
+            CardStatus::Running,
+        );
+        long_card.badges = vec!["landlock+pure".into()];
+        let solved_long = long_card.solve(&mut engine, &cam);
+        let w_long = solved_long.extra_badge_rect.unwrap().w;
+        assert!(
+            w_long > w_short + 20.0,
+            "expected fontdue-measured badge growth: w_long={w_long:.1} vs w_short={w_short:.1}"
+        );
+
+        // 2. Narrowing a card with a multi-word ShaderErrorBanner triggers exact fontdue wrap growth
+        let err_text = "WGSL line 3:18: expected ';' after return expression while validating custom fragment entry point";
+        let mut err_card = CanvasCard::new(
+            "err",
+            "wgsl::live",
+            "live WGSL",
+            WorldRect::new(0.0, 0.0, 520.0, 380.0),
+            CardStatus::Running,
+        );
+        err_card.live_shader_editor = true;
+        err_card.shader_error = Some(err_text.to_string());
+
+        let wide_solved = err_card.solve(&mut engine, &cam);
+        assert!(verify_hard_invariants(&wide_solved.tree, &wide_solved.result).is_empty());
+        let h_wide = wide_solved.shader_error_rect.unwrap().h;
+
+        let mut h_narrow = 0.0;
+        for w in (220..=640).step_by(30) {
+            err_card.resize_to(w as f64, 420.0);
+            let s = err_card.solve(&mut engine, &cam);
+            let violations = verify_hard_invariants(&s.tree, &s.result);
+            assert!(
+                violations.is_empty(),
+                "width={w}: drape-core violations: {violations:?}"
+            );
+            let er = s.shader_error_rect.expect("ShaderErrorBanner must be solved");
+            let [_, measured_h] = engine.text_engine().measure_text(
+                err_text,
+                gesso_core::FontFamily::Mono,
+                10.5,
+                Some((er.w - 16.0).max(40.0)),
+            );
+            assert!(
+                er.h + 0.5 >= measured_h,
+                "width={w}: solved height {:.1} < fontdue wrapped height {:.1}",
+                er.h,
+                measured_h
+            );
+            if w == 250 {
+                h_narrow = er.h;
+            }
+        }
+        assert!(
+            h_narrow > h_wide + 8.0,
+            "narrow card must wrap ShaderErrorBanner taller: h_narrow={h_narrow:.1} vs h_wide={h_wide:.1}"
+        );
+    }
+
+    /// SPEC-007 Example 3: Live WGSL shader editor card lifecycle (compile -> hot-edit -> error -> fix).
+    #[test]
+    fn spec007_example_3_live_wgsl_editor_card_lifecycle() {
+        let mut engine = load_test_engine();
+        let mut renderer = HeadlessRenderer::new(AdapterPreference::SoftwareFallback).unwrap();
+        let vp = Viewport::new(720, 520);
+        let cam = Camera2D::new([0.0, 0.0], 1.2); // Micro tier (440*1.2 = 528 px)
+
+        let cyan_wgsl = "\
+fn gesso_fragment(_uv: vec2<f32>, _p: vec2<f32>, _u: GessoUniforms) -> vec4<f32> {
+    return vec4<f32>(0.05, 0.85, 0.90, 1.0);
+}";
+        let magenta_wgsl = "\
+fn gesso_fragment(_uv: vec2<f32>, _p: vec2<f32>, _u: GessoUniforms) -> vec4<f32> {
+    return vec4<f32>(0.95, 0.15, 0.85, 1.0);
+}";
+
+        let mut ws = SpatialWorkspace::new();
+        let mut card = CanvasCard::new(
+            "live",
+            "wgsl::editor",
+            "live WGSL",
+            WorldRect::new(-220.0, -200.0, 440.0, 400.0),
+            CardStatus::Running,
+        );
+        card.set_shader_source(cyan_wgsl);
+        ws.cards.push(card);
+        ws.selected_card = Some(0);
+        ws.editing_code_card = Some(0);
+
+        // 1. Initial compile -> dedicated ShaderId, cyan pixels in ShaderBanner
+        let res1 = ws.compile_dirty_shaders(&mut renderer);
+        assert_eq!(res1.len(), 1);
+        let initial_id = res1[0].1.as_ref().copied().expect("cyan WGSL must compile");
+        assert!(ws.cards[0].shader_error.is_none());
+
+        let mut scene1 = Scene::new(Color::from_hex(0x0B1020));
+        ws.solve_and_emit(&mut engine, &cam, &mut scene1);
+        let banner_rect = ws.cards[0].last_solved().unwrap().shader_banner_rect.unwrap();
+        let banner_px = cam.world_to_screen(
+            [
+                banner_rect.x + banner_rect.w * 0.75,
+                banner_rect.y + banner_rect.h * 0.5,
+            ],
+            vp,
+        );
+        let f1 = renderer.render(&scene1, &cam, vp).unwrap();
+        let p1 = f1.pixel(banner_px[0] as u32, banner_px[1] as u32);
+        assert!(p1[1] > 180 && p1[2] > 190 && p1[0] < 80, "expected cyan shader, got {p1:?}");
+
+        // 2. Edit WGSL to bright magenta -> hot-recompiles at SAME ShaderId!
+        ws.cards[0].set_shader_source(magenta_wgsl);
+        let res2 = ws.compile_dirty_shaders(&mut renderer);
+        let hot_id = res2[0].1.as_ref().copied().expect("magenta WGSL must hot-swap");
+        assert_eq!(hot_id, initial_id, "hot-reload must update ShaderId in place");
+        assert!(ws.cards[0].shader_error.is_none());
+
+        let mut scene2 = Scene::new(Color::from_hex(0x0B1020));
+        ws.solve_and_emit(&mut engine, &cam, &mut scene2);
+        let f2 = renderer.render(&scene2, &cam, vp).unwrap();
+        let p2 = f2.pixel(banner_px[0] as u32, banner_px[1] as u32);
+        assert!(p2[0] > 200 && p2[2] > 180 && p2[1] < 90, "expected magenta shader, got {p2:?}");
+
+        // 3. Introduce invalid syntax via live typing -> inline crimson ShaderErrorBanner + magenta preserved!
+        ws.cards[0].edit_insert_char('!');
+        let res3 = ws.compile_dirty_shaders(&mut renderer);
+        assert!(res3[0].1.is_err(), "broken WGSL must report error");
+        assert!(ws.cards[0].shader_error.is_some());
+
+        let mut scene3 = Scene::new(Color::from_hex(0x0B1020));
+        ws.solve_and_emit(&mut engine, &cam, &mut scene3);
+        let solved_err = ws.cards[0].last_solved().unwrap();
+        assert!(verify_hard_invariants(&solved_err.tree, &solved_err.result).is_empty());
+        let err_rect = solved_err
+            .shader_error_rect
+            .expect("ShaderErrorBanner must appear on validation failure");
+        let banner_rect3 = solved_err.shader_banner_rect.unwrap();
+
+        let f3 = renderer.render(&scene3, &cam, vp).unwrap();
+        let err_px = cam.world_to_screen(
+            [err_rect.x + err_rect.w * 0.85, err_rect.y + err_rect.h * 0.5],
+            vp,
+        );
+        let p_err = f3.pixel(err_px[0] as u32, err_px[1] as u32);
+        assert!(
+            p_err[0] > 90 && p_err[0] > p_err[1].saturating_add(40),
+            "expected crimson error banner, got {p_err:?}"
+        );
+        let b3_px = cam.world_to_screen(
+            [
+                banner_rect3.x + banner_rect3.w * 0.75,
+                banner_rect3.y + banner_rect3.h * 0.5,
+            ],
+            vp,
+        );
+        let p_keep = f3.pixel(b3_px[0] as u32, b3_px[1] as u32);
+        assert!(
+            p_keep[0] > 200 && p_keep[2] > 180,
+            "last-known-good magenta shader must stay alive during error, got {p_keep:?}"
+        );
+
+        // 4. Fix syntax via backspace -> error clears & ShaderErrorBanner disappears cleanly!
+        ws.cards[0].edit_backspace();
+        let res4 = ws.compile_dirty_shaders(&mut renderer);
+        assert!(res4[0].1.is_ok());
+        assert!(ws.cards[0].shader_error.is_none());
+        let mut scene4 = Scene::new(Color::from_hex(0x0B1020));
+        ws.solve_and_emit(&mut engine, &cam, &mut scene4);
+        assert!(ws.cards[0].last_solved().unwrap().shader_error_rect.is_none());
+    }
+
+    /// SPEC-007 Example 4: Headless golden render of `demo_taut_workspace` live WGSL card (valid & error).
+    #[test]
+    fn spec007_example_4_headless_golden_live_wgsl_card_and_error_banner() {
+        let mut engine = load_test_engine();
+        let vp = Viewport::new(1280, 720);
+        let cam = Camera2D::new([30.0, 0.0], 1.25);
+        let dump = std::env::var("GESSO_DUMP_PNG").is_ok();
+
+        for pref in [AdapterPreference::Auto, AdapterPreference::SoftwareFallback] {
+            let Ok(mut renderer) = HeadlessRenderer::new(pref) else {
+                assert_ne!(pref, AdapterPreference::Auto);
+                continue;
+            };
+            let status_id = renderer.register_shader(STATUS_SHADER_WGSL).unwrap();
+            let mut ws = SpatialWorkspace::demo_taut_workspace(Some(status_id));
+            ws.selected_card = Some(1);
+            ws.editing_code_card = Some(1);
+
+            let compiled = ws.compile_dirty_shaders(&mut renderer);
+            assert_eq!(compiled.len(), 1);
+            assert!(compiled[0].1.is_ok());
+            assert_ne!(
+                ws.cards[1].shader_id,
+                Some(status_id),
+                "live WGSL card must allocate its own dedicated ShaderId without overwriting status_shader"
+            );
+
+            let mut scene_ok = Scene::new(Color::from_hex(0x0B1020));
+            ws.solve_and_emit(&mut engine, &cam, &mut scene_ok);
+            for c in &ws.cards {
+                let s = c.last_solved().unwrap();
+                assert!(verify_hard_invariants(&s.tree, &s.result).is_empty());
+            }
+            let f_ok = renderer.render_at_time(&scene_ok, &cam, vp, 1.4).unwrap();
+            assert!(f_ok
+                .encode_png()
+                .unwrap()
+                .starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            // Introduce live WGSL typo and verify inline error banner renders cleanly
+            ws.cards[1].edit_insert_char('?');
+            let _ = ws.compile_dirty_shaders(&mut renderer);
+            assert!(ws.cards[1].shader_error.is_some());
+
+            let mut scene_err = Scene::new(Color::from_hex(0x0B1020));
+            ws.solve_and_emit(&mut engine, &cam, &mut scene_err);
+            for c in &ws.cards {
+                let s = c.last_solved().unwrap();
+                assert!(verify_hard_invariants(&s.tree, &s.result).is_empty());
+            }
+            let f_err = renderer.render_at_time(&scene_err, &cam, vp, 1.4).unwrap();
+            assert!(f_err
+                .encode_png()
+                .unwrap()
+                .starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+            if dump && pref == AdapterPreference::Auto {
+                let _ = std::fs::create_dir_all("outputs/wrk009");
+                let _ = f_ok.write_png("outputs/wrk009/live_wgsl_ok.png");
+                let _ = f_err.write_png("outputs/wrk009/live_wgsl_error.png");
             }
         }
     }

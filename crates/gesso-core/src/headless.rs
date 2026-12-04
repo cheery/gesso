@@ -190,6 +190,15 @@ impl HeadlessRenderer {
             .register_shader(&self.device, wgsl_fragment_snippet)
     }
 
+    pub fn update_shader(
+        &mut self,
+        shader_id: ShaderId,
+        wgsl_fragment_snippet: &str,
+    ) -> Result<(), String> {
+        self.pipeline
+            .update_shader(&self.device, shader_id, wgsl_fragment_snippet)
+    }
+
     /// Render `scene` through `camera` at `time_secs = 0.0` into an offscreen RGBA8 frame.
     pub fn render(
         &mut self,
